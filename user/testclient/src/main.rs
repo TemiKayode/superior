@@ -1268,6 +1268,9 @@ fn fs_call(m: [u64; 4], lend: bool) -> ([u64; 4], u64) {
         if r.status != Error::PeerRestarted.code() {
             break;
         }
+        // A tick for the server to come back (and mount) before the
+        // next try, so the tries outlast a slow restart.
+        superior_sys::sleep(1);
     }
     ([u64::MAX; 4], 50)
 }
@@ -5278,12 +5281,22 @@ fn panel_watcher() -> ! {
         ("both apps minimised", [minimised, minimised]),
         ("the greeter gone, Hello minimised", [(false, false, false), minimised]),
         ("the greeter back with the focus, Hello minimised", [(true, false, true), minimised]),
+        // Then text copied in Hello and pasted in the greeter.
+        ("Hello back with the focus", [(true, false, false), (true, false, true)]),
+        ("the greeter with the focus again", [(true, false, true), (true, false, false)]),
     ];
     let mut at = 0;
     while at < steps.len() {
         if apps() == steps[at].1 {
             say!("panel test: {} (step {})", steps[at].0, at + 1);
             at += 1;
+            if at == 3 {
+                // Keys type as on a Dvorak keyboard from now on (a
+                // manager's call).
+                let r = window_call(window::set_layout(window::LAYOUT_DVORAK), None).map_or(u64::MAX, |m| m[0]);
+                let l = window_call(window::layout(), None).map_or(u64::MAX, |m| m[1]);
+                say!("panel test: keyboard layout {l} (status {r})");
+            }
         }
         superior_sys::sleep(5);
     }
@@ -5580,8 +5593,13 @@ fn crasher() -> ! {
     superior_sys::park()
 }
 
-/// Ticks the suspend test sleeps for.
-const SUSPEND_TICKS: u64 = 200;
+/// Ticks each of the suspend test's suspends asks for: the first ends by
+/// its alarm; on x86-64, where the machine suspends to RAM, the second is
+/// long, and the test ends it early with a key press.
+#[cfg(target_arch = "x86_64")]
+const SUSPEND_TICKS: [u64; 2] = [200, 6000];
+#[cfg(not(target_arch = "x86_64"))]
+const SUSPEND_TICKS: [u64; 2] = [200, 200];
 
 /// The suspend test (`boot/suspend.manifest`): reads the disk, has the
 /// manager suspend the machine (the driver resets its device first, and
@@ -5602,14 +5620,14 @@ fn suspend_client() -> ! {
         r.status == 0 && r.msg[0] == Status::Invalid as u64,
         format_args!("the driver refuses SUSPEND from a client"),
     );
-    for round in 1..=2 {
+    for (round, asked) in (1..=2).zip(SUSPEND_TICKS) {
         let before = ticks();
-        let r = syscall(Syscall::Call, BLOCK_CONTROL, [power::OP_SUSPEND, SUSPEND_TICKS, 0, 0]);
+        let r = syscall(Syscall::Call, BLOCK_CONTROL, [power::OP_SUSPEND, asked, 0, 0]);
         let passed = ticks() - before;
         t.check(
-            r.status == 0 && r.msg[0] == Status::Ok as u64 && passed < SUSPEND_TICKS / 4,
+            r.status == 0 && r.msg[0] == Status::Ok as u64 && passed < 50,
             format_args!(
-                "suspend {round}: suspended to idle for {SUSPEND_TICKS} ticks and resumed, {passed} ticks passed meanwhile (status {})",
+                "suspend {round}: suspended for up to {asked} ticks and resumed, {passed} ticks passed meanwhile (status {})",
                 r.msg[0]
             ),
         );

@@ -55,7 +55,7 @@
 #![no_std]
 #![no_main]
 
-use superior_objects::abi::{CapTransfer, Error, ObjectType, Syscall};
+use superior_objects::abi::{CapTransfer, Error, ObjectType, Syscall, TICK_HZ};
 use superior_objects::idl::{display, window};
 use superior_objects::interfaces::{Status, input};
 use superior_objects::manifest::MANAGER_BADGE;
@@ -93,6 +93,30 @@ const SCREEN_PAGES: u64 = display::SURFACE_PAGES;
 const _: () = assert!(SCREEN + SCREEN_PAGES <= WINDOW_SLOTS);
 /// Rights for a copy of a lent page.
 const ALL: u64 = 0x1f;
+// The toolkit's keymap numbers its layouts as `window` does.
+const _: () = {
+    use superior_toolkit::keymap;
+    assert!(keymap::US == window::LAYOUT_US && keymap::UK == window::LAYOUT_UK);
+    assert!(keymap::DVORAK == window::LAYOUT_DVORAK && keymap::FRENCH == window::LAYOUT_FRENCH);
+    assert!(keymap::LAYOUTS == window::LAYOUTS);
+};
+
+/// Key repeat's delay and interval in ticks.
+const REPEAT_DELAY_TICKS: u64 = window::REPEAT_DELAY * TICK_HZ / 1000;
+const REPEAT_TICKS: u64 = window::REPEAT_INTERVAL * TICK_HZ / 1000;
+
+/// A key held for the window with the focus: its usage, the `KEY` event's
+/// `b` (the modifier byte as it last was), when it next repeats and how
+/// many times it has.
+#[derive(Clone, Copy)]
+struct Repeat {
+    window: usize,
+    usage: u64,
+    b: u64,
+    next: u64,
+    count: u64,
+}
+
 /// Ticks between checks that every window's client is still there.
 const CHECK_TICKS: u64 = 20;
 /// Ticks without a flush after which the driver is asked whether it still
@@ -460,6 +484,12 @@ struct Compositor {
     hover: Option<usize>,
     grab: Option<usize>,
     focus: Option<usize>,
+    /// The key held, repeating.
+    repeat: Option<Repeat>,
+    /// The keyboard layout (`window::LAYOUT_*`).
+    layout: u64,
+    /// The clipboard's text, a zero byte ending it early.
+    clipboard: [u8; window::CLIPBOARD_BYTES as usize],
     /// The window dragged by its title bar, and where the pointer is on it
     /// (from its top left); whether it has moved.
     drag: Option<(usize, (i32, i32))>,
@@ -471,22 +501,7 @@ struct Compositor {
     /// how many times it subscribed.
     subscribed: bool,
     subscriptions: u64,
-    /// The key held down that repeats: its usage, its event's `b`, and
-    /// the tick it next repeats at.
-    repeat: Option<(u64, u64, u64)>,
-    /// The keyboard layout key events carry (`window::LAYOUT_US` and on).
-    layout: u64,
-    /// The clipboard, and how many of its bytes are in use.
-    clip: [u8; window::CLIPBOARD_BYTES as usize],
-    clip_len: usize,
 }
-
-/// USB HID usages: Space, and the modifiers (Control, Shift, Alt and the
-/// Super key, left and right), which never repeat.
-const USAGE_SPACE: u64 = 44;
-const USAGE_MODIFIERS: core::ops::RangeInclusive<u64> = 0xe0..=0xe7;
-/// The modifier byte's Super (GUI) keys, left and right.
-const SUPER: u64 = 0x88;
 
 /// A call to the display driver; while it restarts, tried again until the
 /// new instance answers. `None` if it never does.
@@ -786,8 +801,7 @@ impl Compositor {
         if to == self.focus {
             return;
         }
-        // A key held repeats for the window that had it only.
-        self.repeat = None;
+        self.stop_repeat();
         if let Some(o) = self.focus {
             self.post(o, window::FOCUS, 0, 0);
             self.repaint_title(o);
@@ -855,24 +869,18 @@ impl Compositor {
     fn input_event(&mut self, kind: u64, a: u64, b: u64) -> Rect {
         match kind {
             input::KEY => {
-                let down = b & 1 == 1;
-                // Super+Space: the next keyboard layout (not passed on).
-                if a == USAGE_SPACE && (b >> 8) & SUPER != 0 {
-                    if down {
-                        self.layout = (self.layout + 1) % window::LAYOUTS;
-                        say!("keyboard layout {}", self.layout);
-                    }
-                    return NONE;
-                }
-                if !USAGE_MODIFIERS.contains(&a) {
-                    if down {
-                        self.repeat = Some((a, b, ticks() + window::REPEAT_DELAY));
-                    } else if self.repeat.is_some_and(|(u, _, _)| u == a) {
-                        self.repeat = None;
-                    }
-                }
                 if let Some(f) = self.focus {
-                    self.post(f, window::KEY, a, b | self.layout << 16);
+                    self.post(f, window::KEY, a, self.typed(a, b));
+                }
+                let modifier = (0xe0..=0xe7).contains(&a);
+                if b & 1 == 1 && !modifier {
+                    self.stop_repeat();
+                    self.repeat = self.focus.map(|f| Repeat { window: f, usage: a, b, next: ticks() + REPEAT_DELAY_TICKS, count: 0 });
+                } else if b & 1 == 0 && self.repeat.is_some_and(|r| r.usage == a) {
+                    self.stop_repeat();
+                } else if let Some(r) = self.repeat.as_mut() {
+                    // Shift or Control pressed or let go meanwhile.
+                    r.b = r.b & !0xff00 | b & 0xff00;
                 }
                 NONE
             }
@@ -1437,30 +1445,20 @@ impl Compositor {
                 [Status::Ok as u64, self.width as u64, self.height as u64, self.shown as u64]
             }
             window::CREATE => self.create(m[1], m[2], badge),
-            window::LAYOUT => [Status::Ok as u64, self.layout, 0, 0],
-            window::SET_LAYOUT if badge & MANAGER_BADGE == 0 => status(Status::Denied),
-            window::SET_LAYOUT if m[1] >= window::LAYOUTS => status(Status::Invalid),
-            window::SET_LAYOUT => {
-                self.layout = m[1];
-                status(Status::Ok)
-            }
-            window::COPY | window::PASTE => {
-                // The caller's window, with the keyboard focus.
-                let Some(i) = self.own(m[1], badge) else {
-                    return status(Status::NotFound);
-                };
-                if self.focus != Some(i) {
-                    return status(Status::Denied);
-                }
-                if m[0] == window::COPY {
-                    status(self.copy(m[2], m[3]))
-                } else {
-                    self.paste(m[2])
-                }
-            }
-            window::LIST | window::DESCRIBE | window::ACTIVATE | window::ICON if badge & MANAGER_BADGE == 0 => {
+            window::LIST | window::DESCRIBE | window::ACTIVATE | window::ICON | window::SET_LAYOUT
+                if badge & MANAGER_BADGE == 0 =>
+            {
                 status(Status::Denied)
             }
+            window::SET_LAYOUT => {
+                if m[1] >= window::LAYOUTS {
+                    return status(Status::Invalid);
+                }
+                self.layout = m[1];
+                say!("keyboard layout {}", superior_toolkit::keymap::NAMES[m[1] as usize]);
+                status(Status::Ok)
+            }
+            window::LAYOUT => [Status::Ok as u64, self.layout, 0, 0],
             window::MINIMISE => {
                 // A manager's (any other client's window), or the window's
                 // own client's.
@@ -1520,7 +1518,9 @@ impl Compositor {
             | window::STYLE
             | window::SET_TITLE
             | window::SET_SIZE
-            | window::SET_ICON) => {
+            | window::SET_ICON
+            | window::CLIP_PUT
+            | window::CLIP_GET) => {
                 let Some(i) = self.own(m[1], badge) else {
                     return status(Status::NotFound);
                 };
@@ -1533,6 +1533,7 @@ impl Compositor {
                     window::STYLE => status(self.set_style(i, m[2])),
                     window::SET_TITLE => status(self.set_title(i, m[2], m[3])),
                     window::SET_SIZE => status(self.set_size(i, m[2])),
+                    window::CLIP_PUT | window::CLIP_GET => self.clip(op, i, m[2], m[3]),
                     window::SET_ICON => {
                         if let Some(w) = self.windows[i].as_mut() {
                             w.icon = m[2];
@@ -1562,50 +1563,61 @@ impl Compositor {
         }
     }
 
-    /// The key held down, again, if it is time: the tick it next repeats
-    /// at (if one repeats).
-    fn repeat_keys(&mut self) -> Option<u64> {
-        let (usage, b, due) = self.repeat?;
-        let now = ticks();
-        if now < due {
-            return Some(due);
-        }
-        if let Some(f) = self.focus {
-            self.post(f, window::KEY, usage, b | window::REPEAT | self.layout << 16);
-        }
-        let next = now + window::REPEAT_EVERY;
-        self.repeat = Some((usage, b, next));
-        Some(next)
+    /// A `KEY` event's `b` for key `usage`, pressed or let go (`b`), with
+    /// the character it types under the layout in bits 16 to 23.
+    fn typed(&self, usage: u64, b: u64) -> u64 {
+        let ch = superior_toolkit::keymap::character(self.layout, usage, (b >> 8) as u8).unwrap_or(0);
+        b & 0xffff | (ch as u64) << 16
     }
 
-    /// `COPY`: `bytes` into the clipboard at `offset` (emptied first at 0).
-    fn copy(&mut self, offset: u64, bytes: u64) -> Status {
-        let Some(at) = usize::try_from(offset).ok().filter(|&o| o < self.clip.len()) else {
-            return Status::Invalid;
+    /// The held key stops repeating.
+    fn stop_repeat(&mut self) {
+        if let Some(r) = self.repeat.take().filter(|r| r.count > 0) {
+            say!("window {}: key {} held, repeated {} times", r.window, r.usage, r.count);
+        }
+    }
+
+    /// The held key pressed again, if it is time: when next to look.
+    fn repeat_key(&mut self, now: u64) -> Option<u64> {
+        let mut r = self.repeat?;
+        if self.focus != Some(r.window) {
+            self.stop_repeat();
+            return None;
+        }
+        if now >= r.next {
+            self.post(r.window, window::KEY, r.usage, self.typed(r.usage, r.b | 2));
+            // One at a time: a late wakeup does not flood the window.
+            (r.next, r.count) = (now + REPEAT_TICKS, r.count + 1);
+            self.repeat = Some(r);
+        }
+        Some(r.next)
+    }
+
+    /// `CLIP_PUT` or `CLIP_GET` for window `i`: only while it has the
+    /// keyboard focus.
+    fn clip(&mut self, op: u64, i: usize, part: u64, bytes: u64) -> [u64; 4] {
+        if self.focus != Some(i) {
+            say!("window {i}: the clipboard refused, it has not the focus");
+            return [Status::Denied as u64, 0, 0, 0];
+        }
+        let Some(at) = usize::try_from(part).ok().filter(|&p| p < self.clipboard.len() / 8).map(|p| p * 8) else {
+            return [Status::Invalid as u64, 0, 0, 0];
         };
-        if at == 0 {
-            self.clip_len = 0;
-        }
-        for (k, b) in bytes.to_le_bytes().into_iter().enumerate() {
-            if b == 0 || at + k >= self.clip.len() {
-                break;
+        let len = |c: &[u8]| c.iter().position(|&b| b == 0).unwrap_or(c.len());
+        if op == window::CLIP_PUT {
+            if at == 0 {
+                self.clipboard = [0; window::CLIPBOARD_BYTES as usize];
             }
-            self.clip[at + k] = b;
-            self.clip_len = self.clip_len.max(at + k + 1);
-        }
-        Status::Ok
-    }
-
-    /// `PASTE`: 8 bytes of the clipboard from `offset`, and its length.
-    fn paste(&self, offset: u64) -> [u64; 4] {
-        let mut word = [0u8; 8];
-        let at = usize::try_from(offset).unwrap_or(usize::MAX);
-        for (k, w) in word.iter_mut().enumerate() {
-            if let Some(&b) = self.clip[..self.clip_len].get(at.saturating_add(k)) {
-                *w = b;
+            self.clipboard[at..at + 8].copy_from_slice(&bytes.to_le_bytes());
+            // The part that ends the text (with a zero byte, or the last).
+            if bytes.to_le_bytes().contains(&0) || at + 8 == self.clipboard.len() {
+                let n = len(&self.clipboard);
+                say!("window {i} copied {n} bytes to the clipboard");
             }
+            return [Status::Ok as u64, 0, 0, 0];
         }
-        [Status::Ok as u64, u64::from_le_bytes(word), self.clip_len as u64, 0]
+        let word = u64::from_le_bytes(self.clipboard[at..at + 8].try_into().unwrap());
+        [Status::Ok as u64, word, len(&self.clipboard) as u64, 0]
     }
 
     /// The timer: windows whose clients went, and a driver that may have
@@ -1649,15 +1661,14 @@ pub extern "C" fn _start(_: u64) -> ! {
         hover: None,
         grab: None,
         focus: None,
+        clipboard: [0; window::CLIPBOARD_BYTES as usize],
+        repeat: None,
+        layout: window::LAYOUT_US,
         drag: None,
         dragged: false,
         resize: None,
         subscribed: false,
         subscriptions: 0,
-        repeat: None,
-        layout: window::LAYOUT_US,
-        clip: [0; window::CLIPBOARD_BYTES as usize],
-        clip_len: 0,
     };
     if !c.set_up_display() {
         superior_sys::park()
@@ -1685,8 +1696,7 @@ pub extern "C" fn _start(_: u64) -> ! {
             c.tick();
             next_check = ticks() + CHECK_TICKS;
         }
-        // Woken by the next check, or by a key held down that repeats.
-        let wake = c.repeat_keys().map_or(next_check, |due| due.min(next_check));
+        let wake = c.repeat_key(now).map_or(next_check, |r| r.min(next_check));
         syscall(Syscall::TimerSignal, NOTIFY, [wake.saturating_sub(ticks()).max(1), 0, 0, 0]);
         let r = match reply.take() {
             Some(m) => syscall_x(Syscall::ReplyRecv, SERVICE, m, accept),

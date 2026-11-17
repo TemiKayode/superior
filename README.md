@@ -133,6 +133,19 @@ holds the rest):
   a halted endpoint), and `cargo xtask uefi-test` (both ISAs) adds an xHCI the
   firmware sets up, which the kernel must find and report has no DbC. Output itself
   waits for a laptop and a debug cable.
+- The shell on a PC's own screen and keyboard, for machines with no serial port
+  (`boot/console.manifest`, `cargo xtask console-image` for a USB stick): the
+  kernel gives the root task the boot framebuffer as device memory (`UntypedInfo`
+  on it also says its geometry) and the PS/2 controller's data and status ports
+  as one I/O-port capability each, and the shell, given both, draws what it
+  prints on the screen in the boot log's font and reads the keyboard (scancode
+  set 1, US layout, Shift and Caps Lock; touchpad bytes dropped), polling it
+  every tick. Where COM1 is missing the shell leaves it alone; where it is
+  there, it works beside the screen. With the keyboard controller, `reboot`
+  restarts the machine. It has run on an Acer laptop from a USB stick.
+  `cargo xtask console-shell-test` (part of `cargo xtask test`) types
+  `echo Hi PS/2!` on QEMU's PS/2 keyboard and checks every pixel of the
+  screen's first six lines, and the serial session beside it.
 - Boot, serial console, GDT/TSS, exception handlers; the legacy PIC remapped to vector
   0x20 with every line masked, carrying COM1 only on a machine with no I/O APIC.
 - All usable physical memory handed to the root CNode as untyped capabilities; every
@@ -930,22 +943,38 @@ holds the rest):
   arithmetic of its own (`p256.rs`: Montgomery multiplication, constants
   derived from the moduli at compile time, Jacobian points), SHA-256's HMAC and
   key derivation, and AES-CMAC. The password element is found by hunting and
-  pecking (all 40 tries always made); commit and confirm give both sides the
+  pecking (all 40 tries always made), or by hash-to-element where the network
+  says it takes H2E in an RSN extension element: a PT computed once from the
+  SSID and password (HKDF, two field elements mapped by simplified SWU), then
+  PT times a scalar from the two addresses, commits marked with status 126.
+  The station always says it takes H2E when associating, so an access point
+  that offers it refuses one that came by hunting and pecking (its RSNXE was
+  stripped: a downgrade). An access point can ask for an anti-clogging token
+  once enough exchanges are open (status 76): an HMAC of the station's
+  address, which the station sends back with its commit (after the group,
+  or in a token container element under H2E), so commits forged from many
+  addresses cost it an HMAC each rather than a scalar multiplication. Commit and confirm give both sides the
   PMK, which an eavesdropper cannot test passwords against offline. The 4-way
   handshake takes the suite: under SAE its PTK comes from the SHA-256 KDF, its
   MICs are AES-CMAC (key descriptor version 0) and message 3 also delivers
   the integrity group key. Management frames are protected: once keyed, the
   station obeys a deauthentication or disassociation only if it comes sealed
-  under the temporal key (CCMP now seals management frames too). The station
+  under the temporal key (CCMP now seals management frames too), and one to
+  every station only with a valid BIP-CMAC-128 MMIE under the integrity group
+  key and a packet number above the last (the IGTK KDE carries it, so a
+  rejoin cannot be replayed into). The station
   prefers SAE where an access point offers both. Host tests check P-256
   against known multiples of the generator, HMAC-SHA256 and CMAC against
   their RFCs, SAE peers agreeing (and refusing another password, a reflected
   commit, a bad group, scalar or element), joins by SAE over a clean and a
-  lossy channel, transition mode, and forged versus sealed
-  deauthentications. In `wifi-test` a second, WPA3-only access point serves
-  the same network: the client joins it after the WPA2 checks, the harness
-  forges an unprotected deauthentication, and the station ignores it and
-  pings on.
+  lossy channel, transition mode, by H2E (and a stripped RSNXE caught as a
+  downgrade), forged versus sealed deauthentications, and BIP refusing a
+  forged, wrong-key or replayed MMIE. In `wifi-test` a second, WPA3-only
+  access point, taking H2E and always asking for a token, serves the same
+  network: the client joins it by hash-to-element, the token sent back,
+  after the WPA2 checks, the harness forges an unprotected
+  deauthentication to it and two to every station (no MMIE, then an MMIE
+  under a wrong key), and the station ignores all three and pings on.
 - Surveying the networks in range: the station's `survey` sends probe
   requests for any SSID (two, 200 ms apart) and for 400 ms records every
   beacon and probe response it hears, linked or not: BSSID, SSID, channel, the
@@ -1100,7 +1129,18 @@ holds the rest):
   and types "jo", presses End, clicks the button and presses the close box;
   five screenshots must have
   every pixel as the toolkit, run on the host after the same events, draws the
-  window, in its frame with its title.
+  window, in its frame with its title. Key repeat (`window` version 11): a key
+  held (not a modifier) is pressed again for the focused window every 50 ms
+  once held 500 ms (`KEY` with `b` 3), until let go, another key is pressed or
+  the focus moves; `toolkit-test` holds Backspace for 2.5 s at the end of
+  the field, and the repeats take all six letters out. Keyboard layouts
+  (`window` version 12): the compositor maps each key by its place to the
+  character it types under the system's layout (`crates/toolkit/src/keymap.rs`:
+  US, UK, Dvorak and French AZERTY, ASCII only) and gives it with the `KEY`
+  event; a manager sets the layout (`SET_LAYOUT`), anyone may ask (`LAYOUT`).
+  Apps type the character and take shortcuts by the key's place. In
+  `panel-test` the watcher sets Dvorak and the host types the keys under
+  "rdao" on a US keyboard into Hello: its field holds "pear".
 - The desktop shell's panel (`user/panel/`), a strip along the bottom of the
   screen drawn with the toolkit (now with row layouts and selected buttons). It
   has a launcher button for each `start launch` component in the manifest, which
@@ -1186,8 +1226,13 @@ holds the rest):
   wheel scrolls it (the compositor's `WHEEL` events), and its scroll bar pages
   it or follows its thumb dragged. Text in a field is selected by dragging, by
   Shift with the arrows, Home, End or a press, or all of it with Control-A;
-  typing replaces the selection, and Control-C, -X and -V copy, cut and paste
-  within the app. The List app keeps a list (ten fruits at first): "Add" (or
+  typing replaces the selection, and Control-C, -X and -V copy, cut and paste,
+  between apps too: a copy puts the text in the compositor's clipboard
+  (`window` version 10, `CLIP_PUT` and `CLIP_GET`, up to 32 bytes), and an app
+  takes it when its window gets the focus. Only the client of the window with
+  the focus may put text there or read it, so an app in the background can
+  neither read what was copied nor change it. `cargo xtask panel-test` copies
+  "pear" in Hello's field and pastes it in the greeter's. The List app keeps a list (ten fruits at first): "Add" (or
   Enter) adds the field's text and chooses it, "Remove" takes the chosen item
   out, a status label tells which is chosen. `cargo xtask widgets-test` boots
   `boot/widgets.manifest` on both ISAs: the host chooses a row, moves down past
@@ -1227,6 +1272,26 @@ holds the rest):
   ISAs: the client reads the disk, suspends the machine twice for 200 ticks,
   each time 2 seconds on the host's clock and almost no ticks on the guest's,
   and reads it right after each resume.
+- Suspend to RAM (ACPI S3) on x86. The FADT gives the PM1 event and
+  control ports and the FACS, the DSDT's `\_S3_` package the sleep type. The
+  kernel parks the other CPUs, saves the PIC masks, every I/O APIC entry and
+  the chipset registers that place the ACPI registers in I/O space, sets the
+  RTC alarm (with PM1's RTC_EN) for when the suspend should end, writes the
+  start-up page into the FACS's waking vector, saves its callee-saved
+  registers and stack, and writes SLP_TYP with SLP_EN. The firmware resumes
+  through the SMP trampoline into `sup_s3_wake`, which returns from the sleep
+  as from a call; the kernel then puts back the chipset's ACPI decode,
+  control registers, GDT and TSS, IDT, `syscall` set-up, COM1, its local
+  APIC, the PIC and I/O APICs and the IOMMU's units, reads what woke it from
+  PM1's status (the alarm, or the power button: a key on QEMU), and starts
+  the other CPUs again. pcibus is a `power` component too: it keeps each
+  function's configuration header on `SUSPEND` and writes it back on
+  `RESUME`, since the machine resets every device. In `suspend-test` on x86
+  the first suspend is to RAM until the RTC alarm (at least 2 s on the
+  host's clock), the second asks for a minute and the harness presses a key
+  through QEMU's monitor once QEMU says the machine is asleep; the disk
+  reads right after each. (The test's RTC runs on the host's clock, as a
+  battery-backed one does: QEMU stops the machine's own clock in S3.)
 - Verified boot, first part. The boot bundle is signed: a trailer after it holds
   its version and an Ed25519 signature of the bundle and version
   (`superior_objects::bundle::Signed`). The kernel is built with the public key
@@ -1310,9 +1375,10 @@ holds the rest):
   notifications, a 256-slot CNode pool) so filling them stays quick; normal kernels have
   32 of each, 32 address spaces and a 4096-slot pool.
 
-Not yet: in the desktop shell icons as image files and more time zones than its table; in the toolkit a clipboard shared between apps, and multi-line text; a hardware cursor plane,
+Not yet: in the desktop shell icons as image files and more time zones than its table; in the toolkit multi-line text and a clipboard larger than 32 bytes; a hardware cursor plane,
 pointer events when a window moves or appears under a still pointer, keyboard
-layouts and key repeat (keys are USB usages), and surviving a client
+layouts beyond US, UK, Dvorak and French and characters beyond ASCII, a key
+repeat rate apps can set, and surviving a client
 that dies at the very moment its window is read (the compositor then faults and
 is restarted, which its clients survive); in the mixer resampling (every stream
 plays at the driver's rate), volume, formats other than 16-bit stereo and
@@ -1333,9 +1399,10 @@ and port multipliers; in the xHCI driver isochronous and bulk endpoints, USB 3 s
 hubs and more than one interrupter, and HID devices other than boot keyboards and pointing devices
 (keyboards in the report protocol, game controllers, touch screens with several contacts,
 devices with several interfaces of one kind); in the network server
-a second IPv6 router or a DHCPv6 server to test against (QEMU's network has one router and hands out no addresses, so the IPv6 route table and the DHCPv6 address client are proved by host tests alone), DNSSEC, DNS answers over TCP of more than a page, IPv4 routes beyond one gateway; in suspend and resume real sleep states (ACPI S3 with the CPUs' state saved
-and restored by firmware; QEMU's q35 has it, its AArch64 `virt` machine no
-equivalent), wake sources other than the alarm (a key, the network), power
+a second IPv6 router or a DHCPv6 server to test against (QEMU's network has one router and hands out no addresses, so the IPv6 route table and the DHCPv6 address client are proved by host tests alone), DNSSEC, DNS answers over TCP of more than a page, IPv4 routes beyond one gateway; in suspend and resume, a sleep state on AArch64 (QEMU's `virt` machine has
+no equivalent of S3, so it suspends to idle), wake sources beyond the RTC
+alarm and the power button or a key (the network), S3 on real chipsets whose
+firmware's resume path the kernel has not met, power
 handling in drivers other than virtio-blk and in the servers above them, and a
 timeout on a component that never answers `SUSPEND`; in verified boot the
 firmware's part (the bootloader and kernel checked by UEFI Secure Boot, or on
@@ -1430,13 +1497,15 @@ cargo xtask audio-test     # Linux's ES1370 driver and the mixer: two clients' s
 cargo xtask tcp-test       # just the TCP test (add aarch64 for that ISA)
 cargo xtask keyboard-test  # just the USB keyboard test (add aarch64 for that ISA)
 cargo xtask hotplug-test   # just the PCI hot-plug test (add aarch64 for that ISA)
-cargo xtask suspend-test   # suspend to idle twice around the virtio-blk driver, then read the disk (add aarch64 for that ISA)
+cargo xtask suspend-test   # suspend to RAM (S3) twice around the virtio-blk driver, woken by the RTC alarm then a key, reading the disk after each (aarch64: to idle)
 cargo xtask verified-boot-test  # a signed boot bundle verified and measured; changed, foreign-key, unsigned and old ones refused
 cargo xtask ab-test        # A/B system slots: an update staged, tried, fallen back from, confirmed; rollbacks refused
 cargo xtask packages-test  # signed app packages: bad ones refused, the app installed, kept across boots, uninstalled
 cargo xtask run            # boot the shell in QEMU (x86-64), its console on this terminal
 cargo xtask run aarch64    # the same on QEMU's AArch64 virt machine
 cargo xtask console-test   # the kernel's log on the boot framebuffer, from a BIOS and from UEFI, checked by screenshot
+cargo xtask console-image  # a USB-stick image whose shell is a console on the screen and the PS/2 keyboard
+cargo xtask console-shell-test  # type on QEMU's PS/2 keyboard; the screen console checked pixel by pixel
 cargo xtask uefi-test      # x86-64 booted by UEFI firmware (OVMF): the shell session and the driver test
 cargo xtask uefi-test aarch64  # AArch64 booted by UEFI firmware (edk2) through loader/, from its device tree and from ACPI: the shell session and the driver test
 cargo xtask el2-test       # AArch64 entered at EL2, from -kernel and from UEFI firmware: the shell session (and the driver test)

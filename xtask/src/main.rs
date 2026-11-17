@@ -138,6 +138,9 @@ struct Image {
     /// An empty PCI Express root port, and QEMU's monitor to plug cards
     /// into it (the hot-plug test).
     hotplug: bool,
+    /// QEMU's monitor alone (the suspend test presses a key through it to
+    /// wake the machine).
+    monitor: bool,
     /// QEMU's bochs-display as the only display, and its monitor to take
     /// screenshots through (the display test).
     display: bool,
@@ -235,6 +238,7 @@ fn main() -> ExitCode {
             .and_then(|_| el2_test())
             .and_then(|_| layout_test())
             .and_then(|_| console_test())
+            .and_then(|_| console_shell_test())
             .and_then(|_| sel4_image())
             .and_then(|img| shell_session(&img)),
         Some("sel4-test") => sel4_image().and_then(|img| shell_session(&img)),
@@ -886,6 +890,7 @@ fn image_sealed(
         xhci: false,
         mouse: matches!(manifest, "input" | "windows" | "toolkit" | "panel" | "resize" | "widgets"),
         hotplug: manifest == "hotplug",
+        monitor: manifest == "suspend",
         display: matches!(manifest, "display" | "desktop" | "input" | "windows" | "toolkit" | "panel" | "resize" | "widgets"),
         audio: (manifest == "audio").then(|| audio_wav(arch)),
         uefi: false,
@@ -991,6 +996,7 @@ fn sel4_image() -> Result<Image, String> {
         xhci: false,
         mouse: false,
         hotplug: false,
+        monitor: false,
         display: false,
         audio: None,
         uefi: false,
@@ -1343,7 +1349,10 @@ fn qemu_command(img: &Image) -> Command {
                     .args(["-m", "512M"]);
             }
             q.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
-            q.args(["-rtc", RTC_BASE]);
+            // The suspend test's clock keeps running while the machine is
+            // asleep, as a battery-backed one does (QEMU stops the
+            // machine's own clock in S3, so its alarm could never wake it).
+            q.args(["-rtc", if img.monitor && !img.keyboard && !img.hotplug && !img.display { RTC_SLEEPING } else { RTC_BASE }]);
             if img.radio {
                 // A CPU with random instructions, for the entropy pool.
                 q.args(["-cpu", "qemu64,+rdrand,+rdseed"]);
@@ -1606,8 +1615,9 @@ fn qemu_command(img: &Image) -> Command {
             ))
             .args(["-device", "ES1370,audiodev=snd0"]);
     }
-    if img.keyboard || img.hotplug || img.display {
-        // QEMU's monitor, to type, plug cards and take screenshots through.
+    if img.keyboard || img.hotplug || img.display || img.monitor {
+        // QEMU's monitor, to type, plug cards, take screenshots and wake
+        // the machine through.
         q.arg("-qmp").arg(format!("tcp:127.0.0.1:{QMP_PORT},server=on,wait=off"));
     }
     q.args(["-serial", "stdio", "-no-reboot"]);
@@ -2029,9 +2039,12 @@ fn fs_test(arch: Arch, driver: &'static str) -> Result<(), String> {
     std::fs::write(&disk, vec![0u8; 16 << 20])
         .map_err(|e| format!("writing {}: {e}", disk.display()))?;
     println!("== filesystem test, first boot: {}", first.path.display());
-    // Generous: 600 files into one directory under fault injection take
-    // AArch64 under emulated NVMe over two minutes.
-    let out = run_to_exit(&first, Duration::from_secs(360))?;
+    // Generous: 600 files into one directory under fault injection, each
+    // of the server's many restarts checking every one of them, take
+    // AArch64 under emulated NVMe some 800 s (4,367 kills in one run), and
+    // x86-64 now and then over 360 s: how long depends on where the kills
+    // fall. Only a run that hangs waits this long.
+    let out = run_to_exit(&first, Duration::from_secs(1200))?;
     // The server may be killed during the format (and format again, or
     // find it done); either way the first mount sees an empty filesystem.
     let steps = [
@@ -2533,7 +2546,7 @@ fn wifi_test(arch: Arch) -> Result<(), String> {
             "[pass] wifi: the keys were renewed under way,",
             "[pass] wifi: a survey while linked finds the same networks, and the link stays up",
             "[pass] wifi: the radio is told to join \"superior-wpa3\"",
-            "virtio-net: wifi: found \"superior-wpa3\" at 02:57:49:46:49:03 (WPA3-SAE, CCMP); authenticating by SAE",
+            "virtio-net: wifi: found \"superior-wpa3\" at 02:57:49:46:49:03 (WPA3-SAE, CCMP); authenticating by SAE (hash-to-element)",
             "virtio-net: wifi: keyed, link up: frames sealed with CCMP",
             "[pass] wifi: joined by SAE and keyed in",
             "[pass] wifi: 10 of 10 pings answered over WPA3, the link up through a forged deauthentication",
@@ -2541,6 +2554,11 @@ fn wifi_test(arch: Arch) -> Result<(), String> {
     )?;
     if !out.contains("virtio-net: wifi: ignored an unprotected deauthentication (management frames are protected)") {
         return Err("Wi-Fi test: the station did not report ignoring the forged deauthentication".into());
+    }
+    // Both to every station (the one with no MMIE, then the one with a
+    // wrong MIC; reported once or twice, as they arrive together or not).
+    if !out.contains("virtio-net: wifi: ignored a deauthentication to every station: a wrong MIC under BIP (2 so far)") {
+        return Err("Wi-Fi test: the station did not report ignoring both deauthentications to every station (BIP)".into());
     }
     if out.contains("[fail]") {
         return Err("Wi-Fi test: a check failed".into());
@@ -2570,9 +2588,11 @@ fn wifi_test(arch: Arch) -> Result<(), String> {
         seen.wpa3_refused.load(Ordering::Relaxed),
     );
     println!(
-        "== WPA3 access point: station keyed by SAE, {wpa3_from} frames from it, {forged} forged deauthentication sent, {wpa3_refused} frames refused"
+        "== WPA3 access point: station keyed by SAE ({}, after {} anti-clogging token asked for), {wpa3_from} frames from it, {forged} forged deauthentications sent (one to the station, two to every station), {wpa3_refused} frames refused",
+        if seen.wpa3_h2e.load(Ordering::Relaxed) { "hash-to-element" } else { "hunting and pecking" },
+        seen.wpa3_tokens.load(Ordering::Relaxed)
     );
-    if !seen.wpa3_keyed.load(Ordering::Relaxed) || wpa3_from == 0 || forged == 0 || wpa3_refused != 0 {
+    if !seen.wpa3_keyed.load(Ordering::Relaxed) || !seen.wpa3_h2e.load(Ordering::Relaxed) || seen.wpa3_tokens.load(Ordering::Relaxed) == 0 || wpa3_from == 0 || forged == 0 || wpa3_refused != 0 {
         return Err("Wi-Fi test: the WPA3 access point did not see the station keyed by SAE and carrying frames".into());
     }
     println!("== Wi-Fi test passed ({})", arch.name());
@@ -3230,6 +3250,8 @@ enum Act {
     /// or of keys joined by '+' ("shift+home"), held down in order and let
     /// go in reverse.
     Key(&'static str),
+    /// Holds the key with this QEMU name down for this many milliseconds.
+    Hold(&'static str, u64),
     /// Puts the tablet where it puts the pointer at this pixel.
     Tablet(usize, usize),
     /// Turns the wheel one step up (1) or down (-1).
@@ -3337,6 +3359,14 @@ fn input_act(act: &Act, arch: Arch) -> Result<Option<String>, String> {
                     "{{\"type\":\"key\",\"data\":{{\"down\":{down},\"key\":{{\"type\":\"qcode\",\"data\":\"{k}\"}}}}}}"
                 ))])?;
                 std::thread::sleep(Duration::from_millis(KEY_GAP_MS));
+            }
+        }
+        Act::Hold(k, ms) => {
+            for down in [true, false] {
+                qmp(&[send(format!(
+                    "{{\"type\":\"key\",\"data\":{{\"down\":{down},\"key\":{{\"type\":\"qcode\",\"data\":\"{k}\"}}}}}}"
+                ))])?;
+                std::thread::sleep(Duration::from_millis(if down { *ms } else { KEY_GAP_MS }));
             }
         }
         Act::Type(keys) => {
@@ -3704,15 +3734,15 @@ fn toolkit_pictures() -> Vec<(Option<Vec<u32>>, Option<(usize, usize)>)> {
     let first = draw(&ui);
     click(&mut ui, TOOLKIT_FIELD);
     for usage in [4, 7, 4] {
-        ui.event(Event::Key { usage, down: true, modifiers: 0, layout: 0 });
-        ui.event(Event::Key { usage, down: false, modifiers: 0, layout: 0 });
+        ui.event(Event::us_key(usage, true, 0));
+        ui.event(Event::us_key(usage, false, 0));
     }
     assert_eq!(ui.text(field), "ada");
     let typed = draw(&ui);
     // Back two, the 'd' deleted, "nn" typed there.
     let key = |ui: &mut superior_toolkit::Ui, usage: u64| {
-        ui.event(Event::Key { usage, down: true, modifiers: 0, layout: 0 });
-        ui.event(Event::Key { usage, down: false, modifiers: 0, layout: 0 });
+        ui.event(Event::us_key(usage, true, 0));
+        ui.event(Event::us_key(usage, false, 0));
     };
     for usage in [80, 80, 76, 17, 17] {
         key(&mut ui, usage);
@@ -3820,7 +3850,8 @@ fn toolkit_act(act: &Act, arch: Arch) -> Result<Option<String>, String> {
 /// decorated window the compositor titles. The host clicks its field,
 /// types "ada", edits it to "anna" with the arrows and Delete, clicks
 /// before the text and types "jo" there, presses End, clicks its button
-/// (it greets the name) and presses its close box (it closes). Five
+/// (it greets the name), holds Backspace at the field's end until key
+/// repeat empties it, and presses its close box (it closes). Five
 /// screenshots must have every pixel as the
 /// toolkit draws the window after the same events, in its frame with its
 /// title.
@@ -3856,7 +3887,13 @@ fn toolkit_test(arch: Arch) -> Result<(), String> {
         ),
         (
             vec!["greeter: said \"Hello, joanna!\""],
-            vec![Shot(4), rel(TOOLKIT_BUTTON, TOOLKIT_CLOSE), Button(true), Button(false)],
+            // Back to the field's end, and Backspace held: key repeat
+            // takes all six letters out.
+            vec![Shot(4), rel(TOOLKIT_BUTTON, TOOLKIT_FIELD), Button(true), Button(false), Key("end"), Hold("backspace", 2500)],
+        ),
+        (
+            vec!["greeter: the field holds \"\", the cursor at 0", "compositor: window 0: key 42 held, repeated"],
+            vec![rel(TOOLKIT_FIELD, TOOLKIT_CLOSE), Button(true), Button(false)],
         ),
         (vec!["toolkit: the greeter's window is gone"], vec![Shot(5)]),
     ];
@@ -3878,6 +3915,11 @@ fn toolkit_test(arch: Arch) -> Result<(), String> {
         "greeter: the field holds \"joanna\", the cursor at 2",
         "greeter: the field holds \"joanna\", the cursor at 6",
         "greeter: said \"Hello, joanna!\"",
+        "greeter: the field holds \"joann\", the cursor at 5",
+        "greeter: the field holds \"joan\", the cursor at 4",
+        "greeter: the field holds \"j\", the cursor at 1",
+        "greeter: the field holds \"\", the cursor at 0",
+        "compositor: window 0: key 42 held, repeated",
         "compositor: window 0: its close box was pressed",
         "greeter: closed",
         "toolkit: the greeter's window is gone",
@@ -3894,6 +3936,8 @@ fn toolkit_test(arch: Arch) -> Result<(), String> {
 /// Where every boot's real-time clock starts (QEMU's `-rtc`), running
 /// with the machine: the desktop shell's clock shows 09:41 at first.
 const RTC_BASE: &str = "base=2026-11-14T09:41:00,clock=vm";
+/// The same, on the host's clock, which runs on through a suspend.
+const RTC_SLEEPING: &str = "base=2026-11-14T09:41:00,clock=rt";
 
 /// Where every boot's clock starts, in seconds since 1970: 2026-11-14
 /// 09:41 UTC (`RTC_BASE`).
@@ -4299,8 +4343,8 @@ fn greeter_typed_ui(home: bool) -> superior_toolkit::Ui {
     }
     let usages = LONG_NAME.bytes().map(|c| 4 + (c - b'a') as u64).chain(home.then_some(74));
     for usage in usages {
-        ui.event(Event::Key { usage, down: true, modifiers: 0, layout: 0 });
-        ui.event(Event::Key { usage, down: false, modifiers: 0, layout: 0 });
+        ui.event(Event::us_key(usage, true, 0));
+        ui.event(Event::us_key(usage, false, 0));
     }
     assert_eq!(ui.text(field), LONG_NAME);
     assert_eq!(ui.widget(field).scroll, if home { 0 } else { 3 });
@@ -4480,8 +4524,8 @@ impl ListUi {
 
     fn key(&mut self, usage: u64, modifiers: u8) -> superior_toolkit::Response {
         use superior_toolkit::Event;
-        let r = self.event(Event::Key { usage, down: true, modifiers, layout: 0 });
-        self.event(Event::Key { usage, down: false, modifiers, layout: 0 });
+        let r = self.event(Event::us_key(usage, true, modifiers));
+        self.event(Event::us_key(usage, false, modifiers));
         r
     }
 
@@ -4700,11 +4744,18 @@ fn panel_act(act: &Act, arch: Arch) -> Result<Option<String>, String> {
     check_panel(&path, *k).map(Some)
 }
 
+/// Where the panel test clicks Hello's and the greeter's text fields: a
+/// way into each window (at (330, 250) and (260, 180)) down to its field.
+const PANEL_HELLO_FIELD: (usize, usize) = (430, 290);
+const PANEL_GREETER_FIELD: (usize, usize) = (360, 220);
+
 /// Boots `boot/panel.manifest`: the desktop shell's panel, which manages
 /// the compositor and may launch the greeter and "Hello". Through QEMU's
 /// monitor the host launches both from the panel, puts the greeter back
 /// in front from its task button, closes it from its close box (it exits)
-/// and launches it again. Five screenshots must have every pixel right:
+/// and launches it again; then, the watcher having set the Dvorak layout,
+/// types "pear" in Hello by the keys that type it there, copies it and
+/// pastes it in the greeter. Eight screenshots must have every pixel right:
 /// the panel as the toolkit lays it out on the host, the apps' windows in
 /// their titled frames, the focus and the stacking.
 fn panel_test(arch: Arch) -> Result<(), String> {
@@ -4744,7 +4795,22 @@ fn panel_test(arch: Arch) -> Result<(), String> {
         (vec!["panel: windows: \"Greeter\" (focused), \"Hello\" (minimised)"], with(None, click(s.close))),
         (vec!["greeter: closed", "panel: windows: \"Hello\" (minimised)"], with(None, click(s.apps))),
         (vec!["3x panel: menu open: greeter, hello"], with(None, click(s.run[0]))),
-        (vec!["2x greeter: ready", "2x panel: windows: \"Greeter\" (focused), \"Hello\" (minimised)"], vec![Shot(8)]),
+        (vec!["2x greeter: ready", "2x panel: windows: \"Greeter\" (focused), \"Hello\" (minimised)"], with(Some(8), click(s.hello_task))),
+        // The clipboard: "pear" copied in Hello's field, pasted in the
+        // greeter's. Typed on the Dvorak layout the watcher set: the keys
+        // under "rdao" on a US keyboard.
+        (vec!["panel test: keyboard layout 2 (status 0)", "2x panel: windows: \"Greeter\", \"Hello\" (focused)"], {
+            let mut v = click(PANEL_HELLO_FIELD);
+            v.extend([Type("rdao"), Key("ctrl+a"), Key("ctrl+c")]);
+            v
+        }),
+        (vec!["hello: copied \"pear\" to the clipboard"], click(s.greeter_task)),
+        (vec!["greeter: the clipboard holds \"pear\""], {
+            let mut v = click(PANEL_GREETER_FIELD);
+            v.push(Key("ctrl+v"));
+            v
+        }),
+        (vec!["greeter: the field holds \"pear\", the cursor at 4"], vec![]),
     ];
     let (out, shots) = run_script(&img, arch, "desktop shell test", script, panel_act)?;
     let log = [
@@ -4781,6 +4847,16 @@ fn panel_test(arch: Arch) -> Result<(), String> {
         "panel test: both apps minimised (step 1)",
         "panel test: the greeter gone, Hello minimised (step 2)",
         "panel test: the greeter back with the focus, Hello minimised (step 3)",
+        "compositor: keyboard layout Dvorak",
+        "panel test: keyboard layout 2 (status 0)",
+        "hello: the field holds \"pear\", the cursor at 4",
+        "hello: copied \"pear\" to the clipboard",
+        "compositor: window 2 copied 4 bytes to the clipboard",
+        "compositor: window 1 activated by the desktop shell",
+        "greeter: the clipboard holds \"pear\"",
+        "greeter: the field holds \"pear\", the cursor at 4",
+        "panel test: Hello back with the focus (step 4)",
+        "panel test: the greeter with the focus again (step 5)",
         "[cm] watcher asked to shut down (pass)",
     ];
     check_log("desktop shell test", &out, &log)?;
@@ -5272,52 +5348,90 @@ fn verified_boot_test(arch: Arch) -> Result<(), String> {
 }
 
 /// Boots `boot/suspend.manifest` and checks that the client's two
-/// suspends each quiesce the virtio-blk driver (which resets its disk),
-/// park every CPU with its tick stopped for the 200 ticks asked (2 s, which
-/// pass on the host's clock but not on the guest's), and bring the disk
-/// back so that it reads right after.
+/// suspends each quiesce the virtio-blk driver (which resets its disk) and
+/// the PCI bus server (which keeps every function's configuration), stop
+/// the machine, and bring the disk back so that it reads right after.
+///
+/// On x86-64 the machine suspends to RAM (ACPI S3: QEMU resets every
+/// device, keeping only memory): the first time for the 200 ticks asked
+/// (the RTC alarm wakes it, 2 s on the host's clock), the second time for
+/// a minute, which a key pressed on QEMU's PS/2 keyboard cuts short once
+/// QEMU says the machine is asleep. On AArch64 (QEMU's `virt` has no
+/// sleep states) every CPU parks with its tick stopped for 200 ticks,
+/// twice.
 fn suspend_test(arch: Arch) -> Result<(), String> {
     let img = image_with(false, arch, "suspend")?;
     println!("== suspend test on {}", img.path.display());
+    let ram = arch == Arch::X86_64;
     // When each suspend began and ended, on the host's clock.
     let marks: Arc<Mutex<Vec<(usize, Instant)>>> = Arc::default();
     let seen = marks.clone();
-    let out = run_to_exit_watching(&img, Duration::from_secs(60), move |all| {
+    let pressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let press = pressed.clone();
+    let woken: Arc<Mutex<Option<Result<Duration, String>>>> = Arc::default();
+    let wake = woken.clone();
+    let out = run_to_exit_watching(&img, Duration::from_secs(120), move |all| {
         let n = all.matches("[power] suspending").count() + all.matches("[power] resumed").count();
         let mut m = seen.lock().unwrap();
         while m.len() < n {
             let k = m.len();
             m.push((k, Instant::now()));
         }
+        // The second suspend to RAM: press a key once QEMU has the
+        // machine asleep.
+        if ram && n == 3 && !press.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let wake = wake.clone();
+            std::thread::spawn(move || {
+                *wake.lock().unwrap() = Some(press_key_when_asleep());
+            });
+        }
     })?;
-    let mut steps = vec![
+    let (to, woke_by) = if ram {
+        ("[power] suspending to RAM (ACPI S3) for", ["[power] woke from S3: the RTC alarm", "[power] woke from S3: the power button (or a key)"])
+    } else {
+        ("[power] suspending to idle for", ["[power] suspending to idle", "[power] suspending to idle"])
+    };
+    let mut steps = vec![];
+    if ram {
+        steps.push("[ok] ACPI: S3 (suspend to RAM): SLP_TYP");
+    }
+    steps.extend([
         "[cm] manifest: 3 components",
         "virtio-blk: ready:",
         "[pass] suspend: read 8 sectors before suspending: every word right",
         "[pass] suspend: the driver refuses SUSPEND from a client",
-    ];
-    for _ in 1..=2 {
+    ]);
+    for k in 0..2 {
         steps.extend([
             "virtio-blk: suspended: device reset, bus mastering off",
-            "[cm] every power component quiesced; suspending for 200 ticks",
-            "[power] suspending to idle for 200 ticks",
+            "pci: suspended: ",
+            "[cm] every power component quiesced; suspending for",
+            to,
+        ]);
+        if ram {
+            steps.push(woke_by[k]);
+        }
+        steps.extend([
             "[power] resumed at tick",
             "[cm] resumed",
+            "pci: resumed: ",
             "virtio-blk: ready:",
             "virtio-blk: resumed: device initialized again",
         ]);
     }
     steps.extend([
-        "[pass] suspend: suspend 1: suspended to idle for 200 ticks and resumed",
+        "[pass] suspend: suspend 1: suspended for up to 200 ticks and resumed",
         "[pass] suspend: suspend 1: the disk reads after the resume: every word right",
         "[pass] suspend: suspend 1: the ticks run again: a 10-tick sleep took",
-        "[pass] suspend: suspend 2: suspended to idle for 200 ticks and resumed",
+        "[pass] suspend: suspend 2: suspended for up to",
         "[pass] suspend: suspend 2: the disk reads after the resume: every word right",
         "[pass] suspend: suspend 2: the ticks run again: a 10-tick sleep took",
         "[cm] client asked to shut down (pass)",
     ]);
     check_log("suspend", &out, &steps)?;
-    // Each suspend lasted about 2 s of real time.
+    if ram && out.contains("S3 failed") {
+        return Err("suspend: the machine did not suspend to RAM".into());
+    }
     let m = marks.lock().unwrap();
     if m.len() != 4 {
         return Err(format!("suspend: saw {} suspend and resume lines, not 4", m.len()));
@@ -5325,12 +5439,70 @@ fn suspend_test(arch: Arch) -> Result<(), String> {
     for (k, pair) in m.chunks(2).enumerate() {
         let took = pair[1].1 - pair[0].1;
         println!("suspend {}: {:.2} s on the host's clock", k + 1, took.as_secs_f64());
-        if took < Duration::from_millis(1500) {
+        // The alarm's 2 s (at least); under S3 the second ends when the
+        // key is pressed, long before its minute.
+        if took < Duration::from_millis(1500) && !(ram && k == 1) {
             return Err(format!("suspend {}: over after {took:?}, not 2 s", k + 1));
+        }
+        if ram && k == 1 && took > Duration::from_secs(40) {
+            return Err(format!("suspend 2: over after {took:?}: the key press did not wake it"));
+        }
+    }
+    if ram {
+        match woken.lock().unwrap().take() {
+            Some(Ok(asleep)) => println!("suspend 2: QEMU said the machine was asleep after {:.2} s; a key woke it", asleep.as_secs_f64()),
+            Some(Err(e)) => return Err(format!("suspend 2: {e}")),
+            None => return Err("suspend 2: no key was pressed".into()),
         }
     }
     println!("suspend test passed");
     Ok(())
+}
+
+/// Waits (up to 30 s) for QEMU to report the machine suspended, then
+/// presses and releases a key on its PS/2 keyboard, which wakes it.
+/// Returns how long the wait was.
+fn press_key_when_asleep() -> Result<Duration, String> {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpStream;
+    let start = Instant::now();
+    loop {
+        let asleep = (|| -> Result<bool, String> {
+            let s = TcpStream::connect(("127.0.0.1", QMP_PORT)).map_err(|e| format!("QMP: {e}"))?;
+            s.set_read_timeout(Some(scaled(Duration::from_secs(20)))).map_err(|e| e.to_string())?;
+            let mut w = s.try_clone().map_err(|e| e.to_string())?;
+            let mut r = BufReader::new(s);
+            let mut line = String::new();
+            for c in ["{\"execute\":\"qmp_capabilities\"}", "{\"execute\":\"query-status\"}"] {
+                w.write_all(c.as_bytes()).and_then(|()| w.write_all(b"\n")).map_err(|e| format!("QMP: {e}"))?;
+                loop {
+                    line.clear();
+                    if r.read_line(&mut line).map_err(|e| format!("QMP: {e}"))? == 0 {
+                        return Err("QMP: the monitor hung up".into());
+                    }
+                    if line.contains("\"return\"") || line.contains("\"error\"") {
+                        break;
+                    }
+                }
+            }
+            Ok(line.contains("\"suspended\""))
+        })()?;
+        if asleep {
+            break;
+        }
+        if start.elapsed() > scaled(Duration::from_secs(30)) {
+            return Err("QEMU never said the machine was suspended".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let asleep = start.elapsed();
+    let key = |down: bool| {
+        format!(
+            "{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[{{\"type\":\"key\",\"data\":{{\"down\":{down},\"key\":{{\"type\":\"qcode\",\"data\":\"spc\"}}}}}}]}}}}"
+        )
+    };
+    qmp(&[key(true), key(false)])?;
+    Ok(asleep)
 }
 
 /// Boots `boot/audio.manifest`: Linux's ES1370 driver in the Linux Driver
@@ -6006,7 +6178,6 @@ fn uefi_test(arch: Arch) -> Result<(), String> {
             "Superior microkernel",
             "[ok] ACPI: 8 of 10 CPUs listed taken (2 not enabled), APIC IDs [0, 1, 2, 3, 4, 8, 9, 10]",
             "[ok] ACPI: no DMAR (no VT-d)",
-            "[ok] ACPI sleep: S3 ",
             &no_dbc("COM1"),
             "[ok] 8 CPUs online",
             "superior> ",

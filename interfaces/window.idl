@@ -58,20 +58,21 @@
 # Icons: a client may say what its window is (`SET_ICON`), a number the
 # desktop shell draws a picture for, and a manager may ask (`ICON`).
 #
-# Keys held down repeat: after `REPEAT_DELAY` ticks the window with the
-# focus gets the key pressed again every `REPEAT_EVERY` ticks, `b`'s
-# `REPEAT` bit set, until it is let go or the focus moves.
+# The clipboard (`CLIP_PUT`, `CLIP_GET`): text copied in one app to be
+# pasted in any other. Only the client of the window with the keyboard
+# focus may put text there or read it, so an app in the background can
+# neither read what the user copied nor change it. A restarted
+# compositor's clipboard is empty.
 #
-# Keyboard layouts: the compositor keeps one for the whole desktop and
-# puts it in every key event, for the client to read the key's usage
-# with; a manager sets it (`SET_LAYOUT`), and Super+Space moves to the
-# next.
+# Key repeat: a key held (not a modifier) is pressed again for the window
+# with the focus every `REPEAT_INTERVAL` ms once it has been held
+# `REPEAT_DELAY` ms, until it is let go, another key is pressed or the
+# focus moves.
 #
-# The clipboard: one, shared by every client, of up to `CLIPBOARD_BYTES`
-# bytes. Only the client whose window has the keyboard focus may put
-# text in it (`COPY`) or read it (`PASTE`), so a window in the background
-# can neither read what the user copied nor change what they paste.
-interface window version 10
+# Keyboard layouts: each `KEY` event carries the character the key types
+# under the system's layout, which a manager sets (`SET_LAYOUT`); apps
+# type that, and take shortcuts (Control and a letter) by the key's place.
+interface window version 12
 
 # The most windows on the screen, all clients together.
 const MAX_WINDOWS = 8
@@ -112,9 +113,9 @@ op DESTROY = 7 (window)
 
 # The kinds of event `NEXT` gives, and what `a` and `b` say.
 # A key went down or up while the window had the focus: `a` is its USB
-# HID usage, `b` is 1 if pressed and 0 if released (with `REPEAT` set if
-# it repeats a key held down), the modifier byte in bits 8 to 15 and the
-# keyboard layout (`LAYOUT_US` and on) in bits 16 to 23.
+# HID usage, `b` is 1 if pressed and 0 if released (3 if pressed again
+# by key repeat), with the modifier byte in bits 8 to 15 and the ASCII
+# character the key types under the layout in bits 16 to 23 (0 if none).
 const KEY = 1
 # The pointer moved over the window (or anywhere, while it is held to the
 # window), or a button went down or up: `a` is where it is in the window
@@ -225,38 +226,36 @@ op SET_ICON = 17 (window, icon)
 # A manager's: what window `window`'s client says it is (`SET_ICON`).
 op ICON = 18 (window) -> (icon)
 
-# A key event's `b`: the key repeats one held down.
-const REPEAT = 2
+# The most bytes the clipboard holds.
+const CLIPBOARD_BYTES = 32
 
-# How long a key is held before it repeats, and how often it then does,
-# in ticks (100 a second).
-const REPEAT_DELAY = 50
-const REPEAT_EVERY = 3
+# Puts 8 bytes in the clipboard at byte `8 * part` (`bytes`, the first in
+# its low byte); part 0 empties it first. Its text ends at its first zero
+# byte. `Denied` unless the window has the keyboard focus; `Invalid` past
+# `CLIPBOARD_BYTES`.
+op CLIP_PUT = 19 (window, part, bytes)
 
-# Keyboard layouts, as key events carry them.
+# The clipboard's 8 bytes at byte `8 * part` (as `CLIP_PUT` takes them) and
+# how long its text is. `Denied` unless the window has the keyboard focus;
+# `Invalid` past `CLIPBOARD_BYTES`.
+op CLIP_GET = 20 (window, part) -> (bytes, len)
+
+# How long a key is held before it repeats, and how often it does then,
+# in milliseconds.
+const REPEAT_DELAY = 500
+const REPEAT_INTERVAL = 50
+
+# The keyboard layouts: what a key types by its place on the keyboard
+# (only ASCII; a key typing anything else, or a dead key, types nothing).
 const LAYOUT_US = 0
 const LAYOUT_UK = 1
-const LAYOUT_DE = 2
-const LAYOUT_FR = 3
+const LAYOUT_DVORAK = 2
+const LAYOUT_FRENCH = 3
 const LAYOUTS = 4
 
-# The keyboard layout key events carry.
-op LAYOUT = 19 () -> (layout)
+# A manager's: has keys type under layout `layout` from now on. `Invalid`
+# for an unknown one.
+op SET_LAYOUT = 21 (layout)
 
-# A manager's: sets the keyboard layout. `Invalid` past `LAYOUTS`.
-op SET_LAYOUT = 20 (layout)
-
-# The most bytes the clipboard holds.
-const CLIPBOARD_BYTES = 64
-
-# Puts up to 8 bytes (`bytes`, the first in its low byte, a zero byte
-# ending them early) into the clipboard at `offset`; at offset 0 the
-# clipboard is emptied first. Window `window` must be the caller's and
-# have the keyboard focus, else `Denied`; `Invalid` past
-# `CLIPBOARD_BYTES`.
-op COPY = 21 (window, offset, bytes)
-
-# Reads 8 bytes of the clipboard from `offset` (zeros past its end) and
-# how many it holds. Window `window` must be the caller's and have the
-# keyboard focus, else `Denied`.
-op PASTE = 22 (window, offset) -> (bytes, length)
+# The keyboard layout keys type under.
+op LAYOUT = 22 () -> (layout)

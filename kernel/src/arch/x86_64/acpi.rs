@@ -25,6 +25,10 @@
 //!   on, and how it signals.
 //! - The DSDT (through the FADT): the PCI root bridge's `_PRT`, which says
 //!   which GSI each slot's interrupt pins reach ([`crate::aml`]).
+//! - For suspending to RAM (S3, [`super::sleep`]): the FADT's PM1 event
+//!   and control registers, the FACS (where the firmware looks for the
+//!   address to resume at), and the DSDT's `_S3_` (what to write to the
+//!   control registers).
 
 use super::aml;
 use super::vm::phys_ptr;
@@ -212,6 +216,53 @@ fn config_read(bus: u8, devfn: u8, offset: u8) -> u32 {
 static ISA: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
 /// The root bus's interrupt routes, from `_PRT`.
 static ROUTES: spin::Once<aml::Routes> = spin::Once::new();
+
+/// What suspending to RAM needs from the firmware's tables.
+#[derive(Clone, Copy, Debug)]
+pub struct Sleep {
+    /// The PM1a and PM1b event blocks (status, then enable, each half the
+    /// block long) and control registers: I/O ports (PM1b's 0 if absent).
+    pub pm1a_event: u16,
+    pub pm1b_event: u16,
+    pub pm1_event_len: u16,
+    pub pm1a_control: u16,
+    pub pm1b_control: u16,
+    /// The FACS's physical address.
+    pub facs: u64,
+    /// `_S3_`'s SLP_TYPa and SLP_TYPb.
+    pub s3: (u8, u8),
+}
+
+/// The FADT's PM1 registers and FACS, found by [`fadt`]; the sleep type
+/// from the DSDT is added by [`dsdt`].
+static PM1: spin::Once<(u16, u16, u16, u16, u16, u64)> = spin::Once::new();
+static SLEEP: spin::Once<Sleep> = spin::Once::new();
+
+/// What suspending to RAM needs, if the firmware supports S3: the PM1
+/// registers, a FACS, and an `_S3_` package.
+pub fn sleep() -> Option<Sleep> {
+    SLEEP.get().copied()
+}
+
+/// Reads the FADT's PM1 blocks and FACS address (ACPI 1.0 fields: ports
+/// and a 32-bit FACS address, or X_FIRMWARE_CTRL where that is 0).
+fn fadt(rsdp: u64) {
+    let Some((f, len)) = find(rsdp, b"FACP") else { return };
+    if len < 92 {
+        return;
+    }
+    let port = |at: u64| u16::try_from(u32_at(f + at)).unwrap_or(0);
+    let (a_evt, b_evt, a_cnt, b_cnt) = (port(56), port(60), port(64), port(68));
+    let evt_len = read::<1>(f + 88)[0] as u16;
+    let facs = match u32_at(f + 36) as u64 {
+        0 if len >= 140 => u64_at(f + 132),
+        x => x,
+    };
+    let facs_ok = facs != 0 && &read::<4>(facs) == b"FACS" && u32_at(facs + 4) >= 32;
+    if a_evt != 0 && a_cnt != 0 && evt_len >= 4 && facs_ok {
+        PM1.call_once(|| (a_evt, b_evt, evt_len, a_cnt, b_cnt, facs));
+    }
+}
 
 /// The structures of `table` (`len` bytes) after its 36-byte header and
 /// `skip` more: each one's (address, type, length), with a byte type and
@@ -592,101 +643,6 @@ pub fn pci_routes() -> Option<&'static aml::Routes> {
     ROUTES.get()
 }
 
-/// Where the machine's sleep states are entered, from the FADT (at `f`,
-/// `len` bytes) and the DSDT's `\_Sn_` packages, for the log: the first
-/// step to real sleep (S3) and to switching the machine off (S5). Kept
-/// for when the kernel enters them.
-pub struct SleepInfo {
-    /// The PM1a and PM1b control registers' I/O ports (0 for none).
-    pub pm1a: u16,
-    pub pm1b: u16,
-    /// Where firmware looks for the waking vector (the FACS).
-    pub facs: u64,
-    /// The SMI command port and the value that turns ACPI mode on.
-    pub smi_cmd: u16,
-    pub acpi_enable: u8,
-    /// S3's and S5's `SLP_TYP`s, PM1a's and PM1b's.
-    pub s3: Option<(u8, u8)>,
-    pub s5: Option<(u8, u8)>,
-}
-
-static SLEEP: spin::Once<SleepInfo> = spin::Once::new();
-
-/// The machine's sleep states, once ACPI is read.
-#[allow(dead_code)]
-pub fn sleep_info() -> Option<&'static SleepInfo> {
-    SLEEP.get()
-}
-
-fn sleep_states((f, len): (u64, u64), dsdt: &[u8]) {
-    let at = |off: u64, n: u64| (len >= off + n).then_some(f + off);
-    // A Generic Address Structure's I/O port, if it names one.
-    let gas_port = |off: u64| at(off, 12).filter(|&g| read::<1>(g)[0] == 1).map(|g| u64_at(g + 4) as u16);
-    let port = |legacy: u64, x: u64| {
-        let p = at(legacy, 4).map_or(0, |p| u32_at(p) as u16);
-        if p != 0 { p } else { gas_port(x).unwrap_or(0) }
-    };
-    let facs = {
-        let x = at(132, 8).map_or(0, u64_at);
-        if x != 0 { x } else { at(36, 4).map_or(0, |p| u32_at(p) as u64) }
-    };
-    let info = SleepInfo {
-        pm1a: port(64, 172),
-        pm1b: port(68, 184),
-        facs,
-        smi_cmd: at(48, 4).map_or(0, |p| u32_at(p) as u16),
-        acpi_enable: at(52, 1).map_or(0, |p| read::<1>(p)[0]),
-        s3: aml::sleep_type(dsdt, 3),
-        s5: aml::sleep_type(dsdt, 5),
-    };
-    // ACPI mode is on if the PM1a control register's SCI_EN (bit 0) is.
-    let sci = (info.pm1a != 0).then(|| {
-        // SAFETY: a read of the PM1a control register, which has no side
-        // effects.
-        unsafe { x86_64::instructions::port::Port::<u16>::new(info.pm1a).read() & 1 == 1 }
-    });
-    kprintln!(
-        "[ok] ACPI sleep: S3 {}, S5 {}; PM1 control port {:#x}{}; FACS at {:#x}; ACPI mode {} (SMI command {:#x}, enable {:#x})",
-        SleepType(info.s3),
-        SleepType(info.s5),
-        info.pm1a,
-        Pm1b(info.pm1b),
-        info.facs,
-        match sci {
-            Some(true) => "on",
-            Some(false) => "off",
-            None => "unknown",
-        },
-        info.smi_cmd,
-        info.acpi_enable,
-    );
-    SLEEP.call_once(|| info);
-}
-
-/// The PM1b control port, written " and 0x...", if there is one.
-struct Pm1b(u16);
-
-impl core::fmt::Display for Pm1b {
-    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        if self.0 != 0 {
-            write!(f, " and {:#x}", self.0)?;
-        }
-        Ok(())
-    }
-}
-
-/// A sleep state's `SLP_TYP`s, written "(SLP_TYP a/b)", or "not offered".
-struct SleepType(Option<(u8, u8)>);
-
-impl core::fmt::Display for SleepType {
-    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        match self.0 {
-            Some((a, b)) => write!(f, "(SLP_TYP {a}/{b})"),
-            None => f.write_str("not offered"),
-        }
-    }
-}
-
 /// Reads the root bridge's `_PRT` from the DSDT the FADT points to.
 fn dsdt(rsdp: u64) {
     let dsdt = find(rsdp, b"FACP").and_then(|(f, len)| {
@@ -702,8 +658,16 @@ fn dsdt(rsdp: u64) {
     };
     // SAFETY: the DSDT lies in RAM the kernel maps whole; read only.
     let bytes = unsafe { core::slice::from_raw_parts(phys_ptr(d) as *const u8, len as usize) };
-    if let Some(f) = find(rsdp, b"FACP") {
-        sleep_states(f, bytes);
+    match (PM1.get(), aml::sleep_type(bytes, *b"_S3_")) {
+        (Some(&(pm1a_event, pm1b_event, pm1_event_len, pm1a_control, pm1b_control, facs)), Some(s3)) => {
+            SLEEP.call_once(|| Sleep { pm1a_event, pm1b_event, pm1_event_len, pm1a_control, pm1b_control, facs, s3 });
+            kprintln!(
+                "[ok] ACPI: S3 (suspend to RAM): SLP_TYP {}, PM1a control at port {pm1a_control:#x}, FACS at {facs:#x}",
+                s3.0
+            );
+        }
+        (None, _) => kprintln!("[ok] ACPI: no PM1 registers or FACS: no S3"),
+        (_, None) => kprintln!("[ok] ACPI: no \\_S3_ in the DSDT: no S3"),
     }
     match aml::root_routes(bytes) {
         Some((routes, entries)) => {
@@ -732,6 +696,7 @@ pub fn init(rsdp: Option<u64>) {
     };
     madt(rsdp);
     dmar(rsdp);
+    fadt(rsdp);
     dsdt(rsdp);
     // MCFG: 44 bytes of header, then 16 bytes for each segment's window:
     // its base, segment number, and first and last bus.

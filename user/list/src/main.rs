@@ -60,44 +60,6 @@ fn call(m: [u64; 4], grant: Option<u64>) -> Option<[u64; 4]> {
     (r.status == 0).then_some(r.msg)
 }
 
-/// Puts the toolkit's clipboard (just copied or cut) in the desktop's,
-/// through window `n`, which has the keyboard focus.
-fn push_clipboard(ui: &Ui, n: u64) {
-    let text = ui.clipboard().as_bytes();
-    if text.is_empty() {
-        let _ = call(window::copy(n, 0, 0), None);
-    }
-    for (k, chunk) in text.chunks(8).enumerate() {
-        let mut word = [0u8; 8];
-        word[..chunk.len()].copy_from_slice(chunk);
-        let _ = call(window::copy(n, k as u64 * 8, u64::from_le_bytes(word)), None);
-    }
-}
-
-/// Hands the desktop's clipboard to the toolkit to paste (through window
-/// `n`, which has the keyboard focus); if the compositor refuses, the
-/// toolkit pastes what this application last copied.
-fn pull_clipboard(ui: &mut Ui, n: u64) {
-    let mut text = [0u8; window::CLIPBOARD_BYTES as usize];
-    let (mut at, mut len) = (0, 0);
-    while at < text.len() {
-        let Some(m) = call(window::paste(n, at as u64), None).filter(|m| m[0] == 0) else {
-            return;
-        };
-        len = (m[2] as usize).min(text.len());
-        for (k, b) in m[1].to_le_bytes().into_iter().enumerate() {
-            if at + k < len {
-                text[at + k] = b;
-            }
-        }
-        at += 8;
-        if at >= len {
-            break;
-        }
-    }
-    ui.set_clipboard(&text[..len]);
-}
-
 fn ok(m: Option<[u64; 4]>) -> bool {
     m.is_some_and(|m| m[0] == 0)
 }
@@ -305,13 +267,43 @@ impl App {
         say!("removed \"{}\"", core::str::from_utf8(&item[..n]).unwrap_or("?"));
     }
 
+    /// Puts what was copied in the compositor's clipboard, for any app to
+    /// paste.
+    fn give_clipboard(&mut self) {
+        let Some(n) = self.window else { return };
+        let (words, used) = self.ui.clipboard_words();
+        let put = (0..used).all(|p| ok(call(window::clip_put(n, p as u64, words[p]), None)));
+        say!("copied \"{}\" to the clipboard{}", self.ui.clipboard(), if put { "" } else { " (refused)" });
+    }
+
+    /// Takes the compositor's clipboard (on getting the focus): what
+    /// Control-V pastes, whichever app it was copied in.
+    fn take_clipboard(&mut self) {
+        let Some(n) = self.window else { return };
+        let mut b = [0u8; window::CLIPBOARD_BYTES as usize];
+        let mut len = 0;
+        for p in 0..b.len() / 8 {
+            let Some(m) = call(window::clip_get(n, p as u64), None).filter(|m| m[0] == 0) else { return };
+            b[p * 8..p * 8 + 8].copy_from_slice(&m[1].to_le_bytes());
+            len = (m[2] as usize).min(b.len());
+            if len < p * 8 + 8 {
+                break;
+            }
+        }
+        let had = self.ui.clipboard().as_bytes() == &b[..len];
+        self.ui.set_clipboard(&b[..len]);
+        if !had {
+            say!("the clipboard holds \"{}\"", self.ui.clipboard());
+        }
+    }
+
     /// One event from the compositor; false once the window is closed.
     fn event(&mut self, kind: u64, a: u64, b: u64) -> bool {
         let (x, y) = (a as u16 as i16 as i32, (a >> 16) as u16 as i16 as i32);
         let e = match kind {
             window::POINTER => Event::Pointer { x, y, buttons: b },
             window::WHEEL => Event::Wheel { x, y, up: b as u32 as i32 },
-            window::KEY => Event::Key { usage: a, down: b & 1 == 1, modifiers: (b >> 8) as u8, layout: (b >> 16) as u8 },
+            window::KEY => Event::from_key(a, b),
             window::FOCUS => Event::Focus(a == 1),
             window::LEAVE => Event::Leave,
             window::MOVED => {
@@ -335,15 +327,12 @@ impl App {
         let f = self.w.field;
         let field = |ui: &Ui| (ui.widget(f).text, ui.cursor(f), ui.selection(f));
         let (field_before, list_before) = (field(&self.ui), self.list_state());
-        // The paste key: what the desktop's clipboard holds is pasted.
-        if let (Event::Key { usage, down: true, modifiers, .. }, Some(n)) = (e, self.window) {
-            if superior_toolkit::is_paste(usage, modifiers) {
-                pull_clipboard(&mut self.ui, n);
-            }
+        if e == Event::Focus(true) {
+            self.take_clipboard();
         }
         let r = self.ui.event(e);
-        if let (true, Some(n)) = (r.copied, self.window) {
-            push_clipboard(&self.ui, n);
+        if r.copied {
+            self.give_clipboard();
         }
         let mut damage = r.damage;
         if r.picked.is_some() {

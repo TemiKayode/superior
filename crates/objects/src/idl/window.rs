@@ -61,23 +61,24 @@
 /// Icons: a client may say what its window is (`SET_ICON`), a number the
 /// desktop shell draws a picture for, and a manager may ask (`ICON`).
 ///
-/// Keys held down repeat: after `REPEAT_DELAY` ticks the window with the
-/// focus gets the key pressed again every `REPEAT_EVERY` ticks, `b`'s
-/// `REPEAT` bit set, until it is let go or the focus moves.
+/// The clipboard (`CLIP_PUT`, `CLIP_GET`): text copied in one app to be
+/// pasted in any other. Only the client of the window with the keyboard
+/// focus may put text there or read it, so an app in the background can
+/// neither read what the user copied nor change it. A restarted
+/// compositor's clipboard is empty.
 ///
-/// Keyboard layouts: the compositor keeps one for the whole desktop and
-/// puts it in every key event, for the client to read the key's usage
-/// with; a manager sets it (`SET_LAYOUT`), and Super+Space moves to the
-/// next.
+/// Key repeat: a key held (not a modifier) is pressed again for the window
+/// with the focus every `REPEAT_INTERVAL` ms once it has been held
+/// `REPEAT_DELAY` ms, until it is let go, another key is pressed or the
+/// focus moves.
 ///
-/// The clipboard: one, shared by every client, of up to `CLIPBOARD_BYTES`
-/// bytes. Only the client whose window has the keyboard focus may put
-/// text in it (`COPY`) or read it (`PASTE`), so a window in the background
-/// can neither read what the user copied nor change what they paste.
+/// Keyboard layouts: each `KEY` event carries the character the key types
+/// under the system's layout, which a manager sets (`SET_LAYOUT`); apps
+/// type that, and take shortcuts (Control and a letter) by the key's place.
 pub mod window {
     use crate::interfaces::Status;
 
-    pub const VERSION: u64 = 10;
+    pub const VERSION: u64 = 12;
 
     /// The most windows on the screen, all clients together.
     pub const MAX_WINDOWS: u64 = 8;
@@ -87,9 +88,9 @@ pub mod window {
 
     /// The kinds of event `NEXT` gives, and what `a` and `b` say.
     /// A key went down or up while the window had the focus: `a` is its USB
-    /// HID usage, `b` is 1 if pressed and 0 if released (with `REPEAT` set if
-    /// it repeats a key held down), the modifier byte in bits 8 to 15 and the
-    /// keyboard layout (`LAYOUT_US` and on) in bits 16 to 23.
+    /// HID usage, `b` is 1 if pressed and 0 if released (3 if pressed again
+    /// by key repeat), with the modifier byte in bits 8 to 15 and the ASCII
+    /// character the key types under the layout in bits 16 to 23 (0 if none).
     pub const KEY: u64 = 1;
 
     /// The pointer moved over the window (or anywhere, while it is held to the
@@ -163,28 +164,26 @@ pub mod window {
     /// The most bytes of a window's title.
     pub const TITLE_BYTES: u64 = 16;
 
-    /// A key event's `b`: the key repeats one held down.
-    pub const REPEAT: u64 = 2;
+    /// The most bytes the clipboard holds.
+    pub const CLIPBOARD_BYTES: u64 = 32;
 
-    /// How long a key is held before it repeats, and how often it then does,
-    /// in ticks (100 a second).
-    pub const REPEAT_DELAY: u64 = 50;
+    /// How long a key is held before it repeats, and how often it does then,
+    /// in milliseconds.
+    pub const REPEAT_DELAY: u64 = 500;
 
-    pub const REPEAT_EVERY: u64 = 3;
+    pub const REPEAT_INTERVAL: u64 = 50;
 
-    /// Keyboard layouts, as key events carry them.
+    /// The keyboard layouts: what a key types by its place on the keyboard
+    /// (only ASCII; a key typing anything else, or a dead key, types nothing).
     pub const LAYOUT_US: u64 = 0;
 
     pub const LAYOUT_UK: u64 = 1;
 
-    pub const LAYOUT_DE: u64 = 2;
+    pub const LAYOUT_DVORAK: u64 = 2;
 
-    pub const LAYOUT_FR: u64 = 3;
+    pub const LAYOUT_FRENCH: u64 = 3;
 
     pub const LAYOUTS: u64 = 4;
-
-    /// The most bytes the clipboard holds.
-    pub const CLIPBOARD_BYTES: u64 = 64;
 
     /// The screen's size, and how many windows are shown on it (every
     /// client's).
@@ -454,8 +453,51 @@ pub mod window {
         }
     }
 
-    /// The keyboard layout key events carry.
-    pub const LAYOUT: u64 = 19;
+    /// Puts 8 bytes in the clipboard at byte `8 * part` (`bytes`, the first in
+    /// its low byte); part 0 empties it first. Its text ends at its first zero
+    /// byte. `Denied` unless the window has the keyboard focus; `Invalid` past
+    /// `CLIPBOARD_BYTES`.
+    pub const CLIP_PUT: u64 = 19;
+    /// The message of a `CLIP_PUT` call.
+    pub const fn clip_put(window: u64, part: u64, bytes: u64) -> [u64; 4] {
+        [CLIP_PUT, window, part, bytes]
+    }
+
+    /// The clipboard's 8 bytes at byte `8 * part` (as `CLIP_PUT` takes them) and
+    /// how long its text is. `Denied` unless the window has the keyboard focus;
+    /// `Invalid` past `CLIPBOARD_BYTES`.
+    pub const CLIP_GET: u64 = 20;
+    /// The message of a `CLIP_GET` call.
+    pub const fn clip_get(window: u64, part: u64) -> [u64; 4] {
+        [CLIP_GET, window, part, 0]
+    }
+    /// What a `CLIP_GET` call answers.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ClipGetReply {
+        pub bytes: u64,
+        pub len: u64,
+    }
+    /// Reads a `CLIP_GET` reply: its results, or the status it failed with.
+    pub fn clip_get_reply(m: [u64; 4]) -> Result<ClipGetReply, Status> {
+        match Status::from_u64(m[0]) {
+            Status::Ok => Ok(ClipGetReply {
+                bytes: m[1],
+                len: m[2],
+            }),
+            s => Err(s),
+        }
+    }
+
+    /// A manager's: has keys type under layout `layout` from now on. `Invalid`
+    /// for an unknown one.
+    pub const SET_LAYOUT: u64 = 21;
+    /// The message of a `SET_LAYOUT` call.
+    pub const fn set_layout(layout: u64) -> [u64; 4] {
+        [SET_LAYOUT, layout, 0, 0]
+    }
+
+    /// The keyboard layout keys type under.
+    pub const LAYOUT: u64 = 22;
     /// The message of a `LAYOUT` call.
     pub const fn layout() -> [u64; 4] {
         [LAYOUT, 0, 0, 0]
@@ -470,49 +512,6 @@ pub mod window {
         match Status::from_u64(m[0]) {
             Status::Ok => Ok(LayoutReply {
                 layout: m[1],
-            }),
-            s => Err(s),
-        }
-    }
-
-    /// A manager's: sets the keyboard layout. `Invalid` past `LAYOUTS`.
-    pub const SET_LAYOUT: u64 = 20;
-    /// The message of a `SET_LAYOUT` call.
-    pub const fn set_layout(layout: u64) -> [u64; 4] {
-        [SET_LAYOUT, layout, 0, 0]
-    }
-
-    /// Puts up to 8 bytes (`bytes`, the first in its low byte, a zero byte
-    /// ending them early) into the clipboard at `offset`; at offset 0 the
-    /// clipboard is emptied first. Window `window` must be the caller's and
-    /// have the keyboard focus, else `Denied`; `Invalid` past
-    /// `CLIPBOARD_BYTES`.
-    pub const COPY: u64 = 21;
-    /// The message of a `COPY` call.
-    pub const fn copy(window: u64, offset: u64, bytes: u64) -> [u64; 4] {
-        [COPY, window, offset, bytes]
-    }
-
-    /// Reads 8 bytes of the clipboard from `offset` (zeros past its end) and
-    /// how many it holds. Window `window` must be the caller's and have the
-    /// keyboard focus, else `Denied`.
-    pub const PASTE: u64 = 22;
-    /// The message of a `PASTE` call.
-    pub const fn paste(window: u64, offset: u64) -> [u64; 4] {
-        [PASTE, window, offset, 0]
-    }
-    /// What a `PASTE` call answers.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct PasteReply {
-        pub bytes: u64,
-        pub length: u64,
-    }
-    /// Reads a `PASTE` reply: its results, or the status it failed with.
-    pub fn paste_reply(m: [u64; 4]) -> Result<PasteReply, Status> {
-        match Status::from_u64(m[0]) {
-            Status::Ok => Ok(PasteReply {
-                bytes: m[1],
-                length: m[2],
             }),
             s => Err(s),
         }
