@@ -3704,15 +3704,15 @@ fn toolkit_pictures() -> Vec<(Option<Vec<u32>>, Option<(usize, usize)>)> {
     let first = draw(&ui);
     click(&mut ui, TOOLKIT_FIELD);
     for usage in [4, 7, 4] {
-        ui.event(Event::Key { usage, down: true, modifiers: 0 });
-        ui.event(Event::Key { usage, down: false, modifiers: 0 });
+        ui.event(Event::Key { usage, down: true, modifiers: 0, layout: 0 });
+        ui.event(Event::Key { usage, down: false, modifiers: 0, layout: 0 });
     }
     assert_eq!(ui.text(field), "ada");
     let typed = draw(&ui);
     // Back two, the 'd' deleted, "nn" typed there.
     let key = |ui: &mut superior_toolkit::Ui, usage: u64| {
-        ui.event(Event::Key { usage, down: true, modifiers: 0 });
-        ui.event(Event::Key { usage, down: false, modifiers: 0 });
+        ui.event(Event::Key { usage, down: true, modifiers: 0, layout: 0 });
+        ui.event(Event::Key { usage, down: false, modifiers: 0, layout: 0 });
     };
     for usage in [80, 80, 76, 17, 17] {
         key(&mut ui, usage);
@@ -4299,8 +4299,8 @@ fn greeter_typed_ui(home: bool) -> superior_toolkit::Ui {
     }
     let usages = LONG_NAME.bytes().map(|c| 4 + (c - b'a') as u64).chain(home.then_some(74));
     for usage in usages {
-        ui.event(Event::Key { usage, down: true, modifiers: 0 });
-        ui.event(Event::Key { usage, down: false, modifiers: 0 });
+        ui.event(Event::Key { usage, down: true, modifiers: 0, layout: 0 });
+        ui.event(Event::Key { usage, down: false, modifiers: 0, layout: 0 });
     }
     assert_eq!(ui.text(field), LONG_NAME);
     assert_eq!(ui.widget(field).scroll, if home { 0 } else { 3 });
@@ -4480,8 +4480,8 @@ impl ListUi {
 
     fn key(&mut self, usage: u64, modifiers: u8) -> superior_toolkit::Response {
         use superior_toolkit::Event;
-        let r = self.event(Event::Key { usage, down: true, modifiers });
-        self.event(Event::Key { usage, down: false, modifiers });
+        let r = self.event(Event::Key { usage, down: true, modifiers, layout: 0 });
+        self.event(Event::Key { usage, down: false, modifiers, layout: 0 });
         r
     }
 
