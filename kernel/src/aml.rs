@@ -725,3 +725,22 @@ pub fn explain(d: &[u8], say: &mut dyn FnMut(fmt::Arguments)) {
         say(format_args!("its Returns name no package"));
     }
 }
+
+/// Sleep state `n`'s `SLP_TYP` values for the PM1a and PM1b control
+/// registers, from the DSDT `d`'s `\_Sn_` package (its first two
+/// elements), if the DSDT names one where the walk reads it.
+pub fn sleep_type(d: &[u8], n: u8) -> Option<(u8, u8)> {
+    let aml = Aml::new(d);
+    let name = Path::ROOT.child([b'_', b'S', b'0' + n, b'_'])?;
+    let (_, DefAt::Name(o)) = aml.lookup(core::iter::once(name))? else {
+        return None;
+    };
+    if aml.byte(o)? != 0x12 {
+        return None;
+    }
+    let (body, _) = aml.package(o + 1)?;
+    // The element count, then the elements.
+    let (a, next) = aml.integer(body + 1)?;
+    let b = aml.integer(next).map_or(0, |(b, _)| b);
+    Some((a as u8, b as u8))
+}

@@ -6006,6 +6006,7 @@ fn uefi_test(arch: Arch) -> Result<(), String> {
             "Superior microkernel",
             "[ok] ACPI: 8 of 10 CPUs listed taken (2 not enabled), APIC IDs [0, 1, 2, 3, 4, 8, 9, 10]",
             "[ok] ACPI: no DMAR (no VT-d)",
+            "[ok] ACPI sleep: S3 ",
             &no_dbc("COM1"),
             "[ok] 8 CPUs online",
             "superior> ",

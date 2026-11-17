@@ -383,8 +383,10 @@ pub enum Event {
     Wheel { x: i32, y: i32, up: i32 },
     /// The pointer left the window.
     Leave,
-    /// A key (its USB HID usage) went down or up, with the modifier byte.
-    Key { usage: u64, down: bool, modifiers: u8 },
+    /// A key (its USB HID usage) went down or up, with the modifier byte
+    /// and the keyboard layout to read it with (`window::LAYOUT_US` and
+    /// on: [`character_in`]). A key held down comes again, down.
+    Key { usage: u64, down: bool, modifiers: u8, layout: u8 },
     /// The window got or lost the keyboard focus.
     Focus(bool),
 }
@@ -400,33 +402,158 @@ pub struct Response {
     pub entered: Option<Id>,
     /// The list whose chosen item changed.
     pub picked: Option<Id>,
+    /// Text was copied or cut to the clipboard ([`Ui::clipboard`]): the
+    /// application puts it in the desktop's (the compositor's `COPY`).
+    pub copied: bool,
 }
 
-/// The character a key types, if it types one: `usage` is its USB HID
-/// usage, `modifiers` the modifier byte (Shift is bit 1 or bit 5).
+/// The character a key types on a US keyboard, if it types one: `usage`
+/// is its USB HID usage, `modifiers` the modifier byte (Shift is bit 1 or
+/// bit 5).
 pub fn character(usage: u64, modifiers: u8) -> Option<u8> {
-    let shift = modifiers & SHIFT != 0;
-    Some(match usage {
-        4..=29 => (if shift { b'A' } else { b'a' }) + (usage - 4) as u8,
-        30..=38 if !shift => b'1' + (usage - 30) as u8,
-        39 if !shift => b'0',
-        30 => b'!',
-        31 => b'@',
-        44 => b' ',
-        45 => if shift { b'_' } else { b'-' },
-        46 => if shift { b'+' } else { b'=' },
-        51 => if shift { b':' } else { b';' },
-        52 => if shift { b'"' } else { b'\'' },
-        54 => if shift { b'<' } else { b',' },
-        55 => if shift { b'>' } else { b'.' },
-        56 => if shift { b'?' } else { b'/' },
-        _ => return None,
-    })
+    character_in(LAYOUT_US, usage, modifiers)
 }
 
-/// The modifier byte's Shift and Control bits (left or right).
+/// Keyboard layouts, as the compositor's key events carry them (the
+/// `window` interface's `LAYOUT_US` and on).
+pub const LAYOUT_US: u8 = 0;
+pub const LAYOUT_UK: u8 = 1;
+pub const LAYOUT_DE: u8 = 2;
+pub const LAYOUT_FR: u8 = 3;
+
+/// The character a key types in keyboard layout `layout`, if it types an
+/// ASCII one (the font has no others: a key for one, such as the German
+/// layout's umlauts, types nothing). AltGr is the right Alt key (bit 6).
+pub fn character_in(layout: u8, usage: u64, modifiers: u8) -> Option<u8> {
+    let shift = modifiers & SHIFT != 0;
+    let altgr = modifiers & ALTGR != 0;
+    // Letters, by layout: German swaps Y and Z; French has A and Q, Z and
+    // W swapped, and M on the key right of L.
+    let letter = |u: u64| -> Option<u8> {
+        let base = match (layout, u) {
+            (LAYOUT_DE, 28) => b'z',
+            (LAYOUT_DE, 29) => b'y',
+            (LAYOUT_FR, 4) => b'q',
+            (LAYOUT_FR, 20) => b'a',
+            (LAYOUT_FR, 26) => b'z',
+            (LAYOUT_FR, 29) => b'w',
+            (LAYOUT_FR, 16) => return None,
+            (_, 4..=29) => b'a' + (u - 4) as u8,
+            (LAYOUT_FR, 51) => b'm',
+            _ => return None,
+        };
+        Some(if shift { base.to_ascii_uppercase() } else { base })
+    };
+    if !altgr || !matches!(layout, LAYOUT_DE | LAYOUT_FR) {
+        if let Some(c) = letter(usage) {
+            return Some(c);
+        }
+    }
+    // Space, and the rest by layout: (plain, Shift, AltGr), 0 for none.
+    if usage == 44 {
+        return Some(b' ');
+    }
+    let (plain, shifted, alt): (u8, u8, u8) = match layout {
+        LAYOUT_DE => match usage {
+            30 => (b'1', b'!', 0),
+            31 => (b'2', b'"', 0),
+            32 => (b'3', 0, 0),
+            33 => (b'4', b'$', 0),
+            34 => (b'5', b'%', 0),
+            35 => (b'6', b'&', 0),
+            36 => (b'7', b'/', b'{'),
+            37 => (b'8', b'(', b'['),
+            38 => (b'9', b')', b']'),
+            39 => (b'0', b'=', b'}'),
+            45 => (0, b'?', b'\\'),
+            46 => (0, b'`', 0),
+            48 => (b'+', b'*', b'~'),
+            49 | 50 => (b'#', b'\'', 0),
+            53 => (b'^', 0, 0),
+            54 => (b',', b';', 0),
+            55 => (b'.', b':', 0),
+            56 => (b'-', b'_', 0),
+            100 => (b'<', b'>', b'|'),
+            20 => (0, 0, b'@'),
+            _ => (0, 0, 0),
+        },
+        LAYOUT_FR => match usage {
+            30 => (b'&', b'1', 0),
+            31 => (0, b'2', b'~'),
+            32 => (b'"', b'3', b'#'),
+            33 => (b'\'', b'4', b'{'),
+            34 => (b'(', b'5', b'['),
+            35 => (b'-', b'6', b'|'),
+            36 => (0, b'7', b'`'),
+            37 => (b'_', b'8', b'\\'),
+            38 => (0, b'9', b'^'),
+            39 => (0, b'0', b'@'),
+            45 => (b')', 0, b']'),
+            46 => (b'=', b'+', b'}'),
+            47 => (b'^', 0, 0),
+            48 => (b'$', 0, 0),
+            49 | 50 => (b'*', 0, 0),
+            52 => (0, b'%', 0),
+            16 => (b',', b'?', 0),
+            54 => (b';', b'.', 0),
+            55 => (b':', b'/', 0),
+            56 => (b'!', 0, 0),
+            100 => (b'<', b'>', 0),
+            _ => (0, 0, 0),
+        },
+        _ => {
+            let uk = layout == LAYOUT_UK;
+            match usage {
+                30 => (b'1', b'!', 0),
+                31 => (b'2', if uk { b'"' } else { b'@' }, 0),
+                32 => (b'3', if uk { 0 } else { b'#' }, 0),
+                33 => (b'4', b'$', 0),
+                34 => (b'5', b'%', 0),
+                35 => (b'6', b'^', 0),
+                36 => (b'7', b'&', 0),
+                37 => (b'8', b'*', 0),
+                38 => (b'9', b'(', 0),
+                39 => (b'0', b')', 0),
+                45 => (b'-', b'_', 0),
+                46 => (b'=', b'+', 0),
+                47 => (b'[', b'{', 0),
+                48 => (b']', b'}', 0),
+                49 | 50 if uk => (b'#', b'~', 0),
+                49 | 50 => (b'\\', b'|', 0),
+                51 => (b';', b':', 0),
+                52 if uk => (b'\'', b'@', 0),
+                52 => (b'\'', b'"', 0),
+                53 => (b'`', if uk { 0 } else { b'~' }, 0),
+                54 => (b',', b'<', 0),
+                55 => (b'.', b'>', 0),
+                56 => (b'/', b'?', 0),
+                100 => (b'\\', b'|', 0),
+                _ => (0, 0, 0),
+            }
+        }
+    };
+    let c = if altgr && matches!(layout, LAYOUT_DE | LAYOUT_FR) {
+        alt
+    } else if shift {
+        shifted
+    } else {
+        plain
+    };
+    (c != 0).then_some(c)
+}
+
+/// Whether a key is the paste shortcut (Control+V): the application
+/// fetches the desktop's clipboard (the compositor's `PASTE`) and hands
+/// it to [`Ui::set_clipboard`] before passing the key on.
+pub fn is_paste(usage: u64, modifiers: u8) -> bool {
+    usage == KEY_V && modifiers & CONTROL != 0
+}
+
+/// The modifier byte's Shift and Control bits (left or right), and AltGr
+/// (the right Alt).
 const SHIFT: u8 = 0x22;
 const CONTROL: u8 = 0x11;
+const ALTGR: u8 = 0x40;
 
 const BACKSPACE: u64 = 42;
 const ENTER: u64 = 40;
@@ -736,6 +863,12 @@ impl Ui {
         self.clipboard.as_str()
     }
 
+    /// Replaces what is pasted: the desktop's clipboard, fetched by the
+    /// application when the paste key comes ([`is_paste`]).
+    pub fn set_clipboard(&mut self, text: &[u8]) {
+        self.clipboard = Text::new(text);
+    }
+
     /// Sets widget `id`'s text: the part of the window to show again. A
     /// field's cursor goes to its end, nothing selected.
     pub fn set_text(&mut self, id: Id, text: &str) -> Rect {
@@ -990,10 +1123,10 @@ impl Ui {
                     r.damage = self.rect(self.field);
                 }
             }
-            Event::Key { usage, down, modifiers } => {
+            Event::Key { usage, down, modifiers, layout } => {
                 self.modifiers = modifiers;
                 match self.keyboard() {
-                    Some(id) if down && self.widgets[id].kind == Kind::Field => self.field_key(id, usage, modifiers, &mut r),
+                    Some(id) if down && self.widgets[id].kind == Kind::Field => self.field_key(id, usage, modifiers, layout, &mut r),
                     Some(id) if down && self.widgets[id].kind == Kind::List => self.list_key(id, usage, &mut r),
                     _ => {}
                 }
@@ -1095,7 +1228,7 @@ impl Ui {
     }
 
     /// A key down for field `id`.
-    fn field_key(&mut self, id: Id, usage: u64, modifiers: u8, r: &mut Response) {
+    fn field_key(&mut self, id: Id, usage: u64, modifiers: u8, layout: u8, r: &mut Response) {
         let (shift, control) = (modifiers & SHIFT != 0, modifiers & CONTROL != 0);
         let mut w = self.widgets[id];
         let before = (w.text, w.cursor, w.anchor, w.scroll);
@@ -1122,6 +1255,7 @@ impl Ui {
             KEY_C | KEY_X if control => {
                 if let Some((a, b)) = sel {
                     self.clipboard = Text::new(&w.text.as_bytes()[a..b]);
+                    r.copied = true;
                     if usage == KEY_X {
                         w.cut();
                     }
@@ -1150,7 +1284,7 @@ impl Ui {
             }
             ENTER => r.entered = Some(id),
             _ if !control => {
-                if let Some(c) = character(usage, modifiers) {
+                if let Some(c) = character_in(layout, usage, modifiers) {
                     w.cut();
                     if w.text.insert(w.cursor, c) {
                         w.cursor += 1;
@@ -1223,8 +1357,8 @@ mod tests {
     }
 
     fn key(ui: &mut Ui, usage: u64, modifiers: u8) -> Response {
-        let r = ui.event(Event::Key { usage, down: true, modifiers });
-        ui.event(Event::Key { usage, down: false, modifiers });
+        let r = ui.event(Event::Key { usage, down: true, modifiers, layout: LAYOUT_US });
+        ui.event(Event::Key { usage, down: false, modifiers, layout: LAYOUT_US });
         r
     }
 
@@ -1465,6 +1599,72 @@ mod tests {
     }
 
     #[test]
+    fn layouts_read_keys_their_way() {
+        const SHIFT_L: u8 = 0x02;
+        const ALT_GR: u8 = 0x40;
+        // US: Shift+2 is @; UK: ", with @ on the quote key.
+        assert_eq!(character_in(LAYOUT_US, 31, SHIFT_L), Some(b'@'));
+        assert_eq!(character_in(LAYOUT_UK, 31, SHIFT_L), Some(b'"'));
+        assert_eq!(character_in(LAYOUT_UK, 52, SHIFT_L), Some(b'@'));
+        assert_eq!(character_in(LAYOUT_UK, 32, SHIFT_L), None, "the pound sign is not ASCII");
+        // German: Y and Z swapped, AltGr+Q is @, Shift+7 is /.
+        assert_eq!(character_in(LAYOUT_DE, 28, 0), Some(b'z'));
+        assert_eq!(character_in(LAYOUT_DE, 29, SHIFT_L), Some(b'Y'));
+        assert_eq!(character_in(LAYOUT_DE, 20, ALT_GR), Some(b'@'));
+        assert_eq!(character_in(LAYOUT_DE, 20, 0), Some(b'q'));
+        assert_eq!(character_in(LAYOUT_DE, 36, SHIFT_L), Some(b'/'));
+        assert_eq!(character_in(LAYOUT_DE, 47, 0), None, "no umlauts in the font");
+        // French: A and Q, Z and W swapped, M right of L, digits shifted.
+        assert_eq!(character_in(LAYOUT_FR, 20, 0), Some(b'a'));
+        assert_eq!(character_in(LAYOUT_FR, 4, 0), Some(b'q'));
+        assert_eq!(character_in(LAYOUT_FR, 26, 0), Some(b'z'));
+        assert_eq!(character_in(LAYOUT_FR, 51, SHIFT_L), Some(b'M'));
+        assert_eq!(character_in(LAYOUT_FR, 16, 0), Some(b','));
+        assert_eq!(character_in(LAYOUT_FR, 30, 0), Some(b'&'));
+        assert_eq!(character_in(LAYOUT_FR, 30, SHIFT_L), Some(b'1'));
+        assert_eq!(character_in(LAYOUT_FR, 39, ALT_GR), Some(b'@'));
+        // Every layout: space, and nothing for Enter.
+        for l in [LAYOUT_US, LAYOUT_UK, LAYOUT_DE, LAYOUT_FR] {
+            assert_eq!(character_in(l, 44, 0), Some(b' '));
+            assert_eq!(character_in(l, 40, 0), None);
+        }
+    }
+
+    #[test]
+    fn a_field_types_in_the_layout_its_keys_come_with() {
+        let (mut ui, field, _, _) = greeter();
+        press(&mut ui, 100, 40);
+        ui.event(Event::Focus(true));
+        for usage in [28, 29] {
+            ui.event(Event::Key { usage, down: true, modifiers: 0, layout: LAYOUT_DE });
+        }
+        assert_eq!(ui.text(field), "zy");
+    }
+
+    #[test]
+    fn a_held_key_types_again_and_copies_are_announced() {
+        let (mut ui, field, _, _) = greeter();
+        press(&mut ui, 100, 40);
+        ui.event(Event::Focus(true));
+        // Down three times (the compositor's repeats), then up once.
+        for _ in 0..3 {
+            ui.event(Event::Key { usage: 4, down: true, modifiers: 0, layout: LAYOUT_US });
+        }
+        ui.event(Event::Key { usage: 4, down: false, modifiers: 0, layout: LAYOUT_US });
+        assert_eq!(ui.text(field), "aaa");
+        // Control+A, Control+C: copied, and said so; a plain key is not.
+        key(&mut ui, KEY_A, 0x01);
+        assert!(key(&mut ui, KEY_C, 0x01).copied);
+        assert_eq!(ui.clipboard(), "aaa");
+        assert!(!key(&mut ui, 5, 0).copied);
+        // The desktop's clipboard, set before the paste key, is pasted.
+        assert!(is_paste(KEY_V, 0x10) && !is_paste(KEY_V, 0) && !is_paste(KEY_C, 0x01));
+        ui.set_clipboard(b"xyz");
+        key(&mut ui, KEY_V, 0x01);
+        assert_eq!(ui.text(field), "bxyz");
+    }
+
+    #[test]
     fn keys_type_characters() {
         assert_eq!(character(4, 0), Some(b'a'));
         assert_eq!(character(29, 0x20), Some(b'Z'));
@@ -1643,9 +1843,9 @@ mod tests {
         key(&mut ui, KEY_C, 0x01);
         assert_eq!((ui.clipboard(), ui.text(field)), ("oh", "helohelo"));
         // Shift and a press stretch it; Backspace takes it out.
-        ui.event(Event::Key { usage: 225, down: true, modifiers: 0x02 });
+        ui.event(Event::Key { usage: 225, down: true, modifiers: 0x02, layout: LAYOUT_US });
         press(&mut ui, gap(7), 40);
-        ui.event(Event::Key { usage: 225, down: false, modifiers: 0 });
+        ui.event(Event::Key { usage: 225, down: false, modifiers: 0, layout: LAYOUT_US });
         assert_eq!(ui.selection(field), Some((3, 7)));
         key(&mut ui, BACKSPACE, 0);
         assert_eq!((ui.text(field), ui.cursor(field)), ("helo", 3));
