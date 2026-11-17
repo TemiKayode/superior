@@ -45,6 +45,7 @@ pub fn _print(args: fmt::Arguments) {
     // never interrupt code holding the lock.
     let _ = CONSOLE.lock().write_fmt(args);
     crate::dbc::print(args);
+    crate::klog::print(args);
 }
 
 #[macro_export]

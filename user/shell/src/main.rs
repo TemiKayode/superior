@@ -18,6 +18,7 @@
 //! | 5 | I/O port 0xf4, QEMU's exit device (emulated on AArch64) |
 //! | 10, 11 | (`console.manifest`) the PS/2 controller's data and status ports |
 //! | 12 | (`console.manifest`) the boot framebuffer, as device memory |
+//! | 14 | (`console.manifest`) the PS/2 keyboard's interrupt line |
 //!
 //! Given the PS/2 controller and the framebuffer, the shell is also a
 //! console on the machine's own screen and keyboard ([`screen`], [`ps2`]),
@@ -51,6 +52,7 @@ const PS2_DATA: u64 = 10;
 const PS2_STATUS: u64 = 11;
 const FB_MEMORY: u64 = 12;
 const FB_FRAME: u64 = 13;
+const PS2_IRQ: u64 = 14;
 /// The echo thread's endpoint, in its own CSpace.
 const ECHO_SLOT: u64 = 0;
 
@@ -215,8 +217,9 @@ macro_rules! outln {
 }
 
 /// Next byte typed: read whatever the UART or the keyboard holds, else
-/// sleep until the UART's interrupt, or with a keyboard until the next
-/// tick at the latest (the keyboard is polled), on the same notification.
+/// sleep until the UART's or the keyboard's interrupt, on the same
+/// notification (a keyboard without its interrupt is polled: then until
+/// the next tick at the latest).
 fn get_byte() -> u8 {
     loop {
         if devices().uart {
@@ -228,12 +231,17 @@ fn get_byte() -> u8 {
             if let Some(b) = k.poll() {
                 return b;
             }
-            syscall(Syscall::TimerSignal, UART_NTFN, [1, 0, 0, 0]);
+            if !k.interrupts() {
+                syscall(Syscall::TimerSignal, UART_NTFN, [1, 0, 0, 0]);
+            }
         }
         syscall(Syscall::Wait, UART_NTFN, [0; 4]);
         if devices().uart {
             uart::clear_interrupt();
             syscall(Syscall::IrqAck, UART_IRQ, [0; 4]);
+        }
+        if let Some(k) = devices().keyboard.as_ref() {
+            k.ack();
         }
     }
 }
@@ -272,6 +280,8 @@ fn help() {
     outln!("  echo <text>     print <text>");
     outln!("  sleep <ticks>   sleep on the timer notification (100 ticks a second)");
     outln!("  ipc [rounds]    time call/reply round trips to a thread this shell starts");
+    outln!("  log [text]      the kernel's boot log (only lines with <text>)");
+    outln!("  clear           clear the screen");
     outln!("  shutdown        power off (exits QEMU)");
     if devices().keyboard.is_some() {
         outln!("  reboot          restart the machine (through the keyboard controller)");
@@ -457,6 +467,99 @@ fn ipc(arg: &str, started: &mut bool) {
     );
 }
 
+/// Clears the screen, and a serial terminal (ANSI: erase all, cursor home).
+fn clear() {
+    if devices().uart {
+        for &b in b"\x1b[2J\x1b[H" {
+            uart::write(b);
+        }
+    }
+    screen::clear();
+}
+
+/// The kernel's log as read back, kept here (static, not on the shell's
+/// small stack): as much as the kernel keeps.
+const LOG_MAX: usize = 32 * 1024;
+static mut LOG: [u8; LOG_MAX] = [0; LOG_MAX];
+const MORE: &str = "-- more: any key, q to stop --";
+
+/// Prints the kernel's log (`KernelLog`), or only its lines that contain
+/// `filter`. The screen showed the boot log only until user space took
+/// it; this shows it again. With the screen as the only console, a
+/// screenful at a time.
+fn log(filter: &str) {
+    let first = syscall(Syscall::KernelLog, 0, [0; 4]);
+    if first.status != 0 {
+        outln!("the kernel does not keep its log here (error {})", first.status);
+        return;
+    }
+    // SAFETY: the shell's main thread is the only one touching it, and
+    // only here.
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(LOG) };
+    let total = (first.msg[0] as usize).min(LOG_MAX);
+    let mut at = 0;
+    while at < total {
+        let r = syscall(Syscall::KernelLog, at as u64, [0; 4]);
+        if r.status != 0 {
+            break;
+        }
+        for (i, b) in r.msg[1..4].iter().flat_map(|w| w.to_le_bytes()).enumerate() {
+            if at + i < total {
+                buf[at + i] = b;
+            }
+        }
+        at += 24;
+    }
+    let text = &buf[..at.min(total)];
+    let text = text.strip_suffix(b"\n").unwrap_or(text);
+    let filter = filter.trim().as_bytes();
+    // A page is the screen less a row for the "more" line.
+    let page = match screen::cells() {
+        Some((columns, rows)) if !devices().uart => Some((columns, rows.saturating_sub(1).max(1))),
+        _ => None,
+    };
+    let mut used = 0;
+    let mut shown = 0;
+    for line in text.split(|&b| b == b'\n') {
+        if !filter.is_empty() && !line.windows(filter.len()).any(|w| w == filter) {
+            continue;
+        }
+        if let Some((columns, rows)) = page {
+            let height = line.len().div_ceil(columns).max(1);
+            if used > 0 && used + height > rows {
+                if !more() {
+                    return;
+                }
+                used = 0;
+            }
+            used += height;
+        }
+        for &b in line {
+            put_byte(match b {
+                0x20..=0x7e => b,
+                b'\t' => b' ',
+                b'\r' => continue,
+                _ => b'?',
+            });
+        }
+        out!("\n");
+        shown += 1;
+    }
+    if shown == 0 {
+        outln!("no lines with {:?}", core::str::from_utf8(filter).unwrap_or(""));
+    }
+}
+
+/// Asks to go on; false if the answer is q. The question is rubbed out.
+fn more() -> bool {
+    out!("{MORE}");
+    let b = get_byte();
+    for _ in 0..MORE.len() {
+        out!("\x08 \x08");
+    }
+    !matches!(b, b'q' | b'Q')
+}
+
 fn shutdown() -> ! {
     outln!("powering off");
     syscall(Syscall::IoPortOut, EXIT_PORT, [0xf4, 4, 0x10, 0]);
@@ -474,7 +577,7 @@ pub extern "C" fn _start(_: u64) -> ! {
     let bound = syscall(Syscall::IrqSetNotification, UART_IRQ, [UART_NTFN, 0, 0, 0]);
     devices().uart = uart::present();
     let screen = screen::init(FB_MEMORY, FB_FRAME);
-    devices().keyboard = ps2::Keyboard::new(PS2_DATA, PS2_STATUS);
+    devices().keyboard = ps2::Keyboard::new(PS2_DATA, PS2_STATUS, PS2_IRQ, UART_NTFN);
     outln!();
     outln!("Superior shell. Type 'help' for commands.");
     if devices().uart && (mapped != 0 || bound.status != 0) {
@@ -484,7 +587,11 @@ pub extern "C" fn _start(_: u64) -> ! {
         );
     }
     if let Some((w, h)) = screen {
-        let keyboard = if devices().keyboard.is_some() { "the PS/2 keyboard" } else { "no keyboard" };
+        let keyboard = match devices().keyboard.as_ref() {
+            Some(k) if k.interrupts() => "the PS/2 keyboard on IRQ 1",
+            Some(_) => "the PS/2 keyboard",
+            None => "no keyboard",
+        };
         let serial = if devices().uart { "and COM1" } else { "no serial port" };
         outln!("Console on the screen ({w}x{h}), {keyboard}, {serial}.");
     }
@@ -502,6 +609,8 @@ pub extern "C" fn _start(_: u64) -> ! {
             "echo" => outln!("{arg}"),
             "sleep" => sleep(arg),
             "ipc" => ipc(arg, &mut echo_started),
+            "log" => log(arg),
+            "clear" => clear(),
             "shutdown" | "exit" => shutdown(),
             "reboot" => reboot(),
             other => outln!("unknown command: {other} (try 'help')"),

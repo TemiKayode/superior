@@ -16,8 +16,14 @@
 //! device whose `_CRS` is a fixed extended interrupt (QEMU's GSIA-GSIH).
 //! The PIC-mode package's links have `_CRS` methods and fail that.
 //!
-//! An opcode the walk does not know where it expects a definition ends it:
-//! the routing is then unknown, and legacy PCI interrupts unavailable.
+//! An opcode the walk does not know where it expects a definition, or a
+//! definition it cannot read, ends the scope it is in: the walk goes on
+//! after that scope (its end is known from above), so one odd definition
+//! hides only its neighbours that follow it. Where routing is still not
+//! found, [`explain`] says why, for the boot log.
+
+use core::cell::Cell;
+use core::fmt;
 
 /// A `_PRT` entry for a function on the root bus: GSI and how it signals.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,6 +63,33 @@ impl Path {
         *p.segs.get_mut(p.n)? = seg;
         p.n += 1;
         Some(p)
+    }
+}
+
+impl fmt::Display for Path {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("\\")?;
+        for (i, seg) in self.segs[..self.n].iter().enumerate() {
+            if i > 0 {
+                f.write_str(".")?;
+            }
+            for &b in seg {
+                write!(f, "{}", b as char)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Bytes as hex, for the log.
+struct Hex<'a>(&'a [u8]);
+
+impl fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        for (i, b) in self.0.iter().enumerate() {
+            write!(f, "{}{b:02x}", if i > 0 { " " } else { "" })?;
+        }
+        Ok(())
     }
 }
 
@@ -108,10 +141,18 @@ enum Def {
 
 struct Aml<'a> {
     d: &'a [u8],
+    /// Where the walk first gave up on the rest of a scope.
+    skipped: Cell<Option<usize>>,
 }
 
 fn lead(b: u8) -> bool {
     b.is_ascii_uppercase() || b == b'_'
+}
+
+impl<'a> Aml<'a> {
+    fn new(d: &'a [u8]) -> Self {
+        Aml { d, skipped: Cell::new(None) }
+    }
 }
 
 impl Aml<'_> {
@@ -235,73 +276,105 @@ impl Aml<'_> {
             return None;
         }
         while at < end {
-            let op = self.byte(at)?;
-            at = match op {
-                // Scope(name) { ... }
-                0x10 => {
-                    let (body, pend) = self.package(at + 1)?;
-                    let (n, body) = self.name(body)?;
-                    self.walk(body, pend, &n.in_scope(scope)?, depth + 1, visit)?;
-                    pend
-                }
-                // Name(name, object)
-                0x08 => {
-                    let (n, obj) = self.name(at + 1)?;
-                    visit(&n.in_scope(scope)?, Def::Name(obj));
-                    self.skip_data(obj)?
-                }
-                // Method(name, flags) { ... }
-                0x14 => {
-                    let (body, pend) = self.package(at + 1)?;
-                    let (n, body) = self.name(body)?;
-                    visit(&n.in_scope(scope)?, Def::Method(body + 1, pend));
-                    pend
-                }
-                // Alias(name, name)
-                0x06 => {
-                    let (_, next) = self.name(at + 1)?;
-                    self.name(next)?.1
-                }
-                // External(name, type, argument count)
-                0x15 => self.name(at + 1)?.1 + 2,
-                // If and Else: run-time choices, left alone.
-                0xa0 | 0xa1 => self.package(at + 1)?.1,
-                0x5b => {
-                    let ext = self.byte(at + 1)?;
-                    let at = at + 2;
-                    match ext {
-                        // Mutex(name, sync level), Event(name)
-                        0x01 => self.name(at)?.1 + 1,
-                        0x02 => self.name(at)?.1,
-                        // OperationRegion(name, space, offset, length)
-                        0x80 => {
-                            let (_, next) = self.name(at)?;
-                            let next = self.skip_arg(next + 1)?;
-                            self.skip_arg(next)?
-                        }
-                        // Field, IndexField, BankField: no names the
-                        // kernel needs.
-                        0x81 | 0x86 | 0x87 => self.package(at)?.1,
-                        // Device, Processor, PowerResource, ThermalZone:
-                        // scopes of their own, after some fixed fields.
-                        0x82 | 0x83 | 0x84 | 0x85 => {
-                            let (body, pend) = self.package(at)?;
-                            let (n, body) = self.name(body)?;
-                            let fixed = match ext {
-                                0x83 => 6,
-                                0x84 => 3,
-                                _ => 0,
-                            };
-                            self.walk(body + fixed, pend, &n.in_scope(scope)?, depth + 1, visit)?;
-                            pend
-                        }
-                        _ => return None,
+            match self.step(at, scope, depth, visit) {
+                Some(next) if next > at && next <= end => at = next,
+                _ => {
+                    // Not a definition the walk knows, or one it cannot
+                    // read: the rest of this scope is skipped, and the
+                    // first such place noted.
+                    if self.skipped.get().is_none() {
+                        self.skipped.set(Some(at));
                     }
+                    return Some(());
                 }
-                _ => return None,
-            };
+            }
         }
-        (at == end).then_some(())
+        Some(())
+    }
+
+    /// The one definition at `at` in `scope`, telling `visit` of it (and
+    /// walking it, if it is a scope): where it ends.
+    fn step(&self, at: usize, scope: &Path, depth: usize, visit: &mut dyn FnMut(&Path, Def)) -> Option<usize> {
+        let op = self.byte(at)?;
+        Some(match op {
+            // Scope(name) { ... }
+            0x10 => {
+                let (body, pend) = self.package(at + 1)?;
+                let (n, body) = self.name(body)?;
+                self.walk(body, pend, &n.in_scope(scope)?, depth + 1, visit)?;
+                pend
+            }
+            // Name(name, object)
+            0x08 => {
+                let (n, obj) = self.name(at + 1)?;
+                visit(&n.in_scope(scope)?, Def::Name(obj));
+                self.skip_data(obj)?
+            }
+            // Method(name, flags) { ... }
+            0x14 => {
+                let (body, pend) = self.package(at + 1)?;
+                let (n, body) = self.name(body)?;
+                visit(&n.in_scope(scope)?, Def::Method(body + 1, pend));
+                pend
+            }
+            // Alias(name, name)
+            0x06 => {
+                let (_, next) = self.name(at + 1)?;
+                self.name(next)?.1
+            }
+            // CreateDWordField, CreateWordField, CreateByteField,
+            // CreateBitField, CreateQWordField(buffer, index, name): the
+            // buffer and index as constants or names.
+            0x8a..=0x8d | 0x8f => {
+                let next = self.skip_arg(at + 1)?;
+                let next = self.skip_arg(next)?;
+                self.name(next)?.1
+            }
+            // External(name, type, argument count)
+            0x15 => self.name(at + 1)?.1 + 2,
+            // If and Else: run-time choices, left alone.
+            0xa0 | 0xa1 => self.package(at + 1)?.1,
+            0x5b => {
+                let ext = self.byte(at + 1)?;
+                let at = at + 2;
+                match ext {
+                    // Mutex(name, sync level), Event(name)
+                    0x01 => self.name(at)?.1 + 1,
+                    0x02 => self.name(at)?.1,
+                    // OperationRegion(name, space, offset, length)
+                    0x80 => {
+                        let (_, next) = self.name(at)?;
+                        let next = self.skip_arg(next + 1)?;
+                        self.skip_arg(next)?
+                    }
+                    // DataRegion(name, signature, OEM ID, OEM table ID)
+                    0x88 => {
+                        let (_, next) = self.name(at)?;
+                        let next = self.skip_arg(next)?;
+                        let next = self.skip_arg(next)?;
+                        self.skip_arg(next)?
+                    }
+                    // Field, IndexField, BankField: no names the
+                    // kernel needs.
+                    0x81 | 0x86 | 0x87 => self.package(at)?.1,
+                    // Device, Processor, PowerResource, ThermalZone:
+                    // scopes of their own, after some fixed fields.
+                    0x82 | 0x83 | 0x84 | 0x85 => {
+                        let (body, pend) = self.package(at)?;
+                        let (n, body) = self.name(body)?;
+                        let fixed = match ext {
+                            0x83 => 6,
+                            0x84 => 3,
+                            _ => 0,
+                        };
+                        self.walk(body + fixed, pend, &n.in_scope(scope)?, depth + 1, visit)?;
+                        pend
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        })
     }
 
     fn walk_all(&self, visit: &mut dyn FnMut(&Path, Def)) -> Option<()> {
@@ -365,61 +438,77 @@ impl Aml<'_> {
     /// Reads a routing package at `o` (defined in `scope`) into `routes`,
     /// if every entry reaches a GSI.
     fn table(&self, o: usize, scope: &Path) -> Option<(Routes, usize)> {
+        self.table_why(o, scope).ok()
+    }
+
+    /// As [`Aml::table`], or why not: the entry (from 0) and what is
+    /// wrong with it.
+    fn table_why(&self, o: usize, scope: &Path) -> Result<(Routes, usize), (usize, &'static str)> {
+        let head: (usize, &str) = (0, "not a package");
         // A package (its count a byte) or a variable package (its count
         // an integer, as QEMU's Arm tables write it).
-        let (count, first) = match self.byte(o)? {
-            0x12 => {
-                let (body, _) = self.package(o + 1)?;
-                (self.byte(body)? as usize, body + 1)
+        let (count, first) = match self.byte(o) {
+            Some(0x12) => {
+                let (body, _) = self.package(o + 1).ok_or(head)?;
+                (self.byte(body).ok_or(head)? as usize, body + 1)
             }
-            0x13 => {
-                let (body, _) = self.package(o + 1)?;
-                let (n, next) = self.integer(body)?;
-                (usize::try_from(n).ok()?, next)
+            Some(0x13) => {
+                let (body, _) = self.package(o + 1).ok_or(head)?;
+                let (n, next) = self.integer(body).ok_or(head)?;
+                (usize::try_from(n).map_err(|_| head)?, next)
             }
-            _ => return None,
+            _ => return Err(head),
         };
-        let (_, end) = self.package(o + 1)?;
+        let (_, end) = self.package(o + 1).ok_or(head)?;
         let mut routes: Routes = [[None; 4]; 32];
         // Links already looked up (each is named many times over).
         let mut links: [Option<([u8; 4], Option<Route>)>; 16] = [None; 16];
         let mut e = first;
-        for _ in 0..count {
-            if self.byte(e)? != 0x12 {
-                return None;
+        for i in 0..count {
+            let fail = |why: &'static str| (i, why);
+            if self.byte(e) != Some(0x12) {
+                return Err(fail("not a package"));
             }
-            let (fields, eend) = self.package(e + 1)?;
-            if self.byte(fields)? != 4 {
-                return None;
+            let (fields, eend) = self.package(e + 1).ok_or(fail("its length runs past the table"))?;
+            if self.byte(fields) != Some(4) {
+                return Err(fail("not four fields"));
             }
-            let (address, f) = self.integer(fields + 1)?;
-            let (pin, f) = self.integer(f)?;
+            let (address, f) = self.integer(fields + 1).ok_or(fail("the address is not a constant"))?;
+            let (pin, f) = self.integer(f).ok_or(fail("the pin is not a constant"))?;
             let route = match self.integer(f) {
                 // Source Zero: the index is the GSI; PCI's level, low.
-                Some((0, f)) => Route { gsi: self.integer(f)?.0 as u32, level: true, active_low: true },
+                Some((0, f)) => {
+                    let gsi = self.integer(f).ok_or(fail("the GSI is not a constant"))?.0;
+                    Route { gsi: gsi as u32, level: true, active_low: true }
+                }
                 _ => {
-                    let (n, _) = self.name(f)?;
-                    let key = n.segs[n.n.checked_sub(1)?];
-                    match links.iter().flatten().find(|(k, _)| *k == key) {
-                        Some((_, r)) => (*r)?,
+                    let (n, _) = self.name(f).ok_or(fail("the source is neither 0 nor a name"))?;
+                    let key = n.segs[n.n.checked_sub(1).ok_or(fail("the source's name is empty"))?];
+                    let r = match links.iter().flatten().find(|(k, _)| *k == key) {
+                        Some((_, r)) => *r,
                         None => {
                             let r = self.link(&n, scope);
                             if let Some(slot) = links.iter_mut().find(|s| s.is_none()) {
                                 *slot = Some((key, r));
                             }
-                            r?
+                            r
                         }
-                    }
+                    };
+                    r.ok_or(fail("its link device's _CRS is no fixed extended interrupt"))?
                 }
             };
             let dev = (address >> 16) as usize;
             if address & 0xffff != 0xffff || dev >= 32 || pin >= 4 {
-                return None;
+                return Err(fail("the address or pin is out of range"));
             }
             routes[dev][pin as usize] = Some(route);
             e = eend;
         }
-        (e <= end && count > 0).then_some((routes, count))
+        if e <= end && count > 0 {
+            Ok((routes, count))
+        } else {
+            Err((count, "the entries run past the package, or there are none"))
+        }
     }
 }
 
@@ -469,7 +558,7 @@ pub struct Window {
 /// (written out, or by name). Fills `out`, returning how many.
 #[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 pub fn root_windows(d: &[u8], out: &mut [Window]) -> Option<usize> {
-    let aml = Aml { d };
+    let aml = Aml::new(d);
     let bridge = aml.root_bridge()?;
     let buffer = match aml.lookup(core::iter::once(bridge.child(*b"_CRS")?))?.1 {
         DefAt::Name(o) => o,
@@ -536,7 +625,7 @@ pub fn root_windows(d: &[u8], out: &mut [Window]) -> Option<usize> {
 /// The root bridge's routes from the DSDT `d` (whole, header included),
 /// and how many entries its table has; `None` if the walk cannot tell.
 pub fn root_routes(d: &[u8]) -> Option<(Routes, usize)> {
-    let aml = Aml { d };
+    let aml = Aml::new(d);
     let bridge = aml.root_bridge()?;
     let (_, prt) = aml.lookup(core::iter::once(bridge.child(*b"_PRT")?))?;
     match prt {
@@ -546,6 +635,12 @@ pub fn root_routes(d: &[u8]) -> Option<(Routes, usize)> {
             // that reaches the I/O APIC throughout.
             while at < end {
                 if aml.byte(at)? == 0xa4 {
+                    // A package written out in the Return.
+                    if aml.byte(at + 1)? == 0x12 {
+                        if let Some(t) = aml.table(at + 1, &bridge) {
+                            return Some(t);
+                        }
+                    }
                     if let Some((n, next)) = aml.name(at + 1) {
                         let found = aml.lookup(n.candidates(&bridge));
                         if let Some((p, DefAt::Name(o))) = found {
@@ -561,5 +656,72 @@ pub fn root_routes(d: &[u8]) -> Option<(Routes, usize)> {
             }
             None
         }
+    }
+}
+
+/// Why [`root_routes`] finds no routes in the DSDT `d`, a line at a time
+/// to `say`: where the walk skipped, the root bridge, what its `_PRT` is,
+/// and for each package it returns, the first entry that cannot be read.
+pub fn explain(d: &[u8], say: &mut dyn FnMut(fmt::Arguments)) {
+    let aml = Aml::new(d);
+    let bridge = aml.root_bridge();
+    if let Some(at) = aml.skipped.get() {
+        let near = d.get(at..(at + 12).min(d.len())).unwrap_or(&[]);
+        say(format_args!("skipped a scope's rest from {at:#x}: {}", Hex(near)));
+    }
+    let Some(bridge) = bridge else {
+        say(format_args!("no root bridge (PNP0A08 or PNP0A03 as _HID or _CID)"));
+        return;
+    };
+    let prt = bridge.child(*b"_PRT").and_then(|p| aml.lookup(core::iter::once(p)));
+    let (at, end) = match prt {
+        None => {
+            say(format_args!("{bridge} has no _PRT"));
+            return;
+        }
+        Some((_, DefAt::Name(o))) => {
+            match aml.table_why(o, &bridge) {
+                Ok((_, n)) => say(format_args!("{bridge}._PRT, a package: {n} routes read")),
+                Err((i, why)) => say(format_args!("{bridge}._PRT, a package: entry {i}: {why}")),
+            }
+            return;
+        }
+        Some((_, DefAt::Method(at, end))) => (at, end),
+    };
+    let start = d.get(at..(at + 12).min(end)).unwrap_or(&[]);
+    say(format_args!("{bridge}._PRT, a method of {} bytes: {}", end - at, Hex(start)));
+    let mut returns = 0;
+    let mut at = at;
+    while at < end {
+        if aml.byte(at) != Some(0xa4) {
+            at += 1;
+            continue;
+        }
+        if aml.byte(at + 1) == Some(0x12) {
+            returns += 1;
+            match aml.table_why(at + 1, &bridge) {
+                Ok((_, n)) => say(format_args!("returns a package at {:#x}: {n} routes read", at + 1)),
+                Err((i, why)) => say(format_args!("returns a package at {:#x}: entry {i}: {why}", at + 1)),
+            }
+        } else if let Some((n, next)) = aml.name(at + 1) {
+            returns += 1;
+            match aml.lookup(n.candidates(&bridge)) {
+                Some((p, DefAt::Name(o))) => match aml.table_why(o, &p.parent()) {
+                    Ok((_, count)) => say(format_args!("returns {p}: {count} routes read")),
+                    Err((i, why)) => say(format_args!("returns {p}: entry {i}: {why}")),
+                },
+                Some((p, DefAt::Method(..))) => say(format_args!("returns {p}, a method: not read")),
+                None => {
+                    let last = n.segs[..n.n].last().copied().unwrap_or(*b"????");
+                    say(format_args!("returns {}: no such name found", core::str::from_utf8(&last).unwrap_or("????")));
+                }
+            }
+            at = next;
+            continue;
+        }
+        at += 1;
+    }
+    if returns == 0 {
+        say(format_args!("its Returns name no package"));
     }
 }

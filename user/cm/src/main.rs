@@ -370,7 +370,7 @@ impl<'a> Manager<'a> {
                         // A machine without an IOMMU (or a PS/2 controller,
                         // or a boot framebuffer) has none to give: the slot
                         // stays empty, and the component copes.
-                        if matches!(d, "iommu" | "intx" | "ps2" | "framebuffer") { Ok(()) } else { r }
+                        if matches!(d, "iommu" | "intx" | "ps2" | "ps2-irq" | "framebuffer") { Ok(()) } else { r }
                     }
                     None => return Err(("unknown device", 0)),
                 },
@@ -1204,7 +1204,7 @@ fn ticks() -> u64 {
 /// `intx` the legacy PCI interrupt lines likewise (absent where the
 /// kernel does not know the machine's routing: those slots stay empty);
 /// `ps2` the controller's two ports; the rest are one capability each
-/// (`iommu`, `ps2` and `framebuffer` may be absent). Returns
+/// (`iommu`, `ps2`, `ps2-irq` and `framebuffer` may be absent). Returns
 /// (first slot, count).
 fn device(name: &str) -> Option<(u64, u64)> {
     Some(match name {
@@ -1220,6 +1220,7 @@ fn device(name: &str) -> Option<(u64, u64)> {
         "pci-io" => (root::PCI_IO, 1),
         "ps2" => (root::PS2, root::PS2_COUNT),
         "framebuffer" => (root::FRAMEBUFFER, 1),
+        "ps2-irq" => (root::PS2_IRQ, 1),
         _ => return None,
     })
 }

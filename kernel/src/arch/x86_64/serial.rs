@@ -1,5 +1,6 @@
 //! COM1 serial console, and until user space starts the boot framebuffer
-//! too (`super::fbcon`), and USB's debug capability (`crate::dbc`). Everything here is debug output; user-facing
+//! too (`super::fbcon`), and USB's debug capability (`crate::dbc`), and kept in memory
+//! (`crate::klog`). Everything here is debug output; user-facing
 //! consoles are user-space services.
 
 use core::fmt::{self, Write};
@@ -26,6 +27,7 @@ pub fn _print(args: fmt::Arguments) {
         let _ = COM1.lock().write_fmt(args);
         super::fbcon::print(args);
         crate::dbc::print(args);
+        crate::klog::print(args);
     });
 }
 

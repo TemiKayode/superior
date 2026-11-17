@@ -57,6 +57,11 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
         idt[PIC_BASE + COM1_IRQ]
             .set_handler_addr(VirtAddr::new(syscall::com1_entry as *const () as u64));
     }
+    // SAFETY: ps2_entry is a naked interrupt entry like timer_entry.
+    unsafe {
+        idt[PIC_BASE + PS2_IRQ]
+            .set_handler_addr(VirtAddr::new(syscall::ps2_entry as *const () as u64));
+    }
     for (&line, entry) in INTX_LINES.iter().zip(syscall::INTX_ENTRIES) {
         // SAFETY: each entry saves the user frame like the timer's.
         unsafe {
@@ -82,6 +87,10 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
 pub const PIC_BASE: u8 = 0x20;
 /// COM1's interrupt line (its ISA IRQ), handed to the serial driver.
 pub const COM1_IRQ: u8 = 4;
+/// The PS/2 controller's keyboard line (ISA IRQ 1), handed to the driver
+/// of a laptop's built-in keyboard. Like COM1's, it arrives on vector
+/// `PIC_BASE + PS2_IRQ`, whichever chip carries it.
+pub const PS2_IRQ: u8 = 1;
 /// The lines PCI's interrupt pins can reach, one for each GSI the root
 /// bridge's `_PRT` routes pins to (up to 8), on vectors
 /// `INTX_VECTOR_BASE ..` (up to MSI's).
@@ -95,23 +104,25 @@ static PIN_LINE: [[AtomicU8; 4]; 32] = [const { [const { AtomicU8::new(0) }; 4] 
 /// Whether the I/O APIC carries the legacy lines (else the 8259 PIC
 /// carries COM1, and PCI's pins have none).
 static IOAPIC_ON: AtomicBool = AtomicBool::new(false);
-/// Where COM1 and the PCI lines arrive at the I/O APIC: bit 31 set, bit
-/// 30 level-triggered, bit 29 active low, the GSI.
-static ROUTE: [AtomicU32; 1 + INTX_LINES.len()] = [const { AtomicU32::new(0) }; 1 + INTX_LINES.len()];
+/// Where COM1, the PCI lines and the PS/2 keyboard arrive at the I/O
+/// APIC: bit 31 set, bit 30 level-triggered, bit 29 active low, the GSI.
+static ROUTE: [AtomicU32; 2 + INTX_LINES.len()] = [const { AtomicU32::new(0) }; 2 + INTX_LINES.len()];
+/// The PS/2 keyboard's place in `ROUTE`, after the PCI lines.
+const PS2_SLOT: usize = 1 + INTX_LINES.len();
 
 /// A legacy line's place in `ROUTE`.
 fn slot(line: u8) -> Option<usize> {
-    if line == COM1_IRQ {
-        Some(0)
-    } else {
-        INTX_LINES.iter().position(|&l| l == line).map(|w| w + 1)
+    match line {
+        COM1_IRQ => Some(0),
+        PS2_IRQ => Some(PS2_SLOT),
+        _ => INTX_LINES.iter().position(|&l| l == line).map(|w| w + 1),
     }
 }
 
 /// The vector a legacy line arrives on.
 fn vector(line: u8) -> u8 {
     match slot(line) {
-        Some(w @ 1..) => INTX_VECTOR_BASE + w as u8 - 1,
+        Some(w @ 1..PS2_SLOT) => INTX_VECTOR_BASE + w as u8 - 1,
         _ => PIC_BASE + line,
     }
 }
@@ -160,6 +171,12 @@ pub fn init_routing() {
         return;
     }
     set_route(COM1_IRQ, com1);
+    // The PS/2 keyboard where the MADT says ISA IRQ 1 arrives (a machine
+    // without the controller never unmasks it).
+    let ps2 = acpi::isa_irq(PS2_IRQ);
+    if ioapic::has(ps2.gsi) {
+        set_route(PS2_IRQ, ps2);
+    }
     // Every line of the PIC masked from here on: the I/O APIC has them.
     use x86_64::instructions::port::Port;
     // SAFETY: the PICs' mask registers.
@@ -174,7 +191,16 @@ pub fn init_routing() {
         (false, true) => "edge, active low",
         (false, false) => "edge, active high",
     };
-    kprintln!("[ok] legacy interrupts through the I/O APIC: COM1 at GSI {} ({})", com1.gsi, edge(com1));
+    match route_of(PS2_IRQ) {
+        Some(k) => kprintln!(
+            "[ok] legacy interrupts through the I/O APIC: COM1 at GSI {} ({}), the PS/2 keyboard at GSI {} ({})",
+            com1.gsi,
+            edge(com1),
+            k.gsi,
+            edge(k)
+        ),
+        None => kprintln!("[ok] legacy interrupts through the I/O APIC: COM1 at GSI {} ({})", com1.gsi, edge(com1)),
+    }
     let Some(routes) = acpi::pci_routes() else {
         kprintln!("[ok] PCI interrupt pins: routing unknown (no _PRT), only MSI");
         return;
@@ -251,7 +277,10 @@ pub fn msi_message(line: u8, source: Option<u16>) -> Option<(u64, u64)> {
 }
 
 pub fn irq_routable(line: u8) -> bool {
-    line == COM1_IRQ || is_msi(line) || intx_lines().contains(&line)
+    // The keyboard on the I/O APIC only where it is routed; on the PIC,
+    // always (line 1 there is IRQ 1).
+    let ps2 = line == PS2_IRQ && (!IOAPIC_ON.load(Ordering::Relaxed) || route_of(PS2_IRQ).is_some());
+    line == COM1_IRQ || ps2 || is_msi(line) || intx_lines().contains(&line)
 }
 
 /// The mask register of the PIC that has `line` (the master: lines 0-7,

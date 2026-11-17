@@ -695,6 +695,10 @@ pub fn handle_syscall(frame: &mut UserFrame) -> Exit {
             None => Err(Error::IllegalOperation.code()),
         },
         Some(Syscall::IntxLine) => intx_line(k, cur, &a),
+        Some(Syscall::KernelLog) => {
+            k.ipc.set_msg_of(cur, crate::klog::read(a.a0));
+            Ok(())
+        }
         Some(Syscall::IrqMsiMessage) => irq_msi_message(k, cur, &a),
         Some(Syscall::FrameDmaAddress) => frame_dma_address(k, cur, a.a0),
         Some(Syscall::DeviceFrame) => device_frame(k, cur, &a),

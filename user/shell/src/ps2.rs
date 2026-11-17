@@ -4,9 +4,12 @@
 //! The kernel gives the root task the i8042 controller's two ports, data
 //! (0x60) and status/command (0x64), as one I/O-port capability each; a
 //! manifest that gives them to the shell (`device ps2`) gets this driver.
-//! It polls: the shell looks at the controller whenever it wakes, and
-//! while waiting for input it asks the kernel to wake it every tick, so a
-//! key is seen within 10 ms. (Its interrupt, ISA IRQ 1, is not routed.)
+//! Given the keyboard's interrupt line too (`device ps2-irq`, ISA IRQ 1),
+//! it binds the line to the shell's notification and the shell sleeps
+//! until a key comes; the mouse port (a touchpad) is switched off, since
+//! a byte of its left unread would hold the keyboard's back. Without the
+//! line it polls: while waiting for input the shell asks the kernel to
+//! wake it every tick, so a key is seen within 10 ms.
 //!
 //! The controller translates the keyboard's codes to scancode set 1 (the
 //! driver makes sure of that), read here with a US layout: letters,
@@ -30,8 +33,12 @@ mod imp {
     const READ_CONFIG: u64 = 0x20;
     const WRITE_CONFIG: u64 = 0x60;
     const RESET_CPU: u64 = 0xfe;
-    /// Configuration: the keyboard's clock disabled; translation to set 1.
+    /// Configuration: the keyboard's and the mouse port's interrupts, their
+    /// clocks disabled, translation to set 1.
+    const KEYBOARD_IRQ: u64 = 1 << 0;
+    const MOUSE_IRQ: u64 = 1 << 1;
     const KEYBOARD_OFF: u64 = 1 << 4;
+    const MOUSE_OFF: u64 = 1 << 5;
     const TRANSLATE: u64 = 1 << 6;
 
     pub struct Keyboard {
@@ -41,6 +48,8 @@ mod imp {
         caps: bool,
         /// The last byte was 0xe0: an extended key's code follows.
         extended: bool,
+        /// The keyboard's interrupt line, bound to a notification.
+        irq: Option<u64>,
     }
 
     /// The US layout, scancode set 1 make codes 0x00 to 0x39: unshifted
@@ -76,14 +85,16 @@ mod imp {
         }
 
         /// A controller is there if the ports answer and the status port
-        /// does not read as all ones (nothing on the bus).
-        pub fn new(data: u64, status: u64) -> Option<Keyboard> {
-            let k = Keyboard {
+        /// does not read as all ones (nothing on the bus). If interrupt
+        /// line `irq` binds to notification `ntfn`, each key signals it.
+        pub fn new(data: u64, status: u64, irq: u64, ntfn: u64) -> Option<Keyboard> {
+            let mut k = Keyboard {
                 data,
                 status,
                 shift: false,
                 caps: false,
                 extended: false,
+                irq: None,
             };
             k.read(data, DATA)?;
             let s = k.read(status, STATUS)?;
@@ -97,21 +108,43 @@ mod imp {
                 }
                 k.read(data, DATA);
             }
+            let bound = syscall(Syscall::IrqSetNotification, irq, [ntfn, 0, 0, 0]).status == 0;
             // Translation on and the keyboard's clock running (firmware
-            // leaves both so on a PC; QEMU's too), the rest as it was.
+            // leaves both so on a PC; QEMU's too), the rest as it was. With
+            // the line bound, the keyboard's interrupt on and the mouse
+            // port off.
             if k.ready_to_write() {
                 k.write(status, STATUS, READ_CONFIG);
                 if let Some(config) = k.read_reply() {
-                    let want = (config | TRANSLATE) & !KEYBOARD_OFF;
+                    let mut want = (config | TRANSLATE) & !KEYBOARD_OFF;
+                    if bound {
+                        want = (want | KEYBOARD_IRQ | MOUSE_OFF) & !MOUSE_IRQ;
+                    }
                     if want != config && k.ready_to_write() {
                         k.write(status, STATUS, WRITE_CONFIG);
                         if k.ready_to_write() {
                             k.write(data, DATA, want);
+                            k.irq = bound.then_some(irq);
                         }
+                    } else if want == config {
+                        k.irq = bound.then_some(irq);
                     }
                 }
             }
             Some(k)
+        }
+
+        /// Whether a key signals the notification (else the shell polls).
+        pub fn interrupts(&self) -> bool {
+            self.irq.is_some()
+        }
+
+        /// Acknowledges the keyboard's interrupt, so the line can raise
+        /// the next one (on the 8259 PIC it stays masked until then).
+        pub fn ack(&self) {
+            if let Some(irq) = self.irq {
+                syscall(Syscall::IrqAck, irq, [0; 4]);
+            }
         }
 
         /// The next character typed, if one is waiting.
@@ -181,9 +214,15 @@ mod imp {
     pub struct Keyboard;
 
     impl Keyboard {
-        pub fn new(_data: u64, _status: u64) -> Option<Keyboard> {
+        pub fn new(_data: u64, _status: u64, _irq: u64, _ntfn: u64) -> Option<Keyboard> {
             None
         }
+
+        pub fn interrupts(&self) -> bool {
+            false
+        }
+
+        pub fn ack(&self) {}
 
         pub fn poll(&mut self) -> Option<u8> {
             None

@@ -38,6 +38,20 @@ pub fn kernel_stack_top(cpu: usize) -> u64 {
     VirtAddr::from_ptr(&raw const KERNEL_STACKS).as_u64() + ((cpu + 1) * KERNEL_STACK_SIZE) as u64
 }
 
+/// The CPU whose kernel stack holds address `sp`, if one does. Each CPU
+/// runs on its own stack from its first entry to user mode on (system
+/// calls, traps and interrupts from user mode, and the idle loop they
+/// reach), so this says which CPU the kernel runs on without asking the
+/// local APIC: a read of its ID register is uncached device memory, slow
+/// on hardware and a trap to the hypervisor under one, and the kernel asks
+/// several times on every system call.
+pub fn cpu_of_stack(sp: u64) -> Option<usize> {
+    let base = VirtAddr::from_ptr(&raw const KERNEL_STACKS).as_u64();
+    let off = sp.checked_sub(base)?;
+    let cpu = (off / KERNEL_STACK_SIZE as u64) as usize;
+    (cpu < MAX_CPUS).then_some(cpu)
+}
+
 static TSS: [Once<TaskStateSegment>; MAX_CPUS] = [const { Once::new() }; MAX_CPUS];
 
 pub struct Selectors {

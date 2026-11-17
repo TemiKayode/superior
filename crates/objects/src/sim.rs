@@ -576,7 +576,8 @@ mod tests {
 
     #[test]
     fn simulated_runs_on_several_cpus_keep_every_invariant() {
-        for cpus in 2..=crate::ipc::MAX_CPUS {
+        // Each count up to four, then wider machines.
+        for cpus in [2, 3, 4, 8, crate::ipc::MAX_CPUS].into_iter().filter(|&n| n <= crate::ipc::MAX_CPUS) {
             for seed in 0..SEEDS {
                 let a = run_on(cpus, seed, STEPS).unwrap_or_else(|e| panic!("{cpus} CPUs: {e}"));
                 let b = run_on(cpus, seed, STEPS).unwrap();

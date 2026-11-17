@@ -83,6 +83,19 @@ pub fn init(memory: u64, frame: u64) -> Option<(u64, u64)> {
     Some((g.width, g.height))
 }
 
+/// Clears the screen, if there is one, and puts the cursor at the top.
+pub fn clear() {
+    if let Some(s) = screen() {
+        s.clear();
+    }
+}
+
+/// The console's size in characters (columns, rows), if there is a
+/// screen.
+pub fn cells() -> Option<(usize, usize)> {
+    screen().map(|s| (s.columns, s.rows))
+}
+
 /// Draws `b` at the cursor, if there is a screen: printable characters,
 /// newline, and backspace (the cursor back one, as a terminal does).
 pub fn put(b: u8) {

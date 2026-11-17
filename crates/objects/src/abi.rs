@@ -282,6 +282,14 @@ pub enum Syscall {
     /// needs no capability: the wiring is no secret, and the lines
     /// themselves are capabilities.
     IntxLine = 52,
+    /// Reads the kernel's own log, as kept in memory from the first line
+    /// printed (its first 32 KiB): message word 0 is how many bytes are
+    /// kept, words 1 to 3 the 24 bytes from offset `rdi` (zeros past the
+    /// end). For a machine with no serial port, whose screen showed the
+    /// boot log only until user space started. It needs no capability:
+    /// the log is the kernel's debug output, already on COM1 and the
+    /// screen.
+    KernelLog = 53,
     /// Maps the frame in slot `rdi` at page-aligned `rsi` in the address
     /// space in slot `r8` (Write right). `rdx` = [`MAP_WRITE`] and/or
     /// [`MAP_EXEC`], never both. Needs the frame's Map right, plus Write
@@ -359,6 +367,7 @@ impl Syscall {
             50 => Syscall::Random,
             51 => Syscall::Time,
             52 => Syscall::IntxLine,
+            53 => Syscall::KernelLog,
             42 => Syscall::IoFaults,
             0x100 => Syscall::DebugPutStr,
             0x101 => Syscall::DebugSelftestDone,
@@ -655,11 +664,14 @@ pub mod root {
     /// [`Syscall::UntypedInfo`] on it also says its geometry (see
     /// [`framebuffer`](super::framebuffer)). Empty on AArch64.
     pub const FRAMEBUFFER: u64 = PS2 + PS2_COUNT;
+    /// The PS/2 controller's keyboard interrupt line (ISA IRQ 1), for its
+    /// driver to bind to a notification. Empty on AArch64.
+    pub const PS2_IRQ: u64 = FRAMEBUFFER + 1;
     /// The rest of RAM, all the kernel does not keep for itself: up to
     /// [`SPARE_COUNT`] untyped blocks in consecutive slots, from the first
     /// (the rest empty). The Component Manager gives them to the Memory
     /// Server (`untyped spare` in the manifest).
-    pub const SPARE: u64 = FRAMEBUFFER + 1;
+    pub const SPARE: u64 = PS2_IRQ + 1;
     pub const SPARE_COUNT: u64 = 32;
     /// The first slot with nothing in it.
     pub const FIRST_FREE: u64 = SPARE + SPARE_COUNT;

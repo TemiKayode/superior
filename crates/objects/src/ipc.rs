@@ -48,8 +48,9 @@
 use crate::abi::{CapTransfer, Error, MSG_WORDS};
 
 pub type Tid = u16;
-/// CPUs the engine schedules for.
-pub const MAX_CPUS: usize = 4;
+/// CPUs the engine schedules for: as many as an AArch64 GIC's SGI target
+/// list reaches, and the hardware threads of most laptops.
+pub const MAX_CPUS: usize = 16;
 pub const PRIORITIES: usize = 64;
 /// Timer ticks a thread runs before yielding to a ready peer of the same
 /// (or higher) priority.
