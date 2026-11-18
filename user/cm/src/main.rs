@@ -955,13 +955,29 @@ impl<'a> Manager<'a> {
     /// Checks the package in store slot `k` and starts its components;
     /// clears the slot if it refuses it. The number of components.
     fn install(&mut self, k: usize) -> Result<usize, Reply> {
+        self.install_over(k, None)
+    }
+
+    /// [`Manager::install`], for an upgrade (`replaces`: the version
+    /// installed, and its components' names) only if the package is a
+    /// later version naming the same components.
+    fn install_over(&mut self, k: usize, replaces: Option<(u64, &[&str])>) -> Result<usize, Reply> {
         if k >= package::COUNT {
             return Err(Reply::Invalid);
         }
         if self.packages[k].is_some() {
             return Err(Reply::InUse);
         }
-        match self.admit(k) {
+        let admitted = self.admit(k).and_then(|(bundle, version, pkg)| match replaces {
+            Some((was, _)) if version <= was => Err(("not newer than the version installed", pkg_name(&pkg), Reply::Invalid)),
+            Some((_, names))
+                if pkg.len() != names.len() || pkg.iter().any(|(_, c)| !names.contains(&c.name)) =>
+            {
+                Err(("an upgrade must name the same components", pkg_name(&pkg), Reply::Invalid))
+            }
+            _ => Ok((bundle, version, pkg)),
+        });
+        match admitted {
             Ok((bundle, version, pkg)) => {
                 let from = self.next_component;
                 let mut names = [""; MAX_COMPONENTS];
@@ -1032,6 +1048,18 @@ impl<'a> Manager<'a> {
             return Reply::NotFound;
         }
         let mut names = [""; MAX_COMPONENTS];
+        let n = self.retire(k, &mut names);
+        if write_sector(package::first(k), &[0; ab::SECTOR]).is_err() {
+            return Reply::DeviceError;
+        }
+        say!("uninstalled package in store slot {k}: {}", Names(&names[..n]));
+        Reply::Ok
+    }
+
+    /// Stops store slot `k`'s components and forgets them and the package
+    /// (its slot on the disk is left as it is). Their names go in `names`;
+    /// returns how many.
+    fn retire(&mut self, k: usize, names: &mut [&'a str; MAX_COMPONENTS]) -> usize {
         let mut n = 0;
         for i in 0..MAX_COMPONENTS {
             if self.origin[i] == Some(k) {
@@ -1043,11 +1071,42 @@ impl<'a> Manager<'a> {
             }
         }
         self.packages[k] = None;
-        if write_sector(package::first(k), &[0; ab::SECTOR]).is_err() {
-            return Reply::DeviceError;
+        n
+    }
+
+    /// `[OP_UPGRADE, new, old]`: see [`install::OP_UPGRADE`].
+    fn upgrade(&mut self, new: usize, old: usize) -> Result<usize, Reply> {
+        if new >= package::COUNT || old >= package::COUNT || new == old {
+            return Err(Reply::Invalid);
         }
-        say!("uninstalled package in store slot {k}: {}", Names(&names[..n]));
-        Reply::Ok
+        let Some((_, was)) = self.packages[old] else {
+            return Err(Reply::NotFound);
+        };
+        if self.packages[new].is_some() {
+            return Err(Reply::InUse);
+        }
+        // The old package's pages stay mapped (only its own slot's are
+        // refilled), so its names stay good while the new one is checked.
+        let mut names = [""; MAX_COMPONENTS];
+        let n = self.retire(old, &mut names);
+        match self.install_over(new, Some((was, &names[..n]))) {
+            Ok(count) => {
+                let version = self.packages[new].map_or(0, |(_, v)| v);
+                if write_sector(package::first(old), &[0; ab::SECTOR]).is_err() {
+                    // Both are on the disk: the next boot keeps one.
+                    say!("could not clear package store slot {old}");
+                }
+                say!("upgraded {} from version {was} (store slot {old}) to version {version} (store slot {new})", Names(&names[..n]));
+                Ok(count)
+            }
+            Err(e) => {
+                // The old one again, from its slot.
+                if self.install(old).is_err() {
+                    say!("could not install store slot {old}'s package again");
+                }
+                Err(e)
+            }
+        }
     }
 
     /// `[OP_PACKAGE_SLOT]`.
@@ -1097,6 +1156,11 @@ fn disk_read(sector: u64, count: u64) -> Result<&'static [u8], Reply> {
 
 /// Component names, for the log.
 struct Names<'b, 'a>(&'b [&'a str]);
+
+/// A package's first component's name, for its refusals.
+fn pkg_name<'a>(pkg: &Manifest<'a>) -> &'a str {
+    pkg.iter().next().map_or("", |(_, c)| c.name)
+}
 
 impl core::fmt::Display for Names<'_, '_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1619,12 +1683,17 @@ pub extern "C" fn _start(arg: u64) -> ! {
             BADGE_REPORT
                 if i < MAX_COMPONENTS
                     && m.component(i).install_control
-                    && (install::OP_PACKAGES..=install::OP_UNINSTALL).contains(&msg.msg[0]) =>
+                    && ((install::OP_PACKAGES..=install::OP_UNINSTALL).contains(&msg.msg[0])
+                    || msg.msg[0] == install::OP_UPGRADE) =>
             {
                 Some(match msg.msg[0] {
                     install::OP_PACKAGES => [Reply::Ok as u64, m.installed(), 0, 0],
                     install::OP_PACKAGE_SLOT => m.package_slot(),
                     install::OP_INSTALL => match m.install(msg.msg[1] as usize) {
+                        Ok(n) => [Reply::Ok as u64, n as u64, 0, 0],
+                        Err(e) => [e as u64, 0, 0, 0],
+                    },
+                    install::OP_UPGRADE => match m.upgrade(msg.msg[1] as usize, msg.msg[2] as usize) {
                         Ok(n) => [Reply::Ok as u64, n as u64, 0, 0],
                         Err(e) => [e as u64, 0, 0, 0],
                     },

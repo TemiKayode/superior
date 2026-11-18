@@ -5191,17 +5191,22 @@ const APP_MANIFEST: &str = "component app\n  image app\n  arg 36\n  uses report 
 /// A package holding `manifest` and the test client as `app`, signed with
 /// `key`.
 fn app_package(arch: Arch, manifest: &str, key: &ed25519_dalek::SigningKey) -> Result<Vec<u8>, String> {
+    app_package_version(arch, manifest, 1, key)
+}
+
+/// [`app_package`] at version `version`.
+fn app_package_version(arch: Arch, manifest: &str, version: u64, key: &ed25519_dalek::SigningKey) -> Result<Vec<u8>, String> {
     let client = user_program("superior-testclient", arch)?;
     let image = std::fs::read(&client).map_err(|e| format!("reading {}: {e}", client.display()))?;
     let files = vec![("manifest".to_string(), manifest.as_bytes().to_vec()), ("app".to_string(), image)];
-    Ok(sign(pack(&files), 1, key))
+    Ok(sign(pack(&files), version, key))
 }
 
 /// Writes a fresh package test disk: an empty store, and after it the
 /// packages the installer downloads (see the test client's
 /// `PACKAGE_DOWNLOADS`): the app signed by another key, the app changed
 /// after signing, apps asking for the disk, a device and the right to
-/// install, and the app.
+/// install, the app, the app at version 2, and the app at version 1 again.
 fn write_packages_disk(arch: Arch) -> Result<(), String> {
     use superior_objects::ab::SECTOR;
     use superior_objects::package::{COUNT, FIRST, SECTORS, header};
@@ -5215,6 +5220,9 @@ fn write_packages_disk(arch: Arch) -> Result<(), String> {
         app_package(arch, &format!("{APP_MANIFEST}  uses block 1\n"), &key)?,
         app_package(arch, &format!("{APP_MANIFEST}  device pci-config 1\n"), &key)?,
         app_package(arch, &format!("{APP_MANIFEST}  install-control\n"), &key)?,
+        app_package(arch, APP_MANIFEST, &key)?,
+        // The upgrade to version 2, and version 1 again (a downgrade).
+        app_package_version(arch, APP_MANIFEST, 2, &key)?,
         app_package(arch, APP_MANIFEST, &key)?,
     ];
     let first = FIRST + COUNT as u64 * SECTORS;
@@ -5234,8 +5242,9 @@ fn write_packages_disk(arch: Arch) -> Result<(), String> {
 ///    after signing, asking for the disk, a device, the right to
 ///    install) and cleared from the store, then installs the app, which
 ///    runs and calls it; a second copy is refused;
-/// 2. the app is installed at boot from the store, calls in, and is
-///    uninstalled;
+/// 2. the app is installed at boot from the store and calls in; it is
+///    upgraded to version 2, which calls in; going back to version 1 is
+///    refused and version 2 runs again; then it is uninstalled;
 /// 3. nothing is installed.
 fn packages_test(arch: Arch) -> Result<(), String> {
     let img = image_with(false, arch, "packages")?;
@@ -5274,7 +5283,15 @@ fn packages_test(arch: Arch) -> Result<(), String> {
                 "[cm] package store: 1 installed",
                 "[pass] packages: the app was installed at boot from the store",
                 "[pass] packages: it runs, and calls the installer",
-                "[cm] uninstalled package in store slot 0: app",
+                "[cm] installed package in store slot 1 (version 2): app",
+                "[cm] upgraded app from version 1 (store slot 0) to version 2 (store slot 1)",
+                "[pass] packages: the app is upgraded to version 2",
+                "[pass] packages: the upgraded app runs, and calls the installer",
+                "[cm] package in store slot 0 refused: not newer than the version installed (app)",
+                "[cm] installed package in store slot 1 (version 2): app",
+                "[pass] packages: going back to version 1 is refused",
+                "[pass] packages: version 2 runs again, and calls the installer",
+                "[cm] uninstalled package in store slot 1: app",
                 "[pass] packages: the app is uninstalled",
                 "[cm] installer asked to shut down (pass)",
             ],

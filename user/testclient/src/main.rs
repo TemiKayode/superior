@@ -5783,6 +5783,13 @@ const APP_HELLO: u64 = 0xa99;
 /// it had downloaded it, and asks the manager to install it: the
 /// manager's answer.
 fn install_download(k: u64) -> u64 {
+    store_download(k, None)
+}
+
+/// Writes download `k` into a free store slot and asks the manager to
+/// install it there or, with `upgrade`, to have it replace the package in
+/// that store slot.
+fn store_download(k: u64, upgrade: Option<u64>) -> u64 {
     use superior_objects::package;
     let r = manager([install::OP_PACKAGE_SLOT, 0, 0, 0]);
     if r[0] != Status::Ok as u64 {
@@ -5809,7 +5816,10 @@ fn install_download(k: u64) -> u64 {
     if syscall(Syscall::Call, BLOCK, [block::FLUSH, 0, 0, 0]).msg[0] != Status::Ok as u64 {
         return Status::DeviceError as u64;
     }
-    manager([install::OP_INSTALL, r[1], 0, 0])[0]
+    match upgrade {
+        Some(old) => manager([install::OP_UPGRADE, r[1], old, 0])[0],
+        None => manager([install::OP_INSTALL, r[1], 0, 0])[0],
+    }
 }
 
 /// Waits for the app to call `report`, and answers it: whether it said
@@ -5822,8 +5832,9 @@ fn app_calls() -> bool {
 
 /// The package test's installer (role 35): it counts its boots in sector
 /// 1 of the disk. Boot 1 has five bad packages refused and installs the
-/// app; boot 2 finds it installed from the store, and uninstalls it; boot
-/// 3 finds nothing installed.
+/// app; boot 2 finds it installed from the store, upgrades it to version
+/// 2, is refused going back to version 1, and uninstalls it; boot 3 finds
+/// nothing installed.
 fn install_client() -> ! {
     let mut t = Checks(0, "packages");
     let ok = Status::Ok as u64;
@@ -5866,7 +5877,21 @@ fn install_client() -> ! {
         1 => {
             t.check(installed[1] == 1, format_args!("the app was installed at boot from the store"));
             t.check(app_calls(), format_args!("it runs, and calls the installer"));
-            let r = manager([install::OP_UNINSTALL, 0, 0, 0])[0];
+            // Version 2 goes into the free slot 1 and replaces slot 0's.
+            let r = store_download(6, Some(0));
+            let now = manager([install::OP_PACKAGES, 0, 0, 0])[1];
+            t.check(r == ok && now == 0b10, format_args!("the app is upgraded to version 2 (status {r}, slots {now:#b})"));
+            t.check(app_calls(), format_args!("the upgraded app runs, and calls the installer"));
+            // Version 1 again, into slot 0: older, so refused; version 2
+            // is installed again.
+            let r = store_download(7, Some(1));
+            let now = manager([install::OP_PACKAGES, 0, 0, 0])[1];
+            t.check(
+                r == Status::Invalid as u64 && now == 0b10,
+                format_args!("going back to version 1 is refused (status {r}, slots {now:#b})"),
+            );
+            t.check(app_calls(), format_args!("version 2 runs again, and calls the installer"));
+            let r = manager([install::OP_UNINSTALL, 1, 0, 0])[0];
             let now = manager([install::OP_PACKAGES, 0, 0, 0])[1];
             t.check(r == ok && now == 0, format_args!("the app is uninstalled (status {r})"));
         }

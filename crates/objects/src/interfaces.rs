@@ -765,6 +765,16 @@ pub mod install {
     /// `[OP_UNINSTALL, slot]`: stops the package's components and clears
     /// its slot. Reply `[status]`.
     pub const OP_UNINSTALL: u64 = 15;
+    /// `[OP_UPGRADE, new, old]`: the package written into free store slot
+    /// `new` replaces the one installed from slot `old`: it must verify,
+    /// name the same components, and be a later version (`Invalid`
+    /// otherwise, and the slot is cleared). The old package's components
+    /// stop, the new one's start, and then slot `old` is cleared; if the
+    /// new one is refused, the old one is installed again. Reply
+    /// `[status, components]`. A power cut in between leaves both on the
+    /// disk; the next boot keeps whichever slot it installs first and
+    /// clears the other as a second copy, so the app is never lost.
+    pub const OP_UPGRADE: u64 = 19;
 }
 
 /// Launching apps: calls to the Component Manager from a component with
