@@ -732,10 +732,27 @@ pub fn explain(d: &[u8], say: &mut dyn FnMut(fmt::Arguments)) {
 /// values as elements or, as some older tables do, with both in the first
 /// element's low two bytes.
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+///
+/// Where the walk does not reach it, the DSDT's bytes are searched for
+/// `Name (_Sx_, Package ...)`: many firmwares write it inside an `If` (on
+/// a setup option) that the walk does not enter, or after a definition
+/// the walk cannot read, which ends its reading of the root scope.
 pub fn sleep_type(d: &[u8], name: [u8; 4]) -> Option<(u8, u8)> {
     let aml = Aml::new(d);
-    let (_, def) = aml.lookup(core::iter::once(Path::ROOT.child(name)?))?;
-    let DefAt::Name(o) = def else { return None };
+    let walked = aml.lookup(core::iter::once(Path::ROOT.child(name)?)).and_then(|(_, def)| match def {
+        DefAt::Name(o) => Some(o),
+        DefAt::Method(..) => None,
+    });
+    let o = walked.or_else(|| {
+        // NameOp, the name (or `\` and the name), then PackageOp.
+        (36..d.len().saturating_sub(6)).find_map(|i| {
+            if d[i] != 0x08 {
+                return None;
+            }
+            let at = if d[i + 1] == b'\\' { i + 2 } else { i + 1 };
+            (d.get(at..at + 4) == Some(&name[..]) && d.get(at + 4) == Some(&0x12)).then_some(at + 4)
+        })
+    })?;
     if aml.byte(o)? != 0x12 {
         return None;
     }

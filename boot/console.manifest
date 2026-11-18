@@ -21,3 +21,6 @@ component shell
   device framebuffer 12
   # The keyboard's interrupt (ISA IRQ 1): the shell sleeps until a key.
   device ps2-irq 14
+  # May ask the Component Manager to suspend the machine (`suspend`).
+  control 15
+  power-control

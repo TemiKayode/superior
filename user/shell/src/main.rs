@@ -19,6 +19,7 @@
 //! | 10, 11 | (`console.manifest`) the PS/2 controller's data and status ports |
 //! | 12 | (`console.manifest`) the boot framebuffer, as device memory |
 //! | 14 | (`console.manifest`) the PS/2 keyboard's interrupt line |
+//! | 15 | (`console.manifest`) the Component Manager's control endpoint (`suspend`) |
 //!
 //! Given the PS/2 controller and the framebuffer, the shell is also a
 //! console on the machine's own screen and keyboard ([`screen`], [`ps2`]),
@@ -53,6 +54,9 @@ const PS2_STATUS: u64 = 11;
 const FB_MEMORY: u64 = 12;
 const FB_FRAME: u64 = 13;
 const PS2_IRQ: u64 = 14;
+/// (`console.manifest`) the Component Manager's control endpoint, through
+/// which a `power-control` component asks for a suspend.
+const CONTROL: u64 = 15;
 /// The echo thread's endpoint, in its own CSpace.
 const ECHO_SLOT: u64 = 0;
 
@@ -282,6 +286,7 @@ fn help() {
     outln!("  ipc [rounds]    time call/reply round trips to a thread this shell starts");
     outln!("  log [text]      the kernel's boot log (only lines with <text>)");
     outln!("  clear           clear the screen");
+    outln!("  suspend [secs]  sleep the machine (to RAM where it can), 10 s by default");
     outln!("  shutdown        power off (exits QEMU)");
     if devices().keyboard.is_some() {
         outln!("  reboot          restart the machine (through the keyboard controller)");
@@ -467,6 +472,34 @@ fn ipc(arg: &str, started: &mut bool) {
     );
 }
 
+/// Asks the Component Manager to suspend the machine for `arg` seconds
+/// (10 by default): to RAM (ACPI S3) where the firmware allows, else to
+/// idle. The kernel's own log says which, and how it woke (`log power`).
+fn suspend(arg: &str) {
+    let secs = match arg.trim() {
+        "" => 10,
+        a => match a.parse::<u64>() {
+            Ok(n) if (1..=3600).contains(&n) => n,
+            _ => {
+                outln!("usage: suspend [seconds, 1 to 3600]");
+                return;
+            }
+        },
+    };
+    outln!("suspending for up to {secs} s (the power button or a key may wake it sooner)");
+    let r = syscall(Syscall::Call, CONTROL, [superior_objects::interfaces::power::OP_SUSPEND, secs * 100, 0, 0]);
+    // A suspend to RAM resets the PS/2 controller (its configuration, the
+    // keyboard's interrupt with it): set it up again.
+    if devices().keyboard.is_some() {
+        devices().keyboard = ps2::Keyboard::new(PS2_DATA, PS2_STATUS, PS2_IRQ, UART_NTFN);
+    }
+    match (r.status, r.msg[0]) {
+        (0, 0) => outln!("resumed (see 'log power')"),
+        (0, s) => outln!("the Component Manager refused: status {s}"),
+        (e, _) => outln!("no suspend here (error {e}): boot the console image"),
+    }
+}
+
 /// Clears the screen, and a serial terminal (ANSI: erase all, cursor home).
 fn clear() {
     if devices().uart {
@@ -611,6 +644,7 @@ pub extern "C" fn _start(_: u64) -> ! {
             "ipc" => ipc(arg, &mut echo_started),
             "log" => log(arg),
             "clear" => clear(),
+            "suspend" => suspend(arg),
             "shutdown" | "exit" => shutdown(),
             "reboot" => reboot(),
             other => outln!("unknown command: {other} (try 'help')"),
