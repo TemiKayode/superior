@@ -2157,7 +2157,7 @@ holds the rest):
   built with), and XKB's data, which GDK makes its first keymap from. A
   program tcc links against it opens a window with a label through GDK's
   Wayland backend, on the personality's Wayland server, and sees the
-  label drawn, on both ISAs. On the way:
+  label drawn, on both ISAs (since typed into, below). On the way:
   - The Wayland server offers `wl_data_device_manager`, whose sources and
     devices are made and nothing more (GTK 3 binds a seat only once there
     is one; without a seat it took a keymap from nowhere and crashed),
@@ -2186,6 +2186,18 @@ holds the rest):
   RAM lent to the personality runs out. The manifest's `cspace` takes a
   third number, the bits of slots the manager makes CNodes for (up to
   18), and a two-level CSpace may be up to 32 bits.
+- GTK on the screen and typed into: the GTK window now has a label, an
+  entry and a button. Once it is drawn, `linux-test` checks a screenshot:
+  the desktop around it, GTK's own shadow (black: the compositor copies,
+  it does not blend), Adwaita's background, text in the title bar, label
+  and button, and the entry white. Then the host clicks in the entry,
+  types "hi" and clicks the button, and the program sees both, on both
+  ISAs. On the way:
+  - The Wayland server configures a toplevel again as `activated` when
+    its window gets the keyboard focus, and without it when the focus
+    goes, so GTK draws it as the active window.
+  - GTK uses its own simple input method (`GTK_IM_MODULE`); left to pick
+    one, its entry took the keys and inserted nothing.
 - `exec` copies a program's arguments and environment to its stack a piece
   at a time. Before, one longer than 4 KiB (a long `sh -c` script) ran
   past the copy buffer and stopped the personality.

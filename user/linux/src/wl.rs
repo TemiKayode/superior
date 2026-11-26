@@ -24,7 +24,9 @@
 //! each change ended by a frame. Keys are Linux's codes, as `/dev/input`
 //! gives them, the modifier keys too as their byte changes, with the
 //! modifiers (Shift, Control, Mod1 and Mod4, as an XKB keymap's) after.
-//! The window with the compositor's keyboard focus has the keyboard's; a
+//! The window with the compositor's keyboard focus has the keyboard's, and
+//! its toplevel is configured again as `activated` (and again without it
+//! when the focus goes), so a toolkit draws it as the active window; a
 //! held key is repeated by the client (`repeat_info`), not here. The
 //! keymap is a US keyboard's, as XKB's text ([`KEYMAP`]) in a memory
 //! file, ended by a zero byte as XKB clients take it.
@@ -923,6 +925,14 @@ pub fn window_events(st: &mut State) {
                         each(st, sv, c, Iface::Keyboard, |id, _| Some(Msg::new(id, 2).u(n).u(sf.id)));
                     }
                     sv.surfaces[s].focus = a != 0;
+                    // The toplevel activated, or not: configured again
+                    // (any size), its states `activated` (4) or none.
+                    if sf.toplevel != 0 && sf.xdg != 0 {
+                        let m = Msg::new(sf.toplevel, 0).u(0).u(0);
+                        send(st, sv, c, if a != 0 { m.u(4).u(4) } else { m.empty() });
+                        let n = serial(sv);
+                        send(st, sv, c, Msg::new(sf.xdg, 0).u(n));
+                    }
                 }
                 // A key, after the modifier keys that changed with it; not
                 // its repeats.

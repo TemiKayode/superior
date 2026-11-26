@@ -1243,6 +1243,25 @@ fn linux_test(img: &Image) -> Result<(), String> {
         let acts = [Act::Tablet(140, 90), Act::Button(true), Act::Button(false), Act::Key("shift+h"), Act::Type("i"), Act::Key("shift+1")];
         acts.iter().try_for_each(|a| input_act(a, arch).map(drop)).map(|()| "clicked and typed on the libwayland window".to_string())
     };
+    // Then GTK's window: a screenshot, and a click in its entry, "hi"
+    // typed and a click on its button.
+    let gtk_path = root().join("target").join(format!("linux-fb-{}-gtk.ppm", img.arch.name()));
+    let gtk = move || {
+        let _ = std::fs::remove_file(&gtk_path);
+        screendump(&gtk_path)?;
+        let said = check_linux_gtk(&gtk_path)?;
+        let acts = [
+            Act::Tablet(GTK_ENTRY.0, GTK_ENTRY.1),
+            Act::Button(true),
+            Act::Button(false),
+            Act::Type("hi"),
+            Act::Tablet(GTK_BUTTON.0, GTK_BUTTON.1),
+            Act::Button(true),
+            Act::Button(false),
+        ];
+        acts.iter().try_for_each(|a| input_act(a, arch).map(drop))?;
+        Ok(format!("{said}; clicked in its entry, typed and clicked its button"))
+    };
     let shots = vec![
         shot(1, "linux: > fb0: 320x240", check_linux_fb),
         shot(2, "linux: > fb0: drawn, not panned", check_linux_fb_live),
@@ -1250,6 +1269,7 @@ fn linux_test(img: &Image) -> Result<(), String> {
         shot(4, "linux: > wayland: 2 formats", check_linux_wayland),
         Shot { marker: "linux: > wayland: input ready", act: Box::new(wayland_input), result: Arc::default() },
         Shot { marker: "linux: > xkb: ready", act: Box::new(xkb_input), result: Arc::default() },
+        Shot { marker: "linux: > gtk: ready for input", act: Box::new(gtk), result: Arc::default() },
     ];
     let results: Vec<_> = shots.iter().map(|s| s.result.clone()).collect();
     let out = drive_linux(img, LINUX_SESSION, shots);
@@ -1427,9 +1447,11 @@ fn linux_test(img: &Image) -> Result<(), String> {
         // DejaVu Sans (fontconfig's pick for "Sans") and drawn inside the
         // box pango gave it.
         "linux: > pango: cairo 1.17.8, pango 1.50.14, font DejaVu Sans 24, a line laid out 135x38, inked inside its box",
-        // GTK 3 installed beside them: a window with a label, opened on
-        // the personality's Wayland server and drawn.
-        "linux: > gtk: 3.24.43 on GdkWaylandDisplay, a 240x80 window, its label drawn",
+        // GTK 3 installed beside them: a window with a label, an entry and
+        // a button, opened on the personality's Wayland server and drawn
+        // (checked in a screenshot), "hi" typed in its entry and its
+        // button clicked.
+        "linux: > gtk: 3.24.43 on GdkWaylandDisplay, a 240x97 window, its label drawn, its button clicked 1, typed [hi]",
         // 96 MiB touched by one process (24576 pages, numbered mod 256), past
         // the 27904 slots (some 54 MiB) a process once had.
         "linux: > big: 96 MiB touched, sum 3133440",
@@ -1537,6 +1559,75 @@ fn check_linux_fb_live(path: &Path) -> Result<String, String> {
 /// The Wayland client's toplevel: a window of the compositor's at (40,
 /// 40), 160x100, red rising across it and blue down (green 0x20), and the
 /// desktop in a band around it.
+/// The GTK window's buffer on the screen (the third window the Wayland
+/// server places, so at (100, 100)): GTK draws its own frame, a title bar
+/// and a shadow around it, which shows black (the compositor copies, it
+/// does not blend). Inside the shadow its 240x134 window: the title bar,
+/// then the label, the entry and the button.
+const GTK_BUFFER: ((usize, usize), (usize, usize)) = ((100, 100), (292, 186));
+const GTK_WINDOW: ((usize, usize), (usize, usize)) = ((126, 123), (240, 134));
+/// Where its entry and button are on the screen.
+const GTK_ENTRY: (usize, usize) = (245, 200);
+const GTK_BUTTON: (usize, usize) = (245, 240);
+/// Where the libwayland client's input left the pointer, which the
+/// compositor draws over the window (a box around it is not checked).
+const GTK_POINTER: (usize, usize) = (140, 90);
+
+/// Checks the GTK window in a screenshot: the desktop around its buffer
+/// (but where the framebuffer's window is, right and below, and the
+/// pointer), its shadow
+/// black, its window's background Adwaita's, text in its title bar, label
+/// and button, and its entry white (whether or not the window is drawn
+/// active yet: its entry is then whiter, its title bar darker). Not pixel by pixel: the text's pixels
+/// are FreeType's and cairo's.
+fn check_linux_gtk(path: &Path) -> Result<String, String> {
+    let pixels = read_screenshot(path)?;
+    let px = |x: usize, y: usize| -> [u8; 3] { pixels[(y * SCREEN.0 + x) * 3..][..3].try_into().unwrap() };
+    let ((bx, by), (bw, bh)) = GTK_BUFFER;
+    let ((wx, wy), (ww, wh)) = GTK_WINDOW;
+    let in_rect = |x: usize, y: usize, (rx, ry): (usize, usize), (rw, rh): (usize, usize)| {
+        (rx..rx + rw).contains(&x) && (ry..ry + rh).contains(&y)
+    };
+    let pointer = |x: usize, y: usize| in_rect(x, y, GTK_POINTER, (16, 24));
+    // Around the buffer: the desktop.
+    for y in by - 8..by + bh + 8 {
+        for x in bx - 8..bx + bw + 8 {
+            let fb = x >= 240 && y >= 180;
+            if !in_rect(x, y, (bx, by), (bw, bh)) && !fb && !pointer(x, y) && px(x, y) != desktop_pixel(x, y) {
+                return Err(format!("not the desktop at ({x}, {y}) beside the GTK window: {:02x?} ({})", px(x, y), path.display()));
+            }
+        }
+    }
+    // The shadow, but the window's rounded top corners: black.
+    for y in by..by + bh {
+        for x in bx..bx + bw {
+            let corner = y < wy + 8 && (x < wx + 8 || x >= wx + ww - 8) && in_rect(x, y, (wx, wy), (ww, wh));
+            if !in_rect(x, y, (wx, wy), (ww, wh)) && !corner && !pointer(x, y) && px(x, y) != [0, 0, 0] {
+                return Err(format!("the GTK window's shadow not black at ({x}, {y}): {:02x?} ({})", px(x, y), path.display()));
+            }
+        }
+    }
+    // Pixels in a band of the window (rows from its top) that are text
+    // (darker than its light greys), and that are the entry's white.
+    let count = |rows: std::ops::Range<usize>, f: &dyn Fn([u8; 3]) -> bool| {
+        rows.flat_map(|y| (wx + 2..wx + ww - 2).map(move |x| (x, y))).filter(|&(x, y)| f(px(x, wy + y))).count()
+    };
+    let text = |p: [u8; 3]| p.iter().all(|&c| c < 0xc0);
+    let background = count(0..wh, &|p| p == [0xf6, 0xf5, 0xf4]);
+    let title = count(4..34, &text);
+    let label = count(38..59, &text);
+    let entry = count(63..93, &|p| p.iter().all(|&c| c >= 0xfa));
+    let button = count(102..132, &text);
+    let want = [("Adwaita's background", background, 4000), ("text in the title bar", title, 60), ("the label's text", label, 150), ("the entry's white", entry, 6000), ("the button's text", button, 40)];
+    match want.iter().find(|(_, n, min)| n < min) {
+        Some((what, n, min)) => Err(format!("the GTK window: {n} pixels of {what}, fewer than {min} ({})", path.display())),
+        None => Ok(format!(
+            "the GTK window on the screen: its shadow, Adwaita's background ({background} pixels), text in its title bar ({title}), label ({label}) and button ({button}), its entry white ({entry}) ({})",
+            path.display()
+        )),
+    }
+}
+
 fn check_linux_wayland(path: &Path) -> Result<String, String> {
     let (at, size) = ((40, 40), (160, 100));
     let pixels = read_screenshot(path)?;
