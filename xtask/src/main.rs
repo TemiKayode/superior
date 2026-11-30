@@ -1101,9 +1101,10 @@ fn drive_linux(img: &Image, script: &[(&str, &str, bool)], shots: Vec<Shot>) -> 
     // alone reads the kernel and the Linux bundle in it, some 66 MB, for
     // about three minutes before the kernel says a word, and the GTK run
     // builds shared-mime-info's database and removes it again, some 850
-    // files each way.
+    // files each way: on x86-64 some 15 minutes in all, so the limit is
+    // 25, there to catch a hang rather than to time the runs.
     let expect = |want: &str, from: usize| -> Result<usize, String> {
-        let limit = if from == 0 { 900 } else { 120 };
+        let limit = if from == 0 { 1500 } else { 120 };
         let deadline = Instant::now() + scaled(Duration::from_secs(limit));
         loop {
             {

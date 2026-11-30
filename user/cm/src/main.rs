@@ -111,13 +111,15 @@ const _: () = assert!(SHARED_PAGES + SHARED_SLOTS <= BLOCKS);
 /// Each component's block of slots: its untyped memory, then the objects
 /// of its current instance.
 const BLOCKS: u64 = 512;
-const BLOCK: u64 = 97;
+const BLOCK: u64 = 129;
 const B_UNTYPED: u64 = 0;
 const B_VSPACE: u64 = 1;
 const B_CNODE: u64 = 2;
 const B_THREAD: u64 = 3;
 const B_IMAGE: u64 = 4;
-const IMAGE_PAGES: u64 = 76;
+/// The largest image's pages: the Linux personality's, some 77 with its
+/// tests' scripts, with room to grow.
+const IMAGE_PAGES: u64 = 108;
 const B_STACK: u64 = B_IMAGE + IMAGE_PAGES;
 const STACK_PAGES: u64 = 16;
 /// Its scheduling context, if the manifest gives it a `budget`.
