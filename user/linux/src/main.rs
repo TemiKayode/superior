@@ -469,6 +469,9 @@ enum Sys {
     Wait4,
     Uname,
     Ftruncate,
+    /// `fsync`, `fdatasync`: nothing to do, as every write to the disk is
+    /// durable once the filesystem server answers it.
+    Fsync,
     Getdents64,
     Getcwd,
     Chdir,
@@ -635,6 +638,7 @@ fn decode(nr: u64, a: [u64; 6]) -> (Sys, [u64; 6]) {
         63 => Sys::Uname,
         72 => Sys::Fcntl,
         77 => Sys::Ftruncate,
+        74 | 75 => Sys::Fsync,
         79 => Sys::Getcwd,
         80 => Sys::Chdir,
         81 => Sys::Fchdir,
@@ -701,6 +705,7 @@ fn decode(nr: u64, a: [u64; 6]) -> (Sys, [u64; 6]) {
         44 => Sys::Fstatfs,
         38 | 276 => Sys::Renameat,
         46 => Sys::Ftruncate,
+        82 | 83 => Sys::Fsync,
         48 | 439 => Sys::Faccessat,
         49 => Sys::Chdir,
         50 => Sys::Fchdir,
@@ -2402,6 +2407,7 @@ fn answer(st: &mut State, t: usize, call: Sys, a: [u64; 6]) -> Out {
         Sys::MemfdCreate => r(memfd_create(st, i, a[1])),
         Sys::EventFd => r(eventfd(st, i, a[0], 0)),
         Sys::EventFd2 => r(eventfd(st, i, a[0], a[1])),
+        Sys::Fsync => r(st.file(i, a[0]).map(|_| 0).ok_or(EBADF)),
         Sys::Ftruncate => r(st.file(i, a[0]).ok_or(EBADF).and_then(|f| {
             let o = st.files[f];
             if o.kind == FileKind::Shm {
@@ -5739,16 +5745,15 @@ const RUNS: &[(&[&str], u32)] = &[
     // input method as there is no other) and, once the label is drawn,
     // says it is ready; the host checks a screenshot, clicks in the
     // entry, types "hi" and clicks the button, which ends it.
-    // gdk-pixbuf tells its icons' type (PNG) by GIO's MIME database: here
-    // one of PNG alone, in the text files GIO reads when there is no
-    // cache, as building shared-mime-info's whole one (update-mime-database)
-    // takes more memory than a process has. Then the packages are removed,
-    // so the second boot sees the disk as before.
+    // gdk-pixbuf tells its icons' type (PNG) by GIO's MIME database:
+    // shared-mime-info's whole one, built by update-mime-database (a file
+    // per type, 851, some with names of 65 bytes). Then the packages are
+    // removed, so the second boot sees the disk as before.
     (
         &[
             "sh",
             "-c",
-            r#"for p in xz-libs-5.4.3-r1 libxml2-2.11.8-r3 libjpeg-turbo-2.1.5.1-r3 libwebp-1.3.2-r0 tiff-4.5.1-r0 gdk-pixbuf-2.42.12-r0 libxcomposite-0.4.6-r3 libxfixes-6.0.1-r2 libxcursor-1.2.1-r2 libxdamage-1.1.6-r2 libxi-1.8.1-r0 libxinerama-1.1.5-r2 libxrandr-1.5.3-r2 libatk-1.0-2.48.4-r0 libxtst-1.2.4-r2 dbus-libs-1.14.8-r0 at-spi2-core-2.48.4-r0 libatk-bridge-2.0-2.48.4-r0 cairo-gobject-1.17.8-r1 avahi-libs-0.8-r13 nettle-3.8.1-r2 libunistring-1.1-r1 libidn2-2.3.4-r1 p11-kit-0.24.1-r2 libtasn1-4.20.0-r0 gnutls-3.8.4-r0 cups-libs-2.4.9-r0 libepoxy-1.5.10-r1 wayland-libs-cursor-1.22.0-r2 wayland-libs-egl-1.22.0-r2 gtk+3.0-3.24.43-r0; do wget -q -O - http://10.0.3.2:47081/apk/$p.apk | tar -xzf - -C /opt/alpine usr/lib || exit 1; done; wget -q -O - http://10.0.3.2:47081/apk/xkeyboard-config-2.38-r0.apk | tar -xzf - -C /opt/alpine usr/share/X11/xkb || exit 1; mkdir -p /opt/alpine/usr/share/mime && printf '50:image/png:*.png\n' > /opt/alpine/usr/share/mime/globs2 && printf 'MIME-Magic\000\n[50:image/png]\n>0=\000\010\211PNG\r\n\032\n\n' > /opt/alpine/usr/share/mime/magic; cd /tmp/cc && printf 'int gtk_init_check(int *, char ***); void *gtk_window_new(int); void gtk_window_set_title(void *, const char *); void gtk_window_set_default_size(void *, int, int);\nvoid *gtk_label_new(const char *); void gtk_container_add(void *, void *); void gtk_widget_show_all(void *); void gtk_main(void); void gtk_main_quit(void); void gtk_window_get_size(void *, int *, int *);\nvoid *gtk_box_new(int, int); void *gtk_entry_new(void); void *gtk_button_new_with_label(const char *); void gtk_widget_grab_focus(void *); void gtk_widget_set_focus_on_click(void *, int); const char *gtk_entry_get_text(void *);\nunsigned gtk_get_major_version(void); unsigned gtk_get_minor_version(void); unsigned gtk_get_micro_version(void);\nunsigned long g_signal_connect_data(void *, const char *, void *, void *, void *, int); unsigned g_timeout_add(unsigned, int (*)(void *), void *);\nvoid *gdk_display_get_default(void); const char *g_type_name(unsigned long); int printf(const char *, ...); int fflush(void *); int strcmp(const char *, const char *);\nint draws, clicks; void *entry;\nint quit(void *d) { gtk_main_quit(); return 0; }\nint ready(void *d) { printf("gtk: ready for input\\n"); fflush(0); return 0; }\nint drawn(void *w, void *cr, void *d) { if (!draws++) g_timeout_add(500, ready, 0); return 0; }\nvoid clicked(void *b, void *d) { clicks++; if (!strcmp(gtk_entry_get_text(entry), "hi")) gtk_main_quit(); }\nint main(void) {\n  void *w, *box, *l, *b, *dpy; int ww = 0, hh = 0;\n  if (!gtk_init_check(0, 0)) { printf("gtk: no display\\n"); return 1; }\n  dpy = gdk_display_get_default();\n  w = gtk_window_new(0); gtk_window_set_title(w, "gtk test"); gtk_window_set_default_size(w, 240, 80);\n  box = gtk_box_new(1, 6); gtk_container_add(w, box);\n  l = gtk_label_new("Hello from GTK on Superior"); gtk_container_add(box, l);\n  entry = gtk_entry_new(); gtk_container_add(box, entry);\n  b = gtk_button_new_with_label("Press"); gtk_widget_set_focus_on_click(b, 0); gtk_container_add(box, b);\n  g_signal_connect_data(l, "draw", drawn, 0, 0, 1);\n  g_signal_connect_data(b, "clicked", clicked, 0, 0, 0);\n  gtk_widget_show_all(w); gtk_widget_grab_focus(entry);\n  g_timeout_add(60000, quit, 0);\n  gtk_main();\n  gtk_window_get_size(w, &ww, &hh);\n  printf("gtk: %%u.%%u.%%u on %%s, a %%dx%%d window, its label %%s, its button clicked %%d, typed [%%s]\\n", gtk_get_major_version(), gtk_get_minor_version(), gtk_get_micro_version(), g_type_name(**(unsigned long **)dpy), ww, hh, draws ? "drawn" : "never drawn", clicks, gtk_entry_get_text(entry));\n  return !(draws && clicks && !strcmp(gtk_entry_get_text(entry), "hi"));\n}\n' > gt.c && tcc -o gt gt.c /opt/alpine/usr/lib/libgtk-3.so.0 /opt/alpine/usr/lib/libgdk-3.so.0 /opt/alpine/usr/lib/libgobject-2.0.so.0 /opt/alpine/usr/lib/libglib-2.0.so.0 2>&1 && GDK_BACKEND=wayland GTK_IM_MODULE=gtk-im-context-simple XKB_CONFIG_ROOT=/opt/alpine/usr/share/X11/xkb XDG_DATA_DIRS=/opt/alpine/usr/share XDG_RUNTIME_DIR=/tmp WAYLAND_DISPLAY=wayland-0 NO_AT_BRIDGE=1 GTK_A11Y=none FONTCONFIG_FILE=/opt/alpine/fonts/fonts.conf ./gt; s=$?; rm -rf gt gt.c /tmp/fc; rm -r /opt /etc/ld-musl-$(uname -m).path; exit $s"#,
+            r#"for p in xz-libs-5.4.3-r1 libxml2-2.11.8-r3 libjpeg-turbo-2.1.5.1-r3 libwebp-1.3.2-r0 tiff-4.5.1-r0 gdk-pixbuf-2.42.12-r0 libxcomposite-0.4.6-r3 libxfixes-6.0.1-r2 libxcursor-1.2.1-r2 libxdamage-1.1.6-r2 libxi-1.8.1-r0 libxinerama-1.1.5-r2 libxrandr-1.5.3-r2 libatk-1.0-2.48.4-r0 libxtst-1.2.4-r2 dbus-libs-1.14.8-r0 at-spi2-core-2.48.4-r0 libatk-bridge-2.0-2.48.4-r0 cairo-gobject-1.17.8-r1 avahi-libs-0.8-r13 nettle-3.8.1-r2 libunistring-1.1-r1 libidn2-2.3.4-r1 p11-kit-0.24.1-r2 libtasn1-4.20.0-r0 gnutls-3.8.4-r0 cups-libs-2.4.9-r0 libepoxy-1.5.10-r1 wayland-libs-cursor-1.22.0-r2 wayland-libs-egl-1.22.0-r2 gtk+3.0-3.24.43-r0; do wget -q -O - http://10.0.3.2:47081/apk/$p.apk | tar -xzf - -C /opt/alpine usr/lib || exit 1; done; wget -q -O - http://10.0.3.2:47081/apk/xkeyboard-config-2.38-r0.apk | tar -xzf - -C /opt/alpine usr/share/X11/xkb || exit 1; wget -q -O - http://10.0.3.2:47081/apk/shared-mime-info-2.2-r5.apk | tar -xzf - -C /opt/alpine usr/bin/update-mime-database usr/share/mime/packages || exit 1; /opt/alpine/usr/bin/update-mime-database /opt/alpine/usr/share/mime || exit 1; echo mime: $(find /opt/alpine/usr/share/mime -name '*.xml' ! -path '*/packages/*' | wc -l) types, the longest name $(ls /opt/alpine/usr/share/mime/*/ | awk '{ if (length($0) > n) n = length($0) } END { print n }') bytes, a cache of $(wc -c < /opt/alpine/usr/share/mime/mime.cache) bytes; cd /tmp/cc && printf 'int gtk_init_check(int *, char ***); void *gtk_window_new(int); void gtk_window_set_title(void *, const char *); void gtk_window_set_default_size(void *, int, int);\nvoid *gtk_label_new(const char *); void gtk_container_add(void *, void *); void gtk_widget_show_all(void *); void gtk_main(void); void gtk_main_quit(void); void gtk_window_get_size(void *, int *, int *);\nvoid *gtk_box_new(int, int); void *gtk_entry_new(void); void *gtk_button_new_with_label(const char *); void gtk_widget_grab_focus(void *); void gtk_widget_set_focus_on_click(void *, int); const char *gtk_entry_get_text(void *);\nunsigned gtk_get_major_version(void); unsigned gtk_get_minor_version(void); unsigned gtk_get_micro_version(void);\nunsigned long g_signal_connect_data(void *, const char *, void *, void *, void *, int); unsigned g_timeout_add(unsigned, int (*)(void *), void *);\nvoid *gdk_display_get_default(void); const char *g_type_name(unsigned long); int printf(const char *, ...); int fflush(void *); int strcmp(const char *, const char *);\nint draws, clicks; void *entry;\nint quit(void *d) { gtk_main_quit(); return 0; }\nint ready(void *d) { printf("gtk: ready for input\\n"); fflush(0); return 0; }\nint drawn(void *w, void *cr, void *d) { if (!draws++) g_timeout_add(500, ready, 0); return 0; }\nvoid clicked(void *b, void *d) { clicks++; if (!strcmp(gtk_entry_get_text(entry), "hi")) gtk_main_quit(); }\nint main(void) {\n  void *w, *box, *l, *b, *dpy; int ww = 0, hh = 0;\n  if (!gtk_init_check(0, 0)) { printf("gtk: no display\\n"); return 1; }\n  dpy = gdk_display_get_default();\n  w = gtk_window_new(0); gtk_window_set_title(w, "gtk test"); gtk_window_set_default_size(w, 240, 80);\n  box = gtk_box_new(1, 6); gtk_container_add(w, box);\n  l = gtk_label_new("Hello from GTK on Superior"); gtk_container_add(box, l);\n  entry = gtk_entry_new(); gtk_container_add(box, entry);\n  b = gtk_button_new_with_label("Press"); gtk_widget_set_focus_on_click(b, 0); gtk_container_add(box, b);\n  g_signal_connect_data(l, "draw", drawn, 0, 0, 1);\n  g_signal_connect_data(b, "clicked", clicked, 0, 0, 0);\n  gtk_widget_show_all(w); gtk_widget_grab_focus(entry);\n  g_timeout_add(60000, quit, 0);\n  gtk_main();\n  gtk_window_get_size(w, &ww, &hh);\n  printf("gtk: %%u.%%u.%%u on %%s, a %%dx%%d window, its label %%s, its button clicked %%d, typed [%%s]\\n", gtk_get_major_version(), gtk_get_minor_version(), gtk_get_micro_version(), g_type_name(**(unsigned long **)dpy), ww, hh, draws ? "drawn" : "never drawn", clicks, gtk_entry_get_text(entry));\n  return !(draws && clicks && !strcmp(gtk_entry_get_text(entry), "hi"));\n}\n' > gt.c && tcc -o gt gt.c /opt/alpine/usr/lib/libgtk-3.so.0 /opt/alpine/usr/lib/libgdk-3.so.0 /opt/alpine/usr/lib/libgobject-2.0.so.0 /opt/alpine/usr/lib/libglib-2.0.so.0 2>&1 && GDK_BACKEND=wayland GTK_IM_MODULE=gtk-im-context-simple XKB_CONFIG_ROOT=/opt/alpine/usr/share/X11/xkb XDG_DATA_DIRS=/opt/alpine/usr/share XDG_RUNTIME_DIR=/tmp WAYLAND_DISPLAY=wayland-0 NO_AT_BRIDGE=1 GTK_A11Y=none FONTCONFIG_FILE=/opt/alpine/fonts/fonts.conf ./gt; s=$?; rm -rf gt gt.c /tmp/fc; rm -r /opt /etc/ld-musl-$(uname -m).path; exit $s"#,
         ],
         0,
     ),

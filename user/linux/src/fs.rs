@@ -493,7 +493,7 @@ impl Fs {
 
     /// Remote directory `dir`'s first entry at the server's position
     /// `from` or after it: its position, inode number (the one here if it
-    /// has one), kind and name. Entries come from the server up to 60 at a
+    /// has one), kind and name. Entries come from the server up to 15 at a
     /// time, the last batch kept while the buffer holds it.
     fn remote_entry(&self, dir: u16, from: u64) -> Option<(u64, u64, Kind, [u8; NAME_MAX], usize)> {
         let handle = self.inodes[dir as usize].handle;

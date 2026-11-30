@@ -1798,7 +1798,7 @@ fn fs_client() -> ! {
     let n = MANY_FILES as u64;
     t.check(
         made == n && used == n && listed == n && ends && removed == n && n0 == 0 && fs_statfs()[2] == free,
-        format_args!("{n} files in one directory (ten blocks of entries, through its indirect block) listed, then removed, every inode back"),
+        format_args!("{n} files in one directory (38 blocks of entries, through its indirect block) listed, then removed, every inode back"),
     );
     symlink_checks(&mut t);
 

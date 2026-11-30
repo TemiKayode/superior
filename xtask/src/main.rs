@@ -829,6 +829,7 @@ const DISK_PACKAGES_X86_64: &[DiskPackage] = &[
     ("v3.18/main", "wayland-libs-egl-1.22.0-r2", "202d2332f48fe2b8e5339be5f6154eddd78648d6b20de57bceaec98c8d238ccf"),
     ("v3.18/main", "gtk+3.0-3.24.43-r0", "ffbaef21f24b7e1d5ae63a6ed818f08490bdf5250873b1bf5dd29909b865aae2"),
     ("v3.18/main", "xkeyboard-config-2.38-r0", "e213dd0a37f319e4040a84f83e57cc735afcee8ecef1962d05a4a555c1e3f2e0"),
+    ("v3.18/main", "shared-mime-info-2.2-r5", "85e4c20d68de46ff93d8c43c8b50b6b8501b3aa6d9d1fab62cbd367ee9a89d8a"),
 ];
 const DISK_PACKAGES_AARCH64: &[DiskPackage] = &[
     ("v3.18/main", "libintl-0.21.1-r7", "8e4fae02dccbdb52ccf588ec0e32b1f36817c7e176eb80fc6e0ab7bd98027a36"),
@@ -889,6 +890,7 @@ const DISK_PACKAGES_AARCH64: &[DiskPackage] = &[
     ("v3.18/main", "wayland-libs-egl-1.22.0-r2", "78492681088fdfbd5194201109ef63004a0d11b41ba53fee08928125796015ab"),
     ("v3.18/main", "gtk+3.0-3.24.43-r0", "da3e268f267d86eec184b51b8ada6f2ba669f6d3d13dde35cf2b385ec9e36a55"),
     ("v3.18/main", "xkeyboard-config-2.38-r0", "28774f1e6c213b59a34b4d321f1867dd7341684ee15404b0bf9fbca14dc2e049"),
+    ("v3.18/main", "shared-mime-info-2.2-r5", "02d6a7f3eb037d5808f3b47394925f9f2a3147942194aa6bb9063de35b029382"),
 ];
 
 /// The disk packages for `arch`, each as (its request path, its bytes).
@@ -1097,9 +1099,11 @@ fn drive_linux(img: &Image, script: &[(&str, &str, bool)], shots: Vec<Shot>) -> 
     // The batch runs come first: the first prompt (what is waited for from
     // the start of the output) may take a while. On x86-64 the BIOS loader
     // alone reads the kernel and the Linux bundle in it, some 66 MB, for
-    // about three minutes before the kernel says a word.
+    // about three minutes before the kernel says a word, and the GTK run
+    // builds shared-mime-info's database and removes it again, some 850
+    // files each way.
     let expect = |want: &str, from: usize| -> Result<usize, String> {
-        let limit = if from == 0 { 600 } else { 120 };
+        let limit = if from == 0 { 900 } else { 120 };
         let deadline = Instant::now() + scaled(Duration::from_secs(limit));
         loop {
             {
@@ -1447,6 +1451,9 @@ fn linux_test(img: &Image) -> Result<(), String> {
         // DejaVu Sans (fontconfig's pick for "Sans") and drawn inside the
         // box pango gave it.
         "linux: > pango: cairo 1.17.8, pango 1.50.14, font DejaVu Sans 24, a line laid out 135x38, inked inside its box",
+        // shared-mime-info's database, built by update-mime-database: a
+        // file per type, some named longer than the disk once allowed.
+        "linux: > mime: 851 types, the longest name 65 bytes, a cache of 147932 bytes",
         // GTK 3 installed beside them: a window with a label, an entry and
         // a button, opened on the personality's Wayland server and drawn
         // (checked in a screenshot), "hi" typed in its entry and its
@@ -3580,7 +3587,7 @@ fn fs_test(arch: Arch, driver: &'static str) -> Result<(), String> {
         "[pass] fs: a/b/c/f: exclusive create refused",
         "[pass] fs: renamed a/b/c/f to a/g (the same file); a cannot move into itself",
         "[pass] fs: a non-empty directory stays; a lists b and g, then g alone",
-        "[pass] fs: 600 files in one directory (ten blocks of entries, through its indirect block) listed, then removed, every inode back",
+        "[pass] fs: 600 files in one directory (38 blocks of entries, through its indirect block) listed, then removed, every inode back",
         "[pass] fs: 9 symbolic links made; relative, absolute, through a directory, with .. and chained, each opens links/dir/target",
         "[pass] fs: a target climbing past the root stays in the container",
         "[pass] fs: a loop of links and NOFOLLOW answer TooManyLinks; an exclusive create finds the name taken",

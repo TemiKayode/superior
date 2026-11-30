@@ -885,8 +885,8 @@ pub mod fs {
     //! already happened answers `NotFound`, which the caller takes as done.
 
     pub const VERSION: u64 = 2;
-    /// Bytes in one path component.
-    pub const MAX_NAME: usize = 58;
+    /// Bytes in one path component (Linux allows 255).
+    pub const MAX_NAME: usize = 250;
     /// Bytes in a block; one `READ` or `WRITE` moves at most this many
     /// (it may span two blocks).
     pub const BLOCK: u64 = 4096;
@@ -942,7 +942,7 @@ pub mod fs {
     /// itself.
     pub const RENAME: u64 = 8;
     /// `[READDIR, handle, cookie, flags]` with a frame granted: fills it
-    /// with up to 64 [`Entry`] records from position `cookie` (start with
+    /// with up to 16 [`Entry`] records from position `cookie` (start with
     /// 0). Reply `[status, entries, next cookie]`; no entries means the
     /// end. A position is an entry's slot in the directory, which no
     /// other entry's removal moves. With [`READDIR_POSITIONS`] in `flags`,
@@ -950,7 +950,7 @@ pub mod fs {
     /// little-endian u32 from [`POSITIONS_AT`] in the frame (a 4 KiB one).
     pub const READDIR: u64 = 9;
     pub const READDIR_POSITIONS: u64 = 1;
-    pub const POSITIONS_MAX: usize = 60;
+    pub const POSITIONS_MAX: usize = 15;
     pub const POSITIONS_AT: usize = POSITIONS_MAX * ENTRY;
     /// `[TRUNCATE, handle, size]`: sets a file's size; bytes past the old
     /// end read as zero.
@@ -1034,8 +1034,12 @@ pub mod fs {
         pub const CQE: usize = 64;
     }
 
-    /// A directory entry as `READDIR` returns it: 64 bytes.
-    pub const ENTRY: usize = 64;
+    /// A directory entry as `READDIR` returns it (and as it is on the
+    /// disk): 256 bytes, the inode number (4), the kind (1), the name's
+    /// length (1) and the name.
+    pub const ENTRY: usize = 256;
+    const _: () = assert!(6 + MAX_NAME <= ENTRY && MAX_NAME <= u8::MAX as usize);
+    const _: () = assert!(POSITIONS_AT + 4 * POSITIONS_MAX <= BLOCK as usize);
 
     /// One `READDIR` record.
     pub struct Entry<'a>(pub &'a [u8]);

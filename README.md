@@ -717,7 +717,7 @@ holds the rest):
     then, so signals coalesce. A client resubmits what had no completion after a
     restart.
   - Limits: 2,047 files and directories (32 blocks of inodes, all held in
-    memory), 58-byte names, 16 requests per commit, four rings, disks of up to
+    memory), 250-byte names, 16 requests per commit, four rings, disks of up to
     128 MiB (one bitmap block). The server is one thread: requests are not served
     in parallel, only committed together.
   - Fault injection: a manifest `fault-injector` component may ask the Component
@@ -1638,7 +1638,7 @@ holds the rest):
   are listed from it 64 entries at a time. The server's tree changes only
   through this one client, so what the personality keeps of it stays true;
   such inodes nothing holds open (or as a working directory) are let go
-  when the table runs short. Names may now be 58 bytes, the server's
+  when the table runs short. Names may be 250 bytes, the server's
   longest. `linux-test` makes the disk empty, then has the shell make a
   directory under `/home`, copy pigz's output there, write and append a
   file, link to it, rename and list; a second boot of the same disk
@@ -2102,7 +2102,7 @@ holds the rest):
   linker looks there. This is the way big libraries (GTK, then the
   browsers) reach the personality, past the bundle's 64 MiB. The host
   serves the pinned packages byte for byte; the guest unpacks only `usr/lib`
-  (an apk's signature's name is longer than the filesystem's 58 bytes).
+  (the apk's signature files are left out).
   `linux-test` installs glib with the libintl and PCRE2 it links to, and a
   program tcc links against it uses a hash table, a regular expression and
   glib's main loop, on both ISAs; then the packages are removed.
@@ -2168,9 +2168,8 @@ holds the rest):
   - A process killed for a page it may have that could not be made says
     it ran out of memory, and how many pages it had.
   - gdk-pixbuf tells GTK's icons' type (PNG) by GIO's MIME database. The
-    test writes one of PNG alone, in the text files GIO reads when there
-    is no cache. (shared-mime-info's whole one writes a file per type,
-    851, some with names longer than the disk's 58 bytes.)
+    test wrote one of PNG alone, in the text files GIO reads when there
+    is no cache (since the whole one, below).
 - Memory bounded by RAM, not slots: the Linux personality's CSpace is in
   two levels (`cspace 20 10 16`: 2^20 slots, a root of 2^10 CNodes of
   2^10), the manager making the CNodes for the 2^16 slots its manifest
@@ -2198,6 +2197,18 @@ holds the rest):
     goes, so GTK draws it as the active window.
   - GTK uses its own simple input method (`GTK_IM_MODULE`); left to pick
     one, its entry took the keys and inserted nothing.
+- Longer file names on the disk: a directory entry is now 256 bytes (16 to
+  a block), so a name may be 250 bytes, near Linux's 255 (it was 58; the
+  superblock's magic is `SUPFS005`, and an older disk is formatted
+  afresh). The 600-file directory of `fs-test` now takes 38 blocks of
+  entries, through its indirect block. With it the GTK run builds
+  shared-mime-info's whole database with its own `update-mime-database`
+  in place of the PNG-only one: 851 types, a file each, names up to 65
+  bytes, and a 147,932-byte cache GIO maps. On the way the personality
+  answers `fsync` and `fdatasync` (nothing to do: a write to the disk is
+  durable when the server answers it), and the session's first prompt may
+  take 900 seconds, as unpacking, building and removing those files adds
+  some 1,700 disk operations.
 - `exec` copies a program's arguments and environment to its stack a piece
   at a time. Before, one longer than 4 KiB (a long `sh -c` script) ran
   past the copy buffer and stopped the personality.

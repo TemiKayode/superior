@@ -160,7 +160,7 @@ const KIND_DIR: u8 = fs::KIND_DIR as u8;
 const KIND_LINK: u8 = fs::KIND_LINK as u8;
 const ROOT: u8 = 1;
 
-const SUPER_MAGIC: u64 = u64::from_le_bytes(*b"SUPFS004");
+const SUPER_MAGIC: u64 = u64::from_le_bytes(*b"SUPFS005");
 const JOURNAL_MAGIC: u64 = u64::from_le_bytes(*b"SUPJRNL2");
 const FNV: u64 = 0xcbf2_9ce4_8422_2325;
 
