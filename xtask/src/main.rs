@@ -1483,6 +1483,22 @@ fn linux_test(img: &Image) -> Result<(), String> {
     if img.arch == Arch::X86_64 && !out.contains(ymm) {
         return Err(format!("Linux personality test: missing {ymm:?}"));
     }
+    // The disk's libraries (glib's, run twice; pango's, GTK's) and fonts
+    // shared through the page cache: each page read from its file once,
+    // then mapped by every process that touches it, so mapped more times
+    // than read.
+    let cache = out
+        .lines()
+        .find_map(|l| l.split("linux: page cache: ").nth(1))
+        .and_then(|l| {
+            let (reads, maps) = l.split_once(" pages read from files, mapped ")?;
+            Some((reads.trim().parse::<u64>().ok()?, maps.split(' ').next()?.parse::<u64>().ok()?))
+        });
+    match cache {
+        Some((reads, maps)) if reads > 0 && maps > reads => println!("== page cache: {reads} pages read, mapped {maps} times"),
+        Some((reads, maps)) => return Err(format!("Linux personality test: the page cache read {reads} pages and mapped {maps}: none shared")),
+        None => return Err("Linux personality test: missing the page cache's counts".into()),
+    }
     for bad in ["[fail]", "could not", "panic", "[fault]", "not implemented", "killed"] {
         if out.contains(bad) {
             return Err(format!("Linux personality test: log contains {bad:?}"));

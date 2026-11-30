@@ -218,6 +218,14 @@ impl Fs {
         self.inodes[ino as usize].remote
     }
 
+    /// The server's handle of file `ino`, if it is one of the server's:
+    /// the same for the file's life (its inode and generation there), so
+    /// the page cache's key.
+    pub fn handle(&self, ino: u16) -> Option<u64> {
+        let n = &self.inodes[ino as usize];
+        (n.remote && n.kind == Kind::File && n.handle != 0).then_some(n.handle)
+    }
+
     /// Remote inode `ino`'s path on the server, into `out`: the names
     /// from `/home` down, `/` between. Its length.
     fn path(&self, ino: u16, out: &mut [u8; PATH_MAX]) -> Result<usize, u64> {

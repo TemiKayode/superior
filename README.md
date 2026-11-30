@@ -2229,6 +2229,19 @@ holds the rest):
   runs on a 1 GiB disk under the same fault injection, and after the
   power cut blocks are in use in all eight groups, on both ISAs. This is
   for the browsers: Firefox's libxul alone is some 140 MB.
+- A page cache for the disk's files: a library's code and read-only data,
+  and a read-only `mmap` of a file (fonts, GIO's MIME cache), are shared
+  pages read from the file once, on the first touch by any process, and
+  mapped into every process that touches them after, instead of each
+  process reading the whole library into pages of its own when it loads
+  it. The cache's frames come from spare blocks it takes (up to eight, 32
+  MiB); when it is full, or a process wants a spare block and none is
+  free, its oldest block is given back whole and the processes' copies go
+  with it, to be read again on their next touch. A write to a file, or
+  truncating it, drops its pages from the cache. A process may map 384
+  runs of shared pages, up from 48, and 96 libraries. In `linux-test` the
+  glib program runs twice, and the run reads 2,577 pages into the cache
+  and maps them 3,780 times on AArch64 (2,432 and 3,623 on x86-64).
 - `exec` copies a program's arguments and environment to its stack a piece
   at a time. Before, one longer than 4 KiB (a long `sh -c` script) ran
   past the copy buffer and stopped the personality.

@@ -326,6 +326,24 @@ const SHM_PAGES: u64 = 1 << (SHM_BLOCK_BITS - 12);
 const SHM_VA: u64 = USER_BASE + 0x1_9c00_0000;
 const MAX_SHM: usize = 16;
 const _: () = assert!(SHM_SLOTS + SHM_PAGES <= LIBWAYLAND_FILE && FB_VA + FB_PAGES * PAGE <= SHM_VA);
+/// The page cache ([`Cache`]): pages of the disk's files that processes
+/// map (libraries' code and read-only data, fonts), each read once and
+/// shared by every process that maps it. Its frames are cut from spare
+/// blocks taken for it (up to CACHE_BLOCKS), each block's in a leaf CNode
+/// cut from the block itself, in the slots from CACHE_SLOTS (a leaf's
+/// worth for each); here at CACHE_VA. When it is full, or a process
+/// wants a spare block and none is free, its oldest block goes whole.
+const CACHE_BLOCKS: usize = 8;
+const CACHE_PAGES: usize = CACHE_BLOCKS << LEAF_BITS;
+const CACHE_SLOTS: u64 = 1 << 18;
+const CACHE_VA: u64 = USER_BASE + 0x4c_0000_0000;
+/// What [`State::spare_owner`] says of a spare block the cache has.
+const CACHE_OWNER: u8 = 0xfe;
+/// Runs a process keeps free of the page cache's, for memory files and
+/// the framebuffer (without one of those, a library is copied instead).
+const RUN_SPARE: usize = 32;
+const _: () = assert!(PROC_SLOTS + MAX_PROCS as u64 * MISC_SPAN <= CACHE_SLOTS && CACHE_SLOTS + CACHE_PAGES as u64 <= PAGE_SLOTS);
+const _: () = assert!(MIRROR + MAX_PROCS as u64 * SPAN <= CACHE_VA && CACHE_BLOCKS < SPARES);
 
 /// A memory file: `size` bytes in the `pages` shared pages from `first`.
 /// Its pages are given back once it is closed and no process maps them
@@ -917,12 +935,15 @@ struct Proc {
     /// Which pages of its shared runs are mapped in its space so far
     /// ([`State::take_shared`]).
     mapped: [u64; CHILD_PAGES / 64],
-    /// The runs of bundle-file pages it maps (code, read-only data; the
-    /// restorer page first; links and its six libraries have some 24).
-    shared: [Shared; 48],
+    /// The runs of shared pages it maps (bundle files' and the disk's
+    /// files' code and read-only data; the restorer page first; links and
+    /// its six libraries have some 24, GTK's program on x86-64, whose
+    /// libraries have three read-only segments each, some 200). The
+    /// disk's files take runs only while [`RUN_SPARE`] stay free.
+    shared: [Shared; 384],
     nshared: usize,
     /// Libraries loaded by `mmap` ([`mmap_file`]): their span and inode.
-    libs: [(u64, u64, u16); 16],
+    libs: [(u64, u64, u16); 96],
     nlibs: usize,
     /// `setitimer`'s real-time timer: the tick `SIGALRM` is due (0: none),
     /// and the ticks between one and the next (0: once).
@@ -970,7 +991,9 @@ struct Img {
 }
 
 /// A run of pages every process maps from a bundle file: [start, end) at
-/// `ptr` here, the file's page slots from `slot`, with `flags`.
+/// `ptr` here, the file's page slots from `slot`, with `flags`. Or, if
+/// `file` is not 0, from a file of the disk's (its handle there), its
+/// pages from `fpage` on, through the page cache ([`Cache`]).
 #[derive(Clone, Copy)]
 struct Shared {
     start: u64,
@@ -978,6 +1001,68 @@ struct Shared {
     ptr: u64,
     slot: u64,
     flags: u64,
+    file: u64,
+    fpage: u64,
+}
+
+/// The page cache's index: page `k` (slot `CACHE_SLOTS + k`, here at
+/// `CACHE_VA + k * PAGE`) holds page `fpage[k]` of file `file[k]` (0: it
+/// holds nothing), found through `table` (an open-addressed hash of
+/// `k + 1`, 0 empty). Block `b`'s pages are `b << LEAF_BITS` on, `used[b]`
+/// of them made, from spare block `block[b] - 1` (0: none), taken at
+/// `age[b]`; `cur` the block pages are being made in.
+struct Cache {
+    file: [u64; CACHE_PAGES],
+    fpage: [u32; CACHE_PAGES],
+    table: [u16; 2 * CACHE_PAGES],
+    block: [u8; CACHE_BLOCKS],
+    used: [u16; CACHE_BLOCKS],
+    age: [u64; CACHE_BLOCKS],
+    cur: Option<usize>,
+    stamp: u64,
+    /// Pages read from files into it, and mapped from it into processes.
+    reads: u64,
+    maps: u64,
+}
+
+impl Cache {
+    fn hash(file: u64, fpage: u64) -> usize {
+        let h = (file ^ fpage.rotate_left(40)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (h >> 32) as usize % (2 * CACHE_PAGES)
+    }
+
+    /// The page holding page `fpage` of `file`, if one does.
+    fn find(&self, file: u64, fpage: u64) -> Option<usize> {
+        let mut h = Self::hash(file, fpage);
+        loop {
+            let k = (self.table[h] as usize).checked_sub(1)?;
+            if self.file[k] == file && self.fpage[k] as u64 == fpage {
+                return Some(k);
+            }
+            h = (h + 1) % (2 * CACHE_PAGES);
+        }
+    }
+
+    fn insert(&mut self, k: usize, file: u64, fpage: u64) {
+        (self.file[k], self.fpage[k]) = (file, fpage as u32);
+        let mut h = Self::hash(file, fpage);
+        while self.table[h] != 0 {
+            h = (h + 1) % (2 * CACHE_PAGES);
+        }
+        self.table[h] = k as u16 + 1;
+    }
+
+    /// Makes the table again from what the pages hold (after some were
+    /// emptied).
+    fn rehash(&mut self) {
+        self.table.fill(0);
+        for k in 0..CACHE_PAGES {
+            if self.file[k] != 0 {
+                let (file, fpage) = (self.file[k], self.fpage[k] as u64);
+                self.insert(k, file, fpage);
+            }
+        }
+    }
 }
 
 struct State {
@@ -995,8 +1080,10 @@ struct State {
     next_pid: u32,
     /// Futex waits so far: the order waiters are woken in.
     futex_seq: u64,
-    /// Which process (its index + 1) each spare block is lent to.
+    /// Which process (its index + 1) each spare block is lent to
+    /// ([`CACHE_OWNER`]: the page cache has it).
     spare_owner: [u8; SPARES],
+    cache: Cache,
     /// Which of the root CNode's slots hold a leaf made for a process
     /// ([`State::leaf`]).
     leaves: [u64; (1usize << (CSPACE_BITS - LEAF_BITS)) / 64],
@@ -1152,9 +1239,135 @@ impl State {
                 return Ok(());
             }
         }
-        let k = self.spare_owner.iter().position(|&o| o == 0).ok_or(ENOMEM)?;
+        // None free: the page cache's oldest, if it has one.
+        let k = match self.spare_owner.iter().position(|&o| o == 0) {
+            Some(k) => k,
+            None => self.cache_shrink().ok_or(ENOMEM)?,
+        };
         self.spare_owner[k] = i as u8 + 1;
         sys(Syscall::Retype, SPARE_BLOCKS + k as u64, msg).map(drop).map_err(|_| ENOMEM)
+    }
+
+    /// Gives back the page cache's oldest block: its pages go, and every
+    /// process's copy of them (a process touching one again gets it read
+    /// again, [`State::take_shared`]). The spare block's index, now free.
+    fn cache_shrink(&mut self) -> Option<usize> {
+        let c = &self.cache;
+        let b = (0..CACHE_BLOCKS).filter(|&b| c.block[b] != 0).min_by_key(|&b| c.age[b])?;
+        Some(self.cache_drop(b))
+    }
+
+    /// Gives back the cache's block `b` (one it has); its spare block's
+    /// index.
+    fn cache_drop(&mut self, b: usize) -> usize {
+        let c = &mut self.cache;
+        let k = c.block[b] as usize - 1;
+        let _ = syscall(Syscall::CapRevoke, SPARE_BLOCKS + k as u64, [0; 4]);
+        c.block[b] = 0;
+        c.used[b] = 0;
+        if c.cur == Some(b) {
+            c.cur = None;
+        }
+        let first = b << LEAF_BITS;
+        c.file[first..first + (1 << LEAF_BITS)].fill(0);
+        c.rehash();
+        self.spare_owner[k] = 0;
+        self.forget_leaves(CACHE_SLOTS + first as u64, 1 << LEAF_BITS);
+        k
+    }
+
+    /// A page of the cache's not yet holding anything, made now: in its
+    /// newest block, or a block taken for it (a free spare block, or its
+    /// oldest when it has all it may, or there is none).
+    fn cache_alloc(&mut self) -> Option<usize> {
+        let mut fresh = false;
+        loop {
+            if let Some(b) = self.cache.cur {
+                let k = (b << LEAF_BITS) + self.cache.used[b] as usize;
+                let made = (self.cache.used[b] as usize) < 1 << LEAF_BITS
+                    && sys(Syscall::Retype, SPARE_BLOCKS + self.cache.block[b] as u64 - 1, [ObjectType::Frame as u64, 0, CACHE_SLOTS + k as u64, 0]).is_ok();
+                if made {
+                    if sys(Syscall::FrameMap, CACHE_SLOTS + k as u64, [CACHE_VA + k as u64 * PAGE, 1, 0, 0]).is_err() {
+                        let _ = syscall(Syscall::CapDelete, CACHE_SLOTS + k as u64, [0; 4]);
+                        return None;
+                    }
+                    self.cache.used[b] += 1;
+                    return Some(k);
+                }
+                self.cache.cur = None;
+                if fresh {
+                    // A block with no room for one page: no use trying.
+                    return None;
+                }
+            }
+            let held = self.cache.block.iter().filter(|&&s| s != 0).count();
+            let k = match self.spare_owner.iter().position(|&o| o == 0) {
+                Some(k) if held < CACHE_BLOCKS => k,
+                _ => self.cache_shrink()?,
+            };
+            let b = self.cache.block.iter().position(|&s| s == 0)?;
+            self.spare_owner[k] = CACHE_OWNER;
+            let c = &mut self.cache;
+            (c.block[b], c.used[b], c.age[b], c.cur) = (k as u8 + 1, 0, c.stamp, Some(b));
+            c.stamp += 1;
+            // Its leaf, from the block: it goes with it.
+            let r = ((CACHE_SLOTS >> LEAF_BITS) as usize) + b;
+            let leaf = sys(Syscall::Retype, SPARE_BLOCKS + k as u64, [ObjectType::CNode as u64, LEAF_BITS, LEAF_SCRATCH, 0]).is_ok()
+                && sys(Syscall::CNodeCopy, ROOT_CNODE, [r as u64, LEAF_SCRATCH, ALL, 0]).is_ok();
+            let _ = syscall(Syscall::CapDelete, LEAF_SCRATCH, [0; 4]);
+            if !leaf {
+                self.cache_drop(b);
+                return None;
+            }
+            self.leaves[r / 64] |= 1 << (r % 64);
+            fresh = true;
+        }
+    }
+
+    /// The cache's page holding page `fpage` of `file`: found, or read
+    /// now (zeros past the file's end).
+    fn cache_page(&mut self, file: u64, fpage: u64) -> Option<usize> {
+        if let Some(k) = self.cache.find(file, fpage) {
+            return Some(k);
+        }
+        let k = self.cache_alloc()?;
+        // SAFETY: the page is mapped here, writable, a whole page at its
+        // address, and holds nothing yet: no process has it.
+        let page = unsafe { core::slice::from_raw_parts_mut((CACHE_VA + k as u64 * PAGE) as *mut u8, PAGE as usize) };
+        let mut n = 0;
+        while n < page.len() {
+            match remote::read(file, fpage * PAGE + n as u64, &mut page[n..]) {
+                Ok(0) => break,
+                Ok(got) => n += got,
+                // Left holding nothing: made again for the next.
+                Err(_) => return None,
+            }
+        }
+        page[n..].fill(0);
+        self.cache.insert(k, file, fpage);
+        self.cache.reads += 1;
+        Some(k)
+    }
+
+    /// Forgets the cache's pages of file `ino` (before it is written):
+    /// processes that have them keep them, as Linux allows a private
+    /// mapping's, and those that touch them next get the new bytes.
+    fn cache_forget(&mut self, ino: u16) {
+        let Some(file) = self.fs.handle(ino) else { return };
+        let c = &mut self.cache;
+        let mut gone = false;
+        for f in c.file.iter_mut().filter(|f| **f == file) {
+            (*f, gone) = (0, true);
+        }
+        if gone {
+            c.rehash();
+        }
+    }
+
+    /// Process `i`'s run holding `va`, if one does.
+    fn run(&self, i: usize, va: u64) -> Option<Shared> {
+        let p = &self.procs[self.mem(i)];
+        p.shared[..p.nshared].iter().copied().find(|s| (s.start..s.end).contains(&va))
     }
 
     /// Makes sure the leaf CNode holding process `i`'s `slot` is in the
@@ -1240,11 +1453,13 @@ impl State {
             // Code is not written, by the process or for it.
             return Some(((va - CHILD + MIRROR + i as u64 * SPAN) as *mut u8, !self.is_code(i, va)));
         }
-        let p = &self.procs[i];
-        p.shared[..p.nshared]
-            .iter()
-            .find(|s| (s.start..s.end).contains(&va))
-            .map(|s| ((s.ptr + va - s.start) as *mut u8, false))
+        let s = self.run(i, va)?;
+        let at = if s.file == 0 {
+            s.ptr + va - s.start
+        } else {
+            CACHE_VA + self.cache.find(s.file, s.fpage + (va - s.start) / PAGE)? as u64 * PAGE + va % PAGE
+        };
+        Some((at as *mut u8, false))
     }
 
     fn copy_in(&self, i: usize, va: u64, buf: &mut [u8]) -> bool {
@@ -1253,6 +1468,14 @@ impl State {
             let at = va + done as u64;
             let n = (PAGE - at % PAGE).min((buf.len() - done) as u64) as usize;
             let Some((p, _)) = self.locate(i, at) else {
+                // A disk file's page not in the cache: read from the file.
+                if let Some(s) = self.run(i, at).filter(|s| s.file != 0) {
+                    let off = (s.fpage + (at - s.start) / PAGE) * PAGE + at % PAGE;
+                    let got = remote::read(s.file, off, &mut buf[done..done + n]).unwrap_or(0);
+                    buf[done + got..done + n].fill(0);
+                    done += n;
+                    continue;
+                }
                 // A page not yet made reads as zeros.
                 if !self.is_reserved(i, at) {
                     return false;
@@ -1476,17 +1699,57 @@ impl State {
             return false;
         }
         let k = ((page - CHILD) / PAGE) as usize;
-        let p = &self.procs[i];
-        if p.mapped[k / 64] & 1 << (k % 64) != 0 {
+        let mapped = bit(&self.procs[i].mapped, k);
+        let Some(s) = self.run(i, page) else { return mapped };
+        if s.file == 0 {
+            if mapped {
+                return true;
+            }
+            if self.map_shared(i, page, s.slot + (page - s.start) / PAGE, s.flags).is_err() {
+                return false;
+            }
+            self.procs[i].mapped[k / 64] |= 1 << (k % 64);
             return true;
         }
-        let Some(s) = p.shared[..p.nshared].iter().copied().find(|s| (s.start..s.end).contains(&page)) else {
-            return false;
-        };
-        if self.map_shared(i, page, s.slot + (page - s.start) / PAGE, s.flags).is_err() {
+        // A disk file's page, from the cache. Its slot's leaf first: making
+        // it may take a block from the cache, which takes its pages.
+        if self.leaf(i, page_slot(i, k)).is_err() {
             return false;
         }
-        self.procs[i].mapped[k / 64] |= 1 << (k % 64);
+        let fpage = s.fpage + (page - s.start) / PAGE;
+        let Some(c) = self.cache_page(s.file, fpage) else {
+            // No room in the cache: a page of its own holding the bytes.
+            let mut buf = [0u8; PAGE as usize];
+            let mut n = 0;
+            while let Ok(got @ 1..) = remote::read(s.file, fpage * PAGE + n as u64, &mut buf[n..]) {
+                n += got;
+            }
+            return if s.flags & MAP_EXEC != 0 {
+                self.map_code(i, page, &buf).is_ok()
+            } else {
+                self.map_private(i, page).is_ok() && self.copy_out(i, page, &buf)
+            };
+        };
+        let frame = CACHE_SLOTS + c as u64;
+        if mapped {
+            // There already (another thread mapped it meanwhile), unless
+            // its block was given back, taking the copy with it: then
+            // mapped again.
+            let slot = page_slot(i, k);
+            if sys(Syscall::CapMint, frame, [slot, ALL, 0, 0]).is_err() {
+                return true;
+            }
+            if sys(Syscall::FrameMapInto, slot, [page, s.flags, space_slot(i), 0]).is_err() {
+                let _ = syscall(Syscall::CapDelete, slot, [0; 4]);
+                return false;
+            }
+        } else {
+            if self.map_shared(i, page, frame, s.flags).is_err() {
+                return false;
+            }
+            self.procs[i].mapped[k / 64] |= 1 << (k % 64);
+        }
+        self.cache.maps += 1;
         true
     }
 
@@ -1512,6 +1775,26 @@ impl State {
         let (phoff, phnum) = elf.program_headers();
         let mut phdr = base + phoff;
         let mut end = 0;
+        // A file of the disk's: its code and read-only data shared from
+        // the page cache, as the file's own pages; unless segments share
+        // a page (a linker that packs them), when each page is a copy.
+        let cached = match src {
+            Src::Tree { ino, .. } => {
+                let mut seen = [(0u64, 0u64); 16];
+                let mut n = 0;
+                let mut packed = false;
+                for seg in elf.segments().flatten().filter(|s| s.mem_size != 0) {
+                    let (lo, hi) = (seg.vaddr & !(PAGE - 1), (seg.vaddr + seg.mem_size).next_multiple_of(PAGE));
+                    packed |= n == seen.len() || seen[..n].iter().any(|&(a, b)| lo < b && a < hi);
+                    if n < seen.len() {
+                        seen[n] = (lo, hi);
+                        n += 1;
+                    }
+                }
+                self.fs.handle(ino).filter(|_| !packed)
+            }
+            Src::Bundle { .. } => None,
+        };
         for seg in elf.segments() {
             let seg = seg.map_err(|_| "a bad segment")?;
             if seg.mem_size == 0 {
@@ -1534,7 +1817,32 @@ impl State {
                     if seg.executable && seg.writable {
                         return Err("an unsupported segment layout");
                     }
-                    self.load_pages(i, ino, &seg, base, lo, hi)?;
+                    let p = &self.procs[i];
+                    let shareable = !seg.writable && seg.vaddr % PAGE == seg.file_offset % PAGE && seg.mem_size <= seg.file_size;
+                    match cached.filter(|_| shareable && p.nshared + RUN_SPARE < p.shared.len()) {
+                        Some(file) => {
+                            let run = Shared {
+                                start: base + lo,
+                                end: base + hi,
+                                ptr: 0,
+                                slot: 0,
+                                flags: if seg.executable { MAP_EXEC } else { 0 },
+                                file,
+                                fpage: (seg.file_offset - (seg.vaddr - lo)) / PAGE,
+                            };
+                            let p = &mut self.procs[i];
+                            if !p.shared[..p.nshared].iter().any(|s| s.start == run.start) {
+                                for page in (run.start..run.end).step_by(PAGE as usize) {
+                                    self.set_reserved(i, page, false);
+                                    self.unmap_private(i, page);
+                                }
+                                let p = &mut self.procs[i];
+                                p.shared[p.nshared] = run;
+                                p.nshared += 1;
+                            }
+                        }
+                        None => self.load_pages(i, ino, &seg, base, lo, hi)?,
+                    }
                     continue;
                 }
             };
@@ -1560,6 +1868,8 @@ impl State {
                 ptr: image.as_ptr() as u64 + first_page * PAGE,
                 slot: file_slot + first_page,
                 flags: if seg.executable { MAP_EXEC } else { 0 },
+                file: 0,
+                fpage: 0,
             };
             if (first_page + (hi - lo) / PAGE) * PAGE > image.len() as u64 {
                 return Err("a segment past the file's end");
@@ -2419,6 +2729,7 @@ fn answer(st: &mut State, t: usize, call: Sys, a: [u64; 6]) -> Out {
             if o.kind != FileKind::Node || o.flags & O_ACCMODE == 0 {
                 return Err(EINVAL);
             }
+            st.cache_forget(o.ino);
             st.fs.truncate(o.ino, a[1]).map(|_| 0)
         })),
         // fallocate (mode 0, as posix_fallocate): a memory file or a file
@@ -2628,6 +2939,7 @@ fn openat(st: &mut State, i: usize, a: [u64; 6]) -> Result<u64, u64> {
         return Err(EACCES);
     }
     if flags & O_TRUNC != 0 && writing && kind == Kind::File {
+        st.cache_forget(ino);
         st.fs.truncate(ino, 0)?;
     }
     if kind == Kind::Fb {
@@ -3044,6 +3356,7 @@ fn write(st: &mut State, i: usize, fd: u64, buf: u64, len: u64) -> Out {
             }
             _ => {
                 let at = if o.flags & O_APPEND != 0 { st.fs.size(o.ino) } else { o.off };
+                st.cache_forget(o.ino);
                 match st.fs.write(o.ino, at, &tmp[..n]) {
                     Ok(w) => {
                         st.files[f].off = at + w as u64;
@@ -3259,7 +3572,7 @@ fn map_run(st: &mut State, i: usize, addr: u64, len: u64, fixed: bool, ptr: u64,
         st.unmap_private(i, page);
     }
     let p = &mut st.procs[i];
-    p.shared[p.nshared] = Shared { start: at, end: at + len, ptr, slot, flags };
+    p.shared[p.nshared] = Shared { start: at, end: at + len, ptr, slot, flags, file: 0, fpage: 0 };
     p.nshared += 1;
     Ok(at)
 }
@@ -3453,6 +3766,30 @@ fn mmap_file(st: &mut State, i: usize, addr: u64, len: u64, prot: u64, fixed: bo
                 ptr: bytes.as_ptr() as u64 + off,
                 slot: slot + off / PAGE,
                 flags: if prot & PROT_EXEC != 0 { MAP_EXEC } else { 0 },
+                file: 0,
+                fpage: 0,
+            };
+            let p = &mut st.procs[i];
+            p.shared[p.nshared] = run;
+            p.nshared += 1;
+            return Ok(at);
+        }
+    }
+    // So too a disk file's: its pages from the page cache.
+    let size = st.fs.size(o.ino);
+    if let Some(file) = st.fs.handle(o.ino).filter(|_| prot & PROT_WRITE == 0 && off < size) {
+        if st.procs[i].nshared + RUN_SPARE < st.procs[i].shared.len() {
+            for page in (at..at + len).step_by(PAGE as usize) {
+                st.unmap_private(i, page);
+            }
+            let run = Shared {
+                start: at,
+                end: at + len.min(size - off),
+                ptr: 0,
+                slot: 0,
+                flags: if prot & PROT_EXEC != 0 { MAP_EXEC } else { 0 },
+                file,
+                fpage: off / PAGE,
             };
             let p = &mut st.procs[i];
             p.shared[p.nshared] = run;
@@ -5721,7 +6058,7 @@ const RUNS: &[(&[&str], u32)] = &[
         &[
             "sh",
             "-c",
-            r#"cd /tmp/cc && printf 'char *g_strdup_printf(const char *, ...); void g_free(void *); const char *glib_check_version(unsigned, unsigned, unsigned);\nvoid *g_hash_table_new(unsigned (*)(const void *), int (*)(const void *, const void *)); unsigned g_str_hash(const void *); int g_str_equal(const void *, const void *);\nint g_hash_table_insert(void *, void *, void *); void *g_hash_table_lookup(void *, const void *);\nint g_regex_match_simple(const char *, const char *, int, int);\nvoid *g_main_loop_new(void *, int); void g_main_loop_run(void *); void g_main_loop_quit(void *); unsigned g_timeout_add(unsigned, int (*)(void *), void *);\nint printf(const char *, ...); int eventfd(unsigned, int); long read(int, void *, unsigned long); long write(int, const void *, unsigned long);\nint ticks;\nint tick(void *loop) { if (++ticks < 3) return 1; g_main_loop_quit(loop); return 0; }\nint main(void) {\n  void *h = g_hash_table_new(g_str_hash, g_str_equal), *loop = g_main_loop_new(0, 0);\n  char *s;\n  g_hash_table_insert(h, "greeting", "hello");\n  g_timeout_add(10, tick, loop);\n  g_main_loop_run(loop);\n  s = g_strdup_printf("glib: version %%s, regex %%d, table says %%s, the main loop ticked %%d times", glib_check_version(2, 76, 0) ? "too old" : "2.76", g_regex_match_simple("^gl[a-z]+$", "glib", 0, 0), (char *)g_hash_table_lookup(h, "greeting"), ticks);\n  printf("%%s\\n", s);\n  g_free(s);\n  {\n    int e = eventfd(2, 1 | 04000); unsigned long v = 0, five = 5; long r[4];\n    r[0] = read(e, &v, 8); r[1] = read(e, &v, 8); r[2] = read(e, &v, 8); write(e, &five, 8); r[3] = read(e, &v, 8);\n    printf("eventfd: reads %%ld %%ld %%ld, after writing 5: %%ld of %%lu\\n", r[0], r[1], r[2], r[3], v);\n  }\n  return 0;\n}\n' > g.c && tcc -o g g.c /opt/alpine/usr/lib/libglib-2.0.so.0 2>&1 && ./g; s=$?; rm -f g g.c; exit $s"#,
+            r#"cd /tmp/cc && printf 'char *g_strdup_printf(const char *, ...); void g_free(void *); const char *glib_check_version(unsigned, unsigned, unsigned);\nvoid *g_hash_table_new(unsigned (*)(const void *), int (*)(const void *, const void *)); unsigned g_str_hash(const void *); int g_str_equal(const void *, const void *);\nint g_hash_table_insert(void *, void *, void *); void *g_hash_table_lookup(void *, const void *);\nint g_regex_match_simple(const char *, const char *, int, int);\nvoid *g_main_loop_new(void *, int); void g_main_loop_run(void *); void g_main_loop_quit(void *); unsigned g_timeout_add(unsigned, int (*)(void *), void *);\nint printf(const char *, ...); int eventfd(unsigned, int); long read(int, void *, unsigned long); long write(int, const void *, unsigned long);\nint ticks;\nint tick(void *loop) { if (++ticks < 3) return 1; g_main_loop_quit(loop); return 0; }\nint main(void) {\n  void *h = g_hash_table_new(g_str_hash, g_str_equal), *loop = g_main_loop_new(0, 0);\n  char *s;\n  g_hash_table_insert(h, "greeting", "hello");\n  g_timeout_add(10, tick, loop);\n  g_main_loop_run(loop);\n  s = g_strdup_printf("glib: version %%s, regex %%d, table says %%s, the main loop ticked %%d times", glib_check_version(2, 76, 0) ? "too old" : "2.76", g_regex_match_simple("^gl[a-z]+$", "glib", 0, 0), (char *)g_hash_table_lookup(h, "greeting"), ticks);\n  printf("%%s\\n", s);\n  g_free(s);\n  {\n    int e = eventfd(2, 1 | 04000); unsigned long v = 0, five = 5; long r[4];\n    r[0] = read(e, &v, 8); r[1] = read(e, &v, 8); r[2] = read(e, &v, 8); write(e, &five, 8); r[3] = read(e, &v, 8);\n    printf("eventfd: reads %%ld %%ld %%ld, after writing 5: %%ld of %%lu\\n", r[0], r[1], r[2], r[3], v);\n  }\n  return 0;\n}\n' > g.c && tcc -o g g.c /opt/alpine/usr/lib/libglib-2.0.so.0 2>&1 && ./g && ./g; s=$?; rm -f g g.c; exit $s"#,
         ],
         0,
     ),
@@ -5818,6 +6155,7 @@ pub extern "C" fn _start(arg: u64) -> ! {
                     }
                 }
             }
+            say!("linux: page cache: {} pages read from files, mapped {} times", st.cache.reads, st.cache.maps);
             failures
         },
     );
@@ -5967,7 +6305,7 @@ fn setup() -> Result<&'static mut State, &'static str> {
     sys(Syscall::FrameMap, TRAMPOLINE_SLOT, [TRAMPOLINE_VA, 1, 0, 0]).map_err(|_| "no room")?;
     // SAFETY: the page was just mapped, writable, at TRAMPOLINE_VA.
     unsafe { core::ptr::copy_nonoverlapping(TRAMPOLINE_CODE.as_ptr(), TRAMPOLINE_VA as *mut u8, TRAMPOLINE_CODE.len()) };
-    st.trampoline = Shared { start: TRAMPOLINE, end: TRAMPOLINE + PAGE, ptr: TRAMPOLINE_VA, slot: TRAMPOLINE_SLOT, flags: MAP_EXEC };
+    st.trampoline = Shared { start: TRAMPOLINE, end: TRAMPOLINE + PAGE, ptr: TRAMPOLINE_VA, slot: TRAMPOLINE_SLOT, flags: MAP_EXEC, file: 0, fpage: 0 };
     let interp_path = Elf::parse(program).ok().and_then(|e| e.interpreter()).ok_or("BusyBox is not dynamically linked")?;
     // Where each file is: BusyBox first (the runs' programs are its).
     let files: [(&[u8], &'static [u8], u64); MAX_IMAGES] = [
