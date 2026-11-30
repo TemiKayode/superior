@@ -3533,7 +3533,7 @@ fn drivers_test_log(img: &Image) -> Result<String, String> {
     Ok(out)
 }
 
-/// The filesystem tests' disk (4 MiB), shared by both boots.
+/// The filesystem tests' disk (1 GiB, eight groups), shared by both boots.
 fn fs_disk() -> PathBuf {
     root().join("target").join("fs-test-disk.img")
 }
@@ -3562,7 +3562,10 @@ fn fs_test(arch: Arch, driver: &'static str) -> Result<(), String> {
     let second = image_for(false, arch, "fs-verify", driver)?;
     let killing = format!("[cm] fault injection: killing {driver}");
     let disk = fs_disk();
-    std::fs::write(&disk, vec![0u8; 16 << 20])
+    // 1 GiB, every group of the bitmap (128 MiB each): made empty, its
+    // length set rather than written.
+    std::fs::File::create(&disk)
+        .and_then(|f| f.set_len(1 << 30))
         .map_err(|e| format!("writing {}: {e}", disk.display()))?;
     println!("== filesystem test, first boot: {}", first.path.display());
     // Generous: 600 files into one directory under fault injection, each
@@ -3656,6 +3659,16 @@ fn fs_test(arch: Arch, driver: &'static str) -> Result<(), String> {
     for step in steps {
         check_log("filesystem test (second boot)", &out, &[step])?;
     }
+    // Files' blocks spread over the disk's groups, by inode number: more
+    // than the first bitmap block in use, checked after the power cut.
+    let groups = out
+        .rfind("fs: check: blocks in use in ")
+        .and_then(|i| out[i + 28..].split(' ').next()?.parse::<u32>().ok())
+        .unwrap_or(0);
+    if groups < 4 {
+        return Err(format!("filesystem test: blocks in use in {groups} of 8 groups after the power cut; want 4 or more"));
+    }
+    println!("== after the power cut, blocks in use in {groups} of the disk's 8 groups");
     if out.contains("fs: formatting") {
         return Err("filesystem test: the second boot formatted the disk".into());
     }

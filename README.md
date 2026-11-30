@@ -718,12 +718,12 @@ holds the rest):
     restart.
   - Limits: 2,047 files and directories (32 blocks of inodes, all held in
     memory), 250-byte names, 16 requests per commit, four rings, disks of up to
-    128 MiB (one bitmap block). The server is one thread: requests are not served
+    1 GiB (eight bitmap blocks, a group of 128 MiB each). The server is one thread: requests are not served
     in parallel, only committed together.
   - Fault injection: a manifest `fault-injector` component may ask the Component
     Manager to kill another (it is restarted as if it had crashed; such kills do
     not count towards the restart limit, which is there to stop crash loops).
-  `cargo xtask fs-test` boots a fresh 16 MiB disk twice. The injector kills the
+  `cargo xtask fs-test` boots a fresh 1 GiB disk twice. The injector kills the
   filesystem server and the disk driver every 3 to 14 ticks until the power cut
   (about 50 to 90 kills a run):
   - a client appends 400 records and every acknowledged one reads back; then
@@ -2219,6 +2219,16 @@ holds the rest):
   has its big program, once its 96 MiB are freed, set aside 768 MiB
   with no access and touch the last 16 MiB of it, past 256 MiB, on both
   ISAs.
+- Disks of up to 1 GiB, up from 128 MiB: the block bitmap is eight
+  blocks, each covering a group of 32,768 blocks (format `SUPFS006`; an
+  older disk is formatted afresh). A file's blocks come from the group its
+  inode number picks, the lowest free first, and from the next group when
+  that one is full, so a file's blocks lie together and files spread over
+  the disk; a request may change every bitmap block (a big file removed),
+  and the journal's room for one request grows to match. `fs-test` now
+  runs on a 1 GiB disk under the same fault injection, and after the
+  power cut blocks are in use in all eight groups, on both ISAs. This is
+  for the browsers: Firefox's libxul alone is some 140 MB.
 - `exec` copies a program's arguments and environment to its stack a piece
   at a time. Before, one longer than 4 KiB (a long `sh -c` script) ran
   past the copy buffer and stopped the personality.

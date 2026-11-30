@@ -1796,8 +1796,13 @@ fn fs_client() -> ! {
     }
     let (n0, _) = list(many, &[]);
     let n = MANY_FILES as u64;
+    let after = fs_statfs()[2];
+    let ok = made == n && used == n && listed == n && ends && removed == n && n0 == 0 && after == free;
+    if !ok {
+        say!("fs: 600 files: made {made}, inodes used {used}, listed {listed} (ends {ends}), removed {removed}, left {n0}, inodes free {free} then {after}");
+    }
     t.check(
-        made == n && used == n && listed == n && ends && removed == n && n0 == 0 && fs_statfs()[2] == free,
+        ok,
         format_args!("{n} files in one directory (38 blocks of entries, through its indirect block) listed, then removed, every inode back"),
     );
     symlink_checks(&mut t);

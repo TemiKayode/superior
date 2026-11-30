@@ -41,8 +41,13 @@
 //! restarted) are retried.
 //!
 //! Disk layout, in 4 KiB blocks: 0 superblock, 1 journal header, 2-49
-//! journal blocks, 50-81 inodes (2048 of 64 bytes; 0 is never used), 82
-//! the block bitmap, then data. An unformatted disk is formatted at mount.
+//! journal blocks, 50-81 inodes (2048 of 64 bytes; 0 is never used),
+//! 82-89 the block bitmap, then data. An unformatted disk is formatted at
+//! mount. Each bitmap block covers a group of 32768 blocks (128 MiB), so
+//! a disk may be up to 1 GiB. A file's blocks are taken from the group
+//! its inode number picks (the number modulo the groups), the lowest free
+//! one first, and from the next group when that one is full: so a file's
+//! blocks lie together, and files are spread over the disk.
 //!
 //! Symbolic links (`fs::SYMLINK`) are inodes of their own kind whose one
 //! data block holds the target. A path is walked one component at a time
@@ -90,11 +95,12 @@ const LENT: u64 = 3;
 const BUF0: u64 = 8;
 const B_HDR: u64 = BUF0;
 const B_INODES: u64 = BUF0 + 1; // INODE_BLOCKS of them
-const B_BITMAP: u64 = B_INODES + INODE_BLOCKS;
-/// Replay, format and the mount check.
-const B_SCRATCH: u64 = B_BITMAP + 1;
+const B_BITMAP: u64 = B_INODES + INODE_BLOCKS; // BITMAP_BLOCKS of them
+/// Replay, format and the mount check (BITMAP_BLOCKS of them: the
+/// blocks the check has seen).
+const B_SCRATCH: u64 = B_BITMAP + BITMAP_BLOCKS;
 /// Directory blocks read while looking names up.
-const B_LOOK: u64 = B_SCRATCH + 1;
+const B_LOOK: u64 = B_SCRATCH + BITMAP_BLOCKS;
 /// Indirect blocks read to map a file block.
 const B_IND: u64 = B_LOOK + 1;
 /// File data on its way to a client, or from one.
@@ -112,7 +118,7 @@ const B_TX: u64 = B_LINK + 1;
 const NTX: u64 = 40;
 /// At most what one request changes: journal blocks, and buffers. A group
 /// closes before a request that might not fit.
-const PER_OP: usize = 12;
+const PER_OP: usize = 11 + BITMAP_BLOCKS as usize;
 const PER_OP_BUFS: u64 = 6;
 /// Requests in a group at most (calls set aside, ring submissions).
 const MAX_PEND: usize = 16;
@@ -146,9 +152,11 @@ const JMAX: usize = 48;
 const INODES: u64 = JDATA + JMAX as u64;
 const INODE_BLOCKS: u64 = 32;
 const BITMAP: u64 = INODES + INODE_BLOCKS;
-const DATA: u64 = BITMAP + 1;
-/// Blocks one bitmap block covers.
-const MAX_DISK: u64 = 8 * fs::BLOCK;
+const BITMAP_BLOCKS: u64 = 8;
+const DATA: u64 = BITMAP + BITMAP_BLOCKS;
+/// Blocks one bitmap block covers: a group.
+const GROUP: u64 = 8 * fs::BLOCK;
+const MAX_DISK: u64 = BITMAP_BLOCKS * GROUP;
 const INODE_SIZE: u64 = 64;
 const NINODES: u64 = INODE_BLOCKS * fs::BLOCK / INODE_SIZE;
 const DIRECT: u64 = 9;
@@ -160,7 +168,7 @@ const KIND_DIR: u8 = fs::KIND_DIR as u8;
 const KIND_LINK: u8 = fs::KIND_LINK as u8;
 const ROOT: u8 = 1;
 
-const SUPER_MAGIC: u64 = u64::from_le_bytes(*b"SUPFS005");
+const SUPER_MAGIC: u64 = u64::from_le_bytes(*b"SUPFS006");
 const JOURNAL_MAGIC: u64 = u64::from_le_bytes(*b"SUPJRNL2");
 const FNV: u64 = 0xcbf2_9ce4_8422_2325;
 
@@ -181,9 +189,19 @@ fn crash(why: &str) -> ! {
 }
 
 fn buf(slot: u64) -> &'static mut [u8] {
-    // SAFETY: every buffer frame is mapped at its address for good, and
-    // the server is single-threaded.
-    unsafe { core::slice::from_raw_parts_mut((BUF_VA + 4096 * (slot - BUF0)) as *mut u8, 4096) }
+    bufs(slot, 1)
+}
+
+/// `n` buffers from `slot`, as one: they are mapped one after another.
+fn bufs(slot: u64, n: u64) -> &'static mut [u8] {
+    // SAFETY: every buffer frame is mapped at its address for good, one
+    // after another, and the server is single-threaded.
+    unsafe { core::slice::from_raw_parts_mut((BUF_VA + 4096 * (slot - BUF0)) as *mut u8, 4096 * n as usize) }
+}
+
+/// The block bitmap, every block of it.
+fn bitmap() -> &'static mut [u8] {
+    bufs(B_BITMAP, BITMAP_BLOCKS)
 }
 
 fn word(b: &[u8], off: usize) -> u64 {
@@ -467,8 +485,9 @@ impl Tx {
         self.add(n.home(), n.slot);
     }
 
-    fn bitmap(&mut self) {
-        self.add(BITMAP, B_BITMAP);
+    /// The bitmap block covering block `b`.
+    fn bitmap(&mut self, b: u64) {
+        self.add(BITMAP + b / GROUP, B_BITMAP + b / GROUP);
     }
 }
 
@@ -648,7 +667,9 @@ impl Fs {
         for i in 0..INODE_BLOCKS {
             disk_read(INODES + i, B_INODES + i);
         }
-        disk_read(BITMAP, B_BITMAP);
+        for k in 0..BITMAP_BLOCKS {
+            disk_read(BITMAP + k, B_BITMAP + k);
+        }
     }
 
     fn format(&mut self) {
@@ -659,7 +680,9 @@ impl Fs {
         for b in 0..INODE_BLOCKS {
             write_block(INODES + b, B_SCRATCH);
         }
-        write_block(BITMAP, B_SCRATCH);
+        for k in 0..BITMAP_BLOCKS {
+            write_block(BITMAP + k, B_SCRATCH);
+        }
         flush();
         set_word(buf(B_SCRATCH), 0, SUPER_MAGIC);
         set_word(buf(B_SCRATCH), 8, self.blocks);
@@ -755,22 +778,41 @@ impl Fs {
     // ---- blocks ----
 
     fn is_used(&self, b: u64) -> bool {
-        buf(B_BITMAP)[b as usize / 8] & 1 << (b % 8) != 0
+        bitmap()[b as usize / 8] & 1 << (b % 8) != 0
     }
 
-    fn alloc(&self, tx: &mut Tx) -> R<u64> {
-        let b = (DATA..self.blocks)
-            .find(|&b| !self.is_used(b))
-            .ok_or(Status::NoSpace)?;
-        buf(B_BITMAP)[b as usize / 8] |= 1 << (b % 8);
-        tx.bitmap();
-        Ok(b)
+    /// The disk's groups ([`GROUP`]).
+    fn groups(&self) -> u64 {
+        self.blocks.div_ceil(GROUP)
+    }
+
+    /// A free block for inode `ino`'s file: the lowest in the group its
+    /// number picks, or in the next with one.
+    fn alloc(&self, tx: &mut Tx, ino: u64) -> R<u64> {
+        let map = bitmap();
+        let groups = self.groups();
+        for k in 0..groups {
+            let g = (ino + k) % groups;
+            let (mut b, end) = ((g * GROUP).max(DATA), ((g + 1) * GROUP).min(self.blocks));
+            while b < end {
+                if b % 8 == 0 && b + 8 <= end && map[b as usize / 8] == 0xff {
+                    b += 8;
+                } else if map[b as usize / 8] & 1 << (b % 8) == 0 {
+                    map[b as usize / 8] |= 1 << (b % 8);
+                    tx.bitmap(b);
+                    return Ok(b);
+                } else {
+                    b += 1;
+                }
+            }
+        }
+        Err(Status::NoSpace)
     }
 
     fn free(&self, tx: &mut Tx, b: u64) {
         if (DATA..self.blocks).contains(&b) {
-            buf(B_BITMAP)[b as usize / 8] &= !(1 << (b % 8));
-            tx.bitmap();
+            bitmap()[b as usize / 8] &= !(1 << (b % 8));
+            tx.bitmap(b);
         }
     }
 
@@ -808,11 +850,11 @@ impl Fs {
 
     /// Entry `i` of indirect block `ind` (in the transaction), made if it
     /// is 0; with whether it was.
-    fn entry_write(&self, tx: &mut Tx, ind: u64, i: u64) -> R<(u64, bool)> {
+    fn entry_write(&self, tx: &mut Tx, ino: u64, ind: u64, i: u64) -> R<(u64, bool)> {
         let at = 4 * i as usize;
         Ok(match u32_at(tx.get(ind, false), at) {
             0 => {
-                let b = self.alloc(tx)?;
+                let b = self.alloc(tx, ino)?;
                 set_u32(tx.get(ind, false), at, b);
                 (b, true)
             }
@@ -829,7 +871,7 @@ impl Fs {
         let (b, fresh) = if bi < DIRECT {
             match n.ptr(bi) {
                 0 => {
-                    let b = self.alloc(tx)?;
+                    let b = self.alloc(tx, n.ino)?;
                     n.set_ptr(bi, b);
                     tx.inode(n);
                     (b, true)
@@ -839,7 +881,7 @@ impl Fs {
         } else if bi < DIRECT + PER_IND {
             let ind = match n.ptr(DIRECT) {
                 0 => {
-                    let b = self.alloc(tx)?;
+                    let b = self.alloc(tx, n.ino)?;
                     n.set_ptr(DIRECT, b);
                     tx.inode(n);
                     tx.get(b, true);
@@ -847,12 +889,12 @@ impl Fs {
                 }
                 b => b,
             };
-            self.entry_write(tx, ind, bi - DIRECT)?
+            self.entry_write(tx, n.ino, ind, bi - DIRECT)?
         } else {
             let j = bi - DIRECT - PER_IND;
             let dind = match n.dind() {
                 0 => {
-                    let b = self.alloc(tx)?;
+                    let b = self.alloc(tx, n.ino)?;
                     n.set_dind(b);
                     tx.inode(n);
                     tx.get(b, true);
@@ -860,11 +902,11 @@ impl Fs {
                 }
                 b => b,
             };
-            let (ind, fresh) = self.entry_write(tx, dind, j / PER_IND)?;
+            let (ind, fresh) = self.entry_write(tx, n.ino, dind, j / PER_IND)?;
             if fresh {
                 tx.get(ind, true);
             }
-            self.entry_write(tx, ind, j % PER_IND)?
+            self.entry_write(tx, n.ino, ind, j % PER_IND)?
         };
         Ok(tx.get(b, fresh))
     }
@@ -1545,7 +1587,7 @@ impl Fs {
     /// every inode in use to exactly one directory entry (roots to none),
     /// and the bitmap says so.
     fn check(&self) {
-        let seen = buf(B_SCRATCH);
+        let seen = bufs(B_SCRATCH, BITMAP_BLOCKS);
         seen.fill(0);
         let mut refs = [0u8; NINODES as usize];
         let (mut used, mut files, mut dirs, mut links) = (0u64, 0u64, 0u64, 0u64);
@@ -1654,6 +1696,14 @@ impl Fs {
             if (seen[b as usize / 8] & 1 << (b % 8) != 0) != self.is_used(b) {
                 bad.get_or_insert(("the bitmap disagrees about a block", b));
             }
+        }
+        // On a disk of more than one group, which hold blocks in use.
+        if self.groups() > 1 {
+            let per = (GROUP / 8) as usize;
+            let groups = (0..self.groups() as usize)
+                .filter(|&g| seen[g * per..((g + 1) * per).min(seen.len())].iter().any(|&w| w != 0))
+                .count();
+            say!("check: blocks in use in {groups} of {} groups", self.groups());
         }
         match bad {
             None if links == 0 => say!(
