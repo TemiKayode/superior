@@ -2209,6 +2209,16 @@ holds the rest):
   durable when the server answers it), and the session's first prompt may
   take 900 seconds, as unpacking, building and removing those files adds
   some 1,700 disk operations.
+- A 1 GiB window per process, up from 256 MiB: room for a program to set
+  aside large spans of address space, as browsers do, what it touches
+  still costing a page and two slots each. The personality's CSpace is
+  2^22 slots (`cspace 22 10 16`: a root of 2^12 CNodes of 2^10), each
+  process's page slots 2^19; a process's address space has room for 127
+  page tables (some 250 MiB touched), up from 63; and the personality's
+  state, which holds every process's page bitmaps, is 2 MiB. `linux-test`
+  has its big program, once its 96 MiB are freed, set aside 768 MiB
+  with no access and touch the last 16 MiB of it, past 256 MiB, on both
+  ISAs.
 - `exec` copies a program's arguments and environment to its stack a piece
   at a time. Before, one longer than 4 KiB (a long `sh -c` script) ran
   past the copy buffer and stopped the personality.

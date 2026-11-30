@@ -55,14 +55,14 @@
 //! glibc's dynamic linker's from 8192, hello's from 8256, glibc's from
 //! 8320, the toolchain's from 8832 (tcc, make, libtcc, the archive of the
 //! rest), and binutils' from 9472 (as, ld and their libraries) (`file`
-//! in the manifest), up to 2^16. The CSpace is in two levels (2^20
-//! slots: a root CNode of 2^10, each slot a CNode of 2^10, a leaf); the
+//! in the manifest), up to 2^16. The CSpace is in two levels (2^22
+//! slots: a root CNode of 2^12, each slot a CNode of 2^10, a leaf); the
 //! manager makes the leaves for those slots, and this server the rest as
 //! a process needs them, from that process's memory, so they go when it
 //! does. Process `i` owns the slots from `PROC_SLOTS + i * MISC_SPAN`
 //! (65536 on, 4096 each) for its address space, then its threads (each
 //! with a badged fault endpoint), and two slots for each page of its
-//! window from `PAGE_SLOTS * (i + 1)` ([`page_slot`]): the page's frame
+//! 1 GiB window from `PAGE_SLOTS * (i + 1)` ([`page_slot`]): the page's frame
 //! (or a file's page mapped there) and the mirror's copy. So its memory
 //! is bounded by its window and by RAM, not by slots. (What is lent to
 //! another server stays below 2^16, as a transfer names a slot in 16
@@ -134,7 +134,7 @@ const SPARES: usize = 64;
 const _: () = assert!(SPARE_BLOCKS + SPARES as u64 <= STATE_BLOCK);
 /// The block this server's state is in, from the rest of RAM.
 const STATE_BLOCK: u64 = 1100;
-const STATE_BLOCK_BITS: u64 = 20;
+const STATE_BLOCK_BITS: u64 = 21;
 /// The notification this server's thread is bound to (so `Recv` also
 /// returns when it is signalled), and two badged copies of it: the UART's
 /// interrupt (bit 0) and the timer for sleepers (bit 1).
@@ -213,10 +213,10 @@ const LIBFFI_FILE: u64 = 65392;
 const LIBXKBCOMMON_FILE: u64 = 65424;
 const WAYLAND_END: u64 = 65520;
 const _: () = assert!(LINKS_END <= LIBWAYLAND_FILE && WAYLAND_END <= ROOT_CNODE);
-/// The CSpace (`cspace 20 10 16` in the manifest): a root CNode of 2^10
+/// The CSpace (`cspace 22 10 16` in the manifest): a root CNode of 2^12
 /// slots, each a leaf CNode of 2^10; the manager makes the leaves for
 /// the slots below 2^16, this server the processes' ([`State::leaf`]).
-const CSPACE_BITS: u64 = 20;
+const CSPACE_BITS: u64 = 22;
 const LEAF_BITS: u64 = 10;
 /// The root CNode (`cnode` in the manifest), and where a leaf is made
 /// before it is put in the root.
@@ -226,7 +226,7 @@ const LEAF_SCRATCH: u64 = 65535;
 /// the files' (the pool), after links'; then the shared pages, the exec
 /// buffer and the framebuffer.
 const STATE_SLOTS: u64 = 23552;
-const STATE_PAGES: u64 = 256;
+const STATE_PAGES: u64 = 512;
 const POOL_SLOTS: u64 = STATE_SLOTS + STATE_PAGES;
 const _: () = assert!(LINKS_END <= STATE_SLOTS);
 /// The signal restorer's page ([`signal::TRAMPOLINE`]).
@@ -237,7 +237,7 @@ const PROC_SLOTS: u64 = 1 << 16;
 const MISC_SPAN: u64 = 1 << 12;
 /// Each process's page slots ([`page_slot`]): two for each page of its
 /// window, from `PAGE_SLOTS * (i + 1)`.
-const PAGE_SLOTS: u64 = 1 << 17;
+const PAGE_SLOTS: u64 = 1 << 19;
 const MAX_PROCS: usize = 7;
 /// Threads, in all processes.
 const MAX_TASKS: usize = 16;
@@ -363,12 +363,14 @@ const LIBC_PATH: &[u8] = if cfg!(target_arch = "x86_64") {
 };
 
 /// A process's address space: everything inside [`CHILD`, `CHILD_END`)
-/// (256 MiB), in the kernel's low user window (from 64 KiB), so a
+/// (1 GiB: room for a program to set aside large spans, as browsers do,
+/// what it touches costing a page and two slots each), in the kernel's
+/// low user window (from 64 KiB), so a
 /// fixed-address program, linked at 4 MiB, is loaded where it is linked:
 /// where a position-independent one goes ([`PROGRAM_BASE`]). A program
 /// has up to 96 MiB (cc1 is 38), then the interpreter, then mappings.
 const CHILD: u64 = 0x1_0000;
-const SPAN: u64 = 0x1000_0000;
+const SPAN: u64 = 0x4000_0000;
 const CHILD_END: u64 = CHILD + SPAN;
 const PROGRAM_BASE: u64 = CHILD + 0x40_0000;
 const INTERP_BASE: u64 = CHILD + 0x600_0000;
@@ -1680,8 +1682,9 @@ impl State {
     fn make_space(&mut self, i: usize, t: usize) -> Result<(), &'static str> {
         let b = space_slot(i);
         self.leaf(i, b).map_err(|_| "no room for an address space")?;
-        // Room for the page tables of a 256 MiB space, sparse.
-        self.retype(i, ObjectType::AddressSpace, 18, b).map_err(|_| "no address space")?;
+        // Room for its page tables: 127 of them, for some 250 MiB touched
+        // (a 1 GiB space, sparse).
+        self.retype(i, ObjectType::AddressSpace, 19, b).map_err(|_| "no address space")?;
         self.procs[i].cursor = 1;
         self.make_thread(t).map_err(|_| "no thread")
     }
@@ -5759,12 +5762,15 @@ const RUNS: &[(&[&str], u32)] = &[
     ),
     // A big program: 96 MiB of its own, a page at a time, more than a
     // process's block and many spare blocks (4 MiB each) lent to it, and
-    // more than the 27904 slots a process once had (some 54 MiB).
+    // more than the 27904 slots a process once had (some 54 MiB). Then,
+    // that freed, 768 MiB set aside as browsers do (no access, nothing
+    // made), and its last 16 MiB made usable and touched: past the
+    // 256 MiB a process's window once was.
     (
         &[
             "sh",
             "-c",
-            r#"cd /tmp/cc && printf 'int printf(const char *, ...); void *malloc(unsigned long);\nint main(void) {\n  unsigned long n = 96UL << 20, i, sum = 0;\n  unsigned char *p = malloc(n);\n  if (!p) { printf("big: no memory\\n"); return 1; }\n  for (i = 0; i < n; i += 4096) p[i] = i >> 12;\n  for (i = 0; i < n; i += 4096) sum += p[i];\n  printf("big: %%lu MiB touched, sum %%lu\\n", n >> 20, sum);\n  return 0;\n}\n' > big.c && tcc -o big big.c 2>&1 && ./big; s=$?; rm -f big big.c; exit $s"#,
+            r#"cd /tmp/cc && printf 'int printf(const char *, ...); void *malloc(unsigned long); void free(void *);\nvoid *mmap(void *, unsigned long, int, int, int, long); int mprotect(void *, unsigned long, int);\nint main(void) {\n  unsigned long n = 96UL << 20, r = 768UL << 20, m = 16UL << 20, i, sum = 0;\n  unsigned char *p = malloc(n), *q;\n  if (!p) { printf("big: no memory\\n"); return 1; }\n  for (i = 0; i < n; i += 4096) p[i] = i >> 12;\n  for (i = 0; i < n; i += 4096) sum += p[i];\n  printf("big: %%lu MiB touched, sum %%lu\\n", n >> 20, sum);\n  free(p);\n  q = mmap(0, r, 0, 0x22, -1, 0);\n  if (q == (void *)-1) { printf("big: no room for %%lu MiB\\n", r >> 20); return 1; }\n  q += r - m;\n  if (mprotect(q, m, 3)) { printf("big: mprotect failed\\n"); return 1; }\n  for (sum = 0, i = 0; i < m; i += 4096) q[i] = i >> 12;\n  for (i = 0; i < m; i += 4096) sum += q[i];\n  printf("big: %%lu MiB set aside, its last %%lu touched %%s 256 MiB, sum %%lu\\n", r >> 20, m >> 20, (unsigned long)q >= 256UL << 20 ? "past" : "below", sum);\n  return 0;\n}\n' > big.c && tcc -o big big.c 2>&1 && ./big; s=$?; rm -f big big.c; exit $s"#,
         ],
         0,
     ),

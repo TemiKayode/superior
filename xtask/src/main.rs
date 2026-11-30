@@ -1462,6 +1462,9 @@ fn linux_test(img: &Image) -> Result<(), String> {
         // 96 MiB touched by one process (24576 pages, numbered mod 256), past
         // the 27904 slots (some 54 MiB) a process once had.
         "linux: > big: 96 MiB touched, sum 3133440",
+        // 768 MiB set aside, 16 MiB of it touched (4096 pages, numbered
+        // mod 256): past 256 MiB, in a 1 GiB window.
+        "linux: > big: 768 MiB set aside, its last 16 touched past 256 MiB, sum 522240",
         // The terminal session (its steps were checked as it ran).
         "linux: running sh (pid ",
         "linux: sh exited with status 0",
