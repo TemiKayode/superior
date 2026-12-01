@@ -82,7 +82,10 @@ pub const CSPACE_SLOTS: usize = 16;
 /// space's capability (likewise), then the slots CNode objects are carved
 /// from. That pool is sized at boot to the machine's RAM ([`init_tables`]):
 /// a slot for every page, so the Memory Server can hold a capability to
-/// each, plus [`BASE_CHUNKS`] chunks for everything else.
+/// each, plus [`BASE_CHUNKS`] chunks for everything else, and then as many
+/// more as fill the power-of-two block the tables are carved from (on a
+/// 1 GiB machine some 380,000 slots in all, where a page of a Linux
+/// process takes two: its frame and the personality's copy).
 const WINDOW_SLOTS: usize = MAX_THREADS * CSPACE_SLOTS;
 const ROOT_SLOTS: usize = WINDOW_SLOTS;
 const VSPACE_SLOTS: usize = ROOT_SLOTS + MAX_THREADS;
@@ -348,27 +351,48 @@ const fn no_slice<T>() -> BootTable<[T]> {
     ))
 }
 
-/// Sets aside the capability table and the tables that go with it, sized
-/// to the machine's RAM, from the kernel's own untyped memory. Called once,
-/// at boot, before any capability is placed. Returns the table's slots and
-/// the bytes it all took.
-pub fn init_tables(ram_bytes: u64) -> Result<(usize, u64), &'static str> {
-    let pages = (ram_bytes / 4096) as usize;
-    let chunks = if cfg!(feature = "selftest") {
-        BASE_CHUNKS
-    } else {
-        BASE_CHUNKS + pages.next_power_of_two() / CNODE_CHUNK
-    };
+/// Where each of the tables lies for a pool of `chunks` chunks: (slots,
+/// the mappings', the I/O mappings', the CNodes', the used chunks', the
+/// live chunks', and the bytes it all takes).
+fn table_layout(chunks: usize) -> (usize, usize, usize, usize, usize, usize, u64) {
     let slots = CNODE_POOL + chunks * CNODE_CHUNK;
     let align8 = |n: usize| (n + 7) & !7;
-    let caps_at = 0;
-    let mapped_at = align8(caps_at + slots * Table::SLOT_BYTES);
+    let mapped_at = align8(slots * Table::SLOT_BYTES);
     let io_at = align8(mapped_at + slots * size_of::<Mapping>());
     let cnodes_at = align8(io_at + slots * size_of::<Mapping>());
     let used_at = align8(cnodes_at + chunks * size_of::<Option<u8>>());
     let live_at = used_at + chunks;
-    let bytes = (live_at + chunks) as u64;
-    let bits = bytes.next_power_of_two().trailing_zeros().max(12) as u8;
+    (slots, mapped_at, io_at, cnodes_at, used_at, live_at, (live_at + chunks) as u64)
+}
+
+/// Sets aside the capability table and the tables that go with it, sized
+/// to the machine's RAM, from the kernel's own untyped memory: a slot for
+/// each page and [`BASE_CHUNKS`] chunks more, in the smallest power-of-two
+/// block that holds them, and then as many chunks as fill the block (it
+/// is carved whole). Called once, at boot, before any capability is
+/// placed. Returns the table's slots and the bytes it all took.
+pub fn init_tables(ram_bytes: u64) -> Result<(usize, u64), &'static str> {
+    let pages = (ram_bytes / 4096) as usize;
+    let mut chunks = if cfg!(feature = "selftest") {
+        BASE_CHUNKS
+    } else {
+        BASE_CHUNKS + pages.next_power_of_two() / CNODE_CHUNK
+    };
+    let bits = table_layout(chunks).6.next_power_of_two().trailing_zeros().max(12) as u8;
+    // The self-test fills the pool, so its build keeps it as small as
+    // it is.
+    if !cfg!(feature = "selftest") {
+        let mut step = chunks;
+        while step > 0 {
+            if table_layout(chunks + step).6 <= 1 << bits {
+                chunks += step;
+            } else {
+                step /= 2;
+            }
+        }
+    }
+    let (slots, mapped_at, io_at, cnodes_at, used_at, live_at, _) = table_layout(chunks);
+    let caps_at = 0;
     let pa = crate::memory::carve(bits).ok_or("no memory for the capability table")?;
     let p = vm::phys_ptr(pa);
     fn fill<T: Copy>(at: *mut u8, len: usize, v: T) -> BootTable<[T]> {

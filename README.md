@@ -2253,6 +2253,15 @@ holds the rest):
   Past some 330 MiB the kernel's capability table runs out: it has a
   slot for each page of RAM, and each page of a Linux process takes two
   (its frame and the personality's copy).
+- The kernel's capability table fills the block it is carved from: it is
+  sized as before (a slot for each page of RAM, and 16,384 more) to pick
+  the smallest power-of-two block that holds it, and then given as many
+  slots as that block has room for, at 88 bytes each. On the 1 GiB test
+  machine that is 380,208 slots in the same 32 MiB, up from 279,104 (and
+  190,096 in 16 MiB on the 512 MiB ones, up from 139,840), with no more
+  memory taken (self-test builds keep their small pool, which
+  the self-test fills). `linux-test`'s two processes now hold 200 MiB
+  each at once, 400 MiB in all, on both ISAs.
 - `exec` copies a program's arguments and environment to its stack a piece
   at a time. Before, one longer than 4 KiB (a long `sh -c` script) ran
   past the copy buffer and stopped the personality.
