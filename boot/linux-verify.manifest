@@ -75,7 +75,7 @@ component linux
   memory 24
   cspace 22 10 16
   cnode 65534
-  vspace 20
+  vspace 22
   # The files, smallest first: memory is handed out in order, and each
   # block is aligned to its size.
   file ld-musl 16

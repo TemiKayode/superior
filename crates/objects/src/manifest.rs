@@ -98,7 +98,7 @@ pub const DEFAULT_MEMORY_BITS: u8 = 20;
 /// page tables come from), in bits: 2^16 bytes holds 15 page tables, for
 /// some 30 MiB mapped; a driver mapping a video card's memory needs more.
 pub const VSPACE_BITS: u8 = 16;
-pub const VSPACE_MAX_BITS: u8 = 20;
+pub const VSPACE_MAX_BITS: u8 = 22;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Start {
@@ -501,7 +501,7 @@ impl<'a> Manifest<'a> {
                         b if (VSPACE_BITS as u64..=VSPACE_MAX_BITS as u64).contains(&b) => {
                             c.vspace_bits = b as u8
                         }
-                        _ => return Err(err("vspace must be 16 to 20 bits", w)),
+                        _ => return Err(err("vspace must be 16 to 22 bits", w)),
                     }
                     None
                 }
@@ -986,8 +986,8 @@ component b
         assert_eq!(
             error("component a
  image a
- vspace 21"),
-            (3, "vspace must be 16 to 20 bits")
+ vspace 23"),
+            (3, "vspace must be 16 to 22 bits")
         );
         assert_eq!(
             error("component a\n image a\n heap 0"),

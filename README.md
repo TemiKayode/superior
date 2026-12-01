@@ -2242,6 +2242,17 @@ holds the rest):
   runs of shared pages, up from 48, and 96 libraries. In `linux-test` the
   glib program runs twice, and the run reads 2,577 pages into the cache
   and maps them 3,780 times on AArch64 (2,432 and 3,623 on x86-64).
+- Linux processes may hold more than 256 MiB between them: the
+  personality takes up to 192 spare blocks of 4 MiB (768 MiB, as far as
+  RAM goes; some 560 MiB on the 1 GiB test machine), up from 64, in slots
+  after the framebuffer's, and its address space has 4 MiB for page
+  tables (`vspace 22`; an address space may now take up to 2^22 bytes,
+  up from 2^20), enough to mirror them all. `linux-test`'s big program
+  gives its 768 MiB back, forks, and has each process touch 144 MiB of
+  its own while the other holds its 144: 288 MiB at once, on both ISAs.
+  Past some 330 MiB the kernel's capability table runs out: it has a
+  slot for each page of RAM, and each page of a Linux process takes two
+  (its frame and the personality's copy).
 - `exec` copies a program's arguments and environment to its stack a piece
   at a time. Before, one longer than 4 KiB (a long `sh -c` script) ran
   past the copy buffer and stopped the personality.

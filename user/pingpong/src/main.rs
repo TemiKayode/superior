@@ -1092,10 +1092,10 @@ fn vspace_tests() -> bool {
     let mut pass = true;
     let sub = retype(UNTYPED, Untyped, 15, SUB);
     let small = retype(SUB, AddressSpace, 13, AS);
-    let big = retype(SUB, AddressSpace, 21, AS);
+    let big = retype(SUB, AddressSpace, 23, AS);
     let made = retype(SUB, AddressSpace, 14, AS);
     pass &= expect(
-        "an address space of 16 KiB is made; below 16 KiB or above 1 MiB is refused",
+        "an address space of 16 KiB is made; below 16 KiB or above 4 MiB is refused",
         ok(sub == 0
             && small == Error::InvalidArgument.code()
             && big == Error::InvalidArgument.code()

@@ -1466,6 +1466,13 @@ fn linux_test(img: &Image) -> Result<(), String> {
         // 768 MiB set aside, 16 MiB of it touched (4096 pages, numbered
         // mod 256): past 256 MiB, in a 1 GiB window.
         "linux: > big: 768 MiB set aside, its last 16 touched past 256 MiB, sum 522240",
+        // Then it gives that back, forks, and each process touches 144
+        // MiB of its own while the other holds its 144 (36864 pages,
+        // numbered mod 256): 288 MiB at once, more than the 256 MiB of
+        // spare blocks the personality once had in all. (Past some 330
+        // MiB the kernel's capability table, a slot for each page of RAM,
+        // runs out: each page of a process's takes two.)
+        "linux: > big: two processes held 144 MiB each at once, sums 4700160 and 4700160",
         // The terminal session (its steps were checked as it ran).
         "linux: running sh (pid ",
         "linux: sh exited with status 0",
