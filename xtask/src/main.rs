@@ -1473,6 +1473,10 @@ fn linux_test(img: &Image) -> Result<(), String> {
         // the some 330 MiB the kernel's capability table once had room
         // for (each page of a process's takes two slots).
         "linux: > big: two processes held 200 MiB each at once, sums 6528000 and 6528000",
+        // Then the parent alone touches 200 MiB more, both kept: 400 MiB
+        // in one process, past the some 250 MiB its 127 page tables once
+        // mapped.
+        "linux: > big: one process then held 400 MiB, sums 6528000 and 6528000",
         // The terminal session (its steps were checked as it ran).
         "linux: running sh (pid ",
         "linux: sh exited with status 0",

@@ -2262,6 +2262,12 @@ holds the rest):
   memory taken (self-test builds keep their small pool, which
   the self-test fills). `linux-test`'s two processes now hold 200 MiB
   each at once, 400 MiB in all, on both ISAs.
+- A Linux process may touch nearly all of its 1 GiB window: its address
+  space object, which pays up front for its page tables, is 2 MiB (511
+  tables, each mapping 2 MiB), up from 512 KiB (127 tables, some 250 MiB).
+  It comes from a spare block, as a process's own block is 1 MiB. In
+  `linux-test`, once the big program's second process has exited, the
+  first touches 200 MiB more and holds 400 MiB on its own, on both ISAs.
 - `exec` copies a program's arguments and environment to its stack a piece
   at a time. Before, one longer than 4 KiB (a long `sh -c` script) ran
   past the copy buffer and stopped the personality.
