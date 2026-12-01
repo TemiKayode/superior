@@ -337,7 +337,9 @@ const _: () = assert!(SHM_SLOTS + SHM_PAGES <= LIBWAYLAND_FILE && FB_VA + FB_PAG
 /// cut from the block itself, in the slots from CACHE_SLOTS (a leaf's
 /// worth for each); here at CACHE_VA. When it is full, or a process
 /// wants a spare block and none is free, its oldest block goes whole.
-const CACHE_BLOCKS: usize = 8;
+/// Up to 128 MiB: room for what a browser's libraries are read for (much
+/// of libxul's 100 MiB and more).
+const CACHE_BLOCKS: usize = 32;
 const CACHE_PAGES: usize = CACHE_BLOCKS << LEAF_BITS;
 const CACHE_SLOTS: u64 = 1 << 18;
 const CACHE_VA: u64 = USER_BASE + 0x4c_0000_0000;
@@ -6064,6 +6066,18 @@ const RUNS: &[(&[&str], u32)] = &[
             "sh",
             "-c",
             r#"cd /tmp/cc && printf 'char *g_strdup_printf(const char *, ...); void g_free(void *); const char *glib_check_version(unsigned, unsigned, unsigned);\nvoid *g_hash_table_new(unsigned (*)(const void *), int (*)(const void *, const void *)); unsigned g_str_hash(const void *); int g_str_equal(const void *, const void *);\nint g_hash_table_insert(void *, void *, void *); void *g_hash_table_lookup(void *, const void *);\nint g_regex_match_simple(const char *, const char *, int, int);\nvoid *g_main_loop_new(void *, int); void g_main_loop_run(void *); void g_main_loop_quit(void *); unsigned g_timeout_add(unsigned, int (*)(void *), void *);\nint printf(const char *, ...); int eventfd(unsigned, int); long read(int, void *, unsigned long); long write(int, const void *, unsigned long);\nint ticks;\nint tick(void *loop) { if (++ticks < 3) return 1; g_main_loop_quit(loop); return 0; }\nint main(void) {\n  void *h = g_hash_table_new(g_str_hash, g_str_equal), *loop = g_main_loop_new(0, 0);\n  char *s;\n  g_hash_table_insert(h, "greeting", "hello");\n  g_timeout_add(10, tick, loop);\n  g_main_loop_run(loop);\n  s = g_strdup_printf("glib: version %%s, regex %%d, table says %%s, the main loop ticked %%d times", glib_check_version(2, 76, 0) ? "too old" : "2.76", g_regex_match_simple("^gl[a-z]+$", "glib", 0, 0), (char *)g_hash_table_lookup(h, "greeting"), ticks);\n  printf("%%s\\n", s);\n  g_free(s);\n  {\n    int e = eventfd(2, 1 | 04000); unsigned long v = 0, five = 5; long r[4];\n    r[0] = read(e, &v, 8); r[1] = read(e, &v, 8); r[2] = read(e, &v, 8); write(e, &five, 8); r[3] = read(e, &v, 8);\n    printf("eventfd: reads %%ld %%ld %%ld, after writing 5: %%ld of %%lu\\n", r[0], r[1], r[2], r[3], v);\n  }\n  return 0;\n}\n' > g.c && tcc -o g g.c /opt/alpine/usr/lib/libglib-2.0.so.0 2>&1 && ./g && ./g; s=$?; rm -f g g.c; exit $s"#,
+        ],
+        0,
+    ),
+    // A 40 MiB file written to the disk (in /home: /tmp is in memory),
+    // then mapped and read by two
+    // processes in turn: the second finds every page in the page cache
+    // (which holds up to 128 MiB) and reads none from the file.
+    (
+        &[
+            "sh",
+            "-c",
+            r#"cd /tmp/cc && printf 'void *mmap(void *, unsigned long, int, int, int, long); int open(const char *, int, ...); long write(int, const void *, unsigned long); int close(int); int printf(const char *, ...);\nint main(int argc, char **argv) {\n  unsigned long n = 40UL << 20, i, j, sum = 0; static unsigned char b[4096]; unsigned char *p; int f; long w;\n  if (argc > 1) {\n    if ((f = open("/home/big.dat", 01101, 0644)) < 0) { printf("cache: no file\\n"); return 1; }\n    for (i = 0; i < n; i += 4096) for (b[0] = i >> 12, j = 0; j < 4096; j += w) if ((w = write(f, b + j, 4096 - j)) <= 0) { printf("cache: write failed at %%lu\\n", i + j); return 1; }\n    close(f); return 0;\n  }\n  if ((f = open("/home/big.dat", 0)) < 0 || (p = mmap(0, n, 1, 2, f, 0)) == (void *)-1) { printf("cache: no mapping\\n"); return 1; }\n  for (i = 0; i < n; i += 4096) sum += p[i];\n  printf("cache: %%lu MiB mapped and read, sum %%lu\\n", n >> 20, sum);\n  return 0;\n}\n' > c.c && tcc -o c c.c 2>&1 && ./c w && ./c && ./c; s=$?; rm -f c c.c /home/big.dat; exit $s"#,
         ],
         0,
     ),

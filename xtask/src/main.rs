@@ -1448,6 +1448,10 @@ fn linux_test(img: &Image) -> Result<(), String> {
         // An eventfd as a semaphore, made with 2: two reads of 1, then
         // EAGAIN; a write of 5, and a read of 1 again.
         "linux: > eventfd: reads 8 8 -1, after writing 5: 8 of 1",
+        // A 40 MiB file mapped and read by two processes in turn (10240
+        // pages, numbered mod 256).
+        "linux: > cache: 40 MiB mapped and read, sum 1305600",
+        "linux: > cache: 40 MiB mapped and read, sum 1305600",
         // cairo and pango installed beside it: a line of text laid out in
         // DejaVu Sans (fontconfig's pick for "Sans") and drawn inside the
         // box pango gave it.
@@ -1497,7 +1501,9 @@ fn linux_test(img: &Image) -> Result<(), String> {
     // The disk's libraries (glib's, run twice; pango's, GTK's) and fonts
     // shared through the page cache: each page read from its file once,
     // then mapped by every process that touches it, so mapped more times
-    // than read.
+    // than read. The 40 MiB file's 10240 pages are mapped twice and read
+    // once, as the cache holds more than 32 MiB (the most it once held,
+    // when the second process read every page again).
     let cache = out
         .lines()
         .find_map(|l| l.split("linux: page cache: ").nth(1))
@@ -1506,8 +1512,8 @@ fn linux_test(img: &Image) -> Result<(), String> {
             Some((reads.trim().parse::<u64>().ok()?, maps.split(' ').next()?.parse::<u64>().ok()?))
         });
     match cache {
-        Some((reads, maps)) if reads > 0 && maps > reads => println!("== page cache: {reads} pages read, mapped {maps} times"),
-        Some((reads, maps)) => return Err(format!("Linux personality test: the page cache read {reads} pages and mapped {maps}: none shared")),
+        Some((reads, maps)) if reads > 0 && maps >= reads + 10240 => println!("== page cache: {reads} pages read, mapped {maps} times"),
+        Some((reads, maps)) => return Err(format!("Linux personality test: the page cache read {reads} pages and mapped {maps}: fewer than 10240 mapped without a read")),
         None => return Err("Linux personality test: missing the page cache's counts".into()),
     }
     for bad in ["[fail]", "could not", "panic", "[fault]", "not implemented", "killed"] {

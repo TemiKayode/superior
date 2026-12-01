@@ -2268,6 +2268,15 @@ holds the rest):
   It comes from a spare block, as a process's own block is 1 MiB. In
   `linux-test`, once the big program's second process has exited, the
   first touches 200 MiB more and holds 400 MiB on its own, on both ISAs.
+- The page cache holds up to 128 MiB (32 spare blocks), up from 32 MiB:
+  room for what a browser's libraries are read for. It still gives its
+  oldest block back whenever a process wants memory and none is free. In
+  `linux-test` a program writes a 40 MiB file to the disk (in `/home`;
+  `/tmp` is in memory) and two processes in turn map it and read every
+  page; the second reads none from the file, so the run maps at least
+  10,240 pages more than it reads (12,817 read and 24,260 mapped on
+  AArch64, 12,671 and 24,102 on x86-64; with 32 MiB the second process
+  would read every page again).
 - `exec` copies a program's arguments and environment to its stack a piece
   at a time. Before, one longer than 4 KiB (a long `sh -c` script) ran
   past the copy buffer and stopped the personality.
