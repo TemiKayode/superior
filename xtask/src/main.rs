@@ -768,7 +768,10 @@ fn alpine_apk(repo: &str, package: &str, sha256: &str, isa: &str) -> Result<Path
 /// of which one font is unpacked; then GTK 3 and the rest of what it links
 /// to (GDK's image loaders' libraries, ATK and its bridge, D-Bus's, CUPS's
 /// with GnuTLS, epoxy, and the X libraries GDK's X backend is built with),
-/// and XKB's data, which GDK makes its first keymap from.
+/// and XKB's data, which GDK makes its first keymap from; then Firefox ESR
+/// (from the community repository, as are NSS and libvpx) and the rest of
+/// what it links to: ALSA's library, dbus-glib, libstdc++, ICU, NSPR,
+/// SQLite's library (zlib's it finds in the bundle).
 type DiskPackage = (&'static str, &'static str, &'static str);
 const DISK_PACKAGES_X86_64: &[DiskPackage] = &[
     ("v3.18/main", "libintl-0.21.1-r7", "fd037a245ebae75479cc0844302465db1d807906f0b18d097939a77c008a67c3"),
@@ -830,6 +833,15 @@ const DISK_PACKAGES_X86_64: &[DiskPackage] = &[
     ("v3.18/main", "gtk+3.0-3.24.43-r0", "ffbaef21f24b7e1d5ae63a6ed818f08490bdf5250873b1bf5dd29909b865aae2"),
     ("v3.18/main", "xkeyboard-config-2.38-r0", "e213dd0a37f319e4040a84f83e57cc735afcee8ecef1962d05a4a555c1e3f2e0"),
     ("v3.18/main", "shared-mime-info-2.2-r5", "85e4c20d68de46ff93d8c43c8b50b6b8501b3aa6d9d1fab62cbd367ee9a89d8a"),
+    ("v3.18/main", "alsa-lib-1.2.9-r1", "95a929c7dbc6ab5e0f400500ff8cc5a1cca39a680d1230c7c11c20e613ddcb77"),
+    ("v3.18/main", "dbus-glib-0.112-r5", "005d863f00003c066f851fc3d5f9843238dd29ccee8bd3a9ac401052110fcdb1"),
+    ("v3.18/main", "libstdc++-12.2.1_git20220924-r10", "9f358c77cf1445db06c0cc45c541438bbba01922bb2ec0a521302ec8807cf017"),
+    ("v3.18/main", "icu-libs-73.2-r2", "0be49b985f9e0be728b17e004202885cfc97b425aca6484596f8d19cd1693e52"),
+    ("v3.18/main", "nspr-4.35-r2", "2a8d87a851f1cf18e8df33922ebde9d601bee1f9b26344128ba4db123b4726fb"),
+    ("v3.18/main", "sqlite-libs-3.41.2-r4", "422cd97efec8a4d3a14e2f68f29faf362a5c22178a91f691f45011c14fd35c0b"),
+    ("v3.18/community", "nss-3.94-r0", "00c1bc488e4c7f269ce8f2bbccece9cf6c9f9300d30762ba50d00d1d57feefe6"),
+    ("v3.18/community", "libvpx-1.13.0-r2", "a7785d65617e5aa0fbe2ef9455c956e120b25bb5c38e6c6f650e67d971e6d61e"),
+    ("v3.18/community", "firefox-esr-115.22.0-r0", "7873d5f49f6d6f1dadd19e2bdb515b1a0b6dbe0ebcc4ff0bf612af0557b9b619"),
 ];
 const DISK_PACKAGES_AARCH64: &[DiskPackage] = &[
     ("v3.18/main", "libintl-0.21.1-r7", "8e4fae02dccbdb52ccf588ec0e32b1f36817c7e176eb80fc6e0ab7bd98027a36"),
@@ -891,6 +903,15 @@ const DISK_PACKAGES_AARCH64: &[DiskPackage] = &[
     ("v3.18/main", "gtk+3.0-3.24.43-r0", "da3e268f267d86eec184b51b8ada6f2ba669f6d3d13dde35cf2b385ec9e36a55"),
     ("v3.18/main", "xkeyboard-config-2.38-r0", "28774f1e6c213b59a34b4d321f1867dd7341684ee15404b0bf9fbca14dc2e049"),
     ("v3.18/main", "shared-mime-info-2.2-r5", "02d6a7f3eb037d5808f3b47394925f9f2a3147942194aa6bb9063de35b029382"),
+    ("v3.18/main", "alsa-lib-1.2.9-r1", "bbd78e74fd2c734562504aeb5f5130db63445f1307bdac1cad9d4592c7949e6e"),
+    ("v3.18/main", "dbus-glib-0.112-r5", "9442d892228444757ec60ef87bdd59b01544c54e7666b8a9075274d3c48f2b4a"),
+    ("v3.18/main", "libstdc++-12.2.1_git20220924-r10", "5d233534267802336584f8b203a83197d7ce4b1314497c65b22aae9a7935143b"),
+    ("v3.18/main", "icu-libs-73.2-r2", "0f62af826b9655a08144440dcb172ef5329ea6a2675a65ecf857b4ff4a792c53"),
+    ("v3.18/main", "nspr-4.35-r2", "02a81e563fa3997f42efaaade3f806a3a7fdb6deb1028548895923aa0df0cbd8"),
+    ("v3.18/main", "sqlite-libs-3.41.2-r4", "67e9557f0fc75166b22c3cc4c55072e14e94b0858b4026747ad9a14b0c04ea35"),
+    ("v3.18/community", "nss-3.94-r0", "ad844a4e0e191c7b1d683008acdc56d08ab9c83d0592cb3f2794de6c498022e6"),
+    ("v3.18/community", "libvpx-1.13.0-r2", "b2bc1102204a1012352b89e6253360746f40ef9794448432bef862dd93e0bce0"),
+    ("v3.18/community", "firefox-esr-115.22.0-r0", "4e1c707614a1d18f3c8cf1ada877830f01799bfab97a0f46d8a01dcfabeb048b"),
 ];
 
 /// The disk packages for `arch`, each as (its request path, its bytes).
@@ -1101,10 +1122,11 @@ fn drive_linux(img: &Image, script: &[(&str, &str, bool)], shots: Vec<Shot>) -> 
     // alone reads the kernel and the Linux bundle in it, some 66 MB, for
     // about three minutes before the kernel says a word, and the GTK run
     // builds shared-mime-info's database and removes it again, some 850
-    // files each way: on x86-64 some 15 minutes in all, so the limit is
-    // 25, there to catch a hang rather than to time the runs.
+    // files each way, and Firefox's run unpacks some 210 MB onto the disk:
+    // the limit is 45 minutes, there to catch a hang rather than to time
+    // the runs.
     let expect = |want: &str, from: usize| -> Result<usize, String> {
-        let limit = if from == 0 { 1500 } else { 120 };
+        let limit = if from == 0 { 2700 } else { 120 };
         let deadline = Instant::now() + scaled(Duration::from_secs(limit));
         loop {
             {
@@ -1209,8 +1231,11 @@ fn linux_test(img: &Image) -> Result<(), String> {
     use std::sync::atomic::{AtomicBool, Ordering};
     println!("== Linux personality test on {}", img.path.display());
     let disk = linux_disk();
-    // 64 MiB: room for the packages the guest installs onto it.
-    std::fs::write(&disk, vec![0u8; 64 << 20]).map_err(|e| format!("writing {}: {e}", disk.display()))?;
+    // 1 GiB, the most the filesystem takes (Firefox alone unpacks to some
+    // 210 MB): made empty, its length set rather than written.
+    std::fs::File::create(&disk)
+        .and_then(|f| f.set_len(1 << 30))
+        .map_err(|e| format!("writing {}: {e}", disk.display()))?;
     let stop = Arc::new(AtomicBool::new(false));
     let (servers, served) = linux_net_servers(stop.clone(), disk_packages(img.arch)?)?;
     // The framebuffer panned, then drawn and left mapped (shown as drawn);
@@ -1464,6 +1489,9 @@ fn linux_test(img: &Image) -> Result<(), String> {
         // (checked in a screenshot), "hi" typed in its entry and its
         // button clicked.
         "linux: > gtk: 3.24.43 on GdkWaylandDisplay, a 240x97 window, its label drawn, its button clicked 1, typed [hi]",
+        // Firefox ESR installed beside GTK: its version, which it prints
+        // only once libxul (130 MB) and everything it links to are loaded.
+        "linux: > Mozilla Firefox 115.22.0esr",
         // 96 MiB touched by one process (24576 pages, numbered mod 256), past
         // the 27904 slots (some 54 MiB) a process once had.
         "linux: > big: 96 MiB touched, sum 3133440",

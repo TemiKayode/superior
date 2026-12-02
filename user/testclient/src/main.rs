@@ -1260,7 +1260,10 @@ fn fs_call(m: [u64; 4], lend: bool) -> ([u64; 4], u64) {
         grant: lend.then_some(FS_BUFFER as u16),
         accept: None,
     };
-    for tries in 0..50 {
+    // 200 tries: under fault injection the server and the driver under
+    // it may each be killed many times over while one call waits (50 ran
+    // out for a few of 600 creates in one x86-64 run).
+    for tries in 0..200 {
         let r = syscall_x(Syscall::Call, FS, m, x);
         if r.status == 0 {
             return (r.msg, tries);
@@ -1272,7 +1275,7 @@ fn fs_call(m: [u64; 4], lend: bool) -> ([u64; 4], u64) {
         // next try, so the tries outlast a slow restart.
         superior_sys::sleep(1);
     }
-    ([u64::MAX; 4], 50)
+    ([u64::MAX; 4], 200)
 }
 
 fn fs_buffer() -> &'static mut [u64] {

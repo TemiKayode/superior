@@ -716,8 +716,8 @@ holds the rest):
     sleeps until half of what it has in flight is done, and the server signals it once
     then, so signals coalesce. A client resubmits what had no completion after a
     restart.
-  - Limits: 2,047 files and directories (32 blocks of inodes, all held in
-    memory), 250-byte names, 16 requests per commit, four rings, disks of up to
+  - Limits: 8,191 files and directories (128 blocks of inodes, those in use
+    held in memory), 250-byte names, 16 requests per commit, four rings, disks of up to
     1 GiB (eight bitmap blocks, a group of 128 MiB each). The server is one thread: requests are not served
     in parallel, only committed together.
   - Fault injection: a manifest `fault-injector` component may ask the Component
@@ -2277,6 +2277,26 @@ holds the rest):
   10,240 pages more than it reads (12,817 read and 24,260 mapped on
   AArch64, 12,671 and 24,102 on x86-64; with 32 MiB the second process
   would read every page again).
+- Firefox runs: `linux-test` installs Firefox ESR 115 from Alpine's
+  packages, with the eight libraries it adds to GTK's (NSS, NSPR, ICU,
+  SQLite, libvpx, libstdc++, ALSA and dbus-glib), some 210 MB unpacked
+  onto the disk, and runs `firefox-esr --version`, which loads libxul and
+  prints `Mozilla Firefox 115.22.0esr`, on both ISAs. What it asked of the
+  personality: `clock_getres` (every clock moves a tick at a time),
+  `readahead` (a hint, taken as done) and `/proc/self/exe`, the program's
+  path from the root, which `exec` records and Firefox finds its files
+  by. Its libraries sit beside it, found through `LD_LIBRARY_PATH`.
+- The filesystem holds 8,191 files and directories, up from 2,047: 128
+  inode blocks, of which the superblock counts those that may hold inodes.
+  Only those are read at mount, given buffers and walked by lookups; a
+  new block is counted, on the disk, before the first inode goes into it.
+  A disk with few files mounts as fast as before (a tick or two), so
+  restarts under fault injection stay quick. Its memory is now 2 MiB
+  (`memory 21`) for the buffers. The Linux test's disk is 1 GiB, the most
+  the filesystem takes, made by setting the file's length. The test
+  client tries a call up to 200 times while the server restarts, up from
+  50, which a few of 600 creates ran out of in one x86-64 run of some
+  2,400 kills.
 - `exec` copies a program's arguments and environment to its stack a piece
   at a time. Before, one longer than 4 KiB (a long `sh -c` script) ran
   past the copy buffer and stopped the personality.

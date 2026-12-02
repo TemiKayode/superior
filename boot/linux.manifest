@@ -61,8 +61,11 @@ component fs
   priority 10
   uses block 0
   provides fs 1
-  untyped 19 2
-  cspace 8
+  untyped 20 2
+  cspace 9
+  # Its 128 inode blocks are kept in memory: a 1 MiB block for them
+  # and its other buffers, inside 2 MiB.
+  memory 21
 
 # The network under the personality's sockets, as boot/net.manifest has
 # it. Before the personality: its 16 MiB block is aligned to its size, and
