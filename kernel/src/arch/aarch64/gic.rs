@@ -61,6 +61,8 @@ const GICD_CTLR: u64 = 0x000;
 const GICD_IGROUPR: u64 = 0x080;
 const GICD_ISENABLER: u64 = 0x100;
 const GICD_ICENABLER: u64 = 0x180;
+const GICD_ISACTIVER: u64 = 0x300;
+const GICD_ICACTIVER: u64 = 0x380;
 const GICD_IPRIORITYR: u64 = 0x400;
 const GICD_ICFGR: u64 = 0xc00;
 const GICD_IROUTER: u64 = 0x6000;
@@ -480,6 +482,15 @@ pub fn mask(line: u32) {
         l if l < MAX_SPI => write32(gicd() + GICD_ICENABLER + 4 * (l / 32) as u64, 1 << (l % 32)),
         _ => {}
     }
+}
+
+/// Makes this CPU's PPI `line` active, or not, without acknowledging it:
+/// a guest's timer interrupt is active here while the guest has its
+/// virtual copy (`hyp`), so it does not fire again until the guest's EOI
+/// deactivates it.
+pub fn set_ppi_active(line: u32, active: bool) {
+    let reg = if active { GICD_ISACTIVER } else { GICD_ICACTIVER };
+    write32(sgi(super::cpu_id()) + reg, 1 << (line % 32));
 }
 
 fn is_msi(line: u32) -> bool {

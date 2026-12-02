@@ -1006,9 +1006,31 @@ pub fn handle_guest_exit(frame: &mut UserFrame, exit: arch::hyp::Exit) {
         return;
     };
     if let arch::hyp::Exit::Trap { esr, ipa } = exit {
-        raise_fault(k, cur, FaultKind::GuestExit, ipa, frame.pc(), esr);
+        if superior_objects::stage2::ec(esr) == superior_objects::stage2::EC_WFX && esr & 1 == 0 {
+            guest_wfi(k, cur);
+        } else {
+            raise_fault(k, cur, FaultKind::GuestExit, ipa, frame.pc(), esr);
+        }
     }
     resume(guard, frame);
+}
+
+/// A guest's `wfi`, which the kernel handles itself: past it, the vCPU
+/// sleeps until its guest's timer is due (rounded up to the kernel's
+/// tick; a second at most, if the timer is off) or its VMM pends an
+/// interrupt (`REGS_IRQ`). With an interrupt already there for it, it
+/// goes on at once.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+fn guest_wfi(k: &mut Kernel, cur: Tid) {
+    let t = cur as usize;
+    arch::hyp::emulate(&mut k.frames[t], 31, 0);
+    let Some(wait) = k.vcpu[t].as_ref().and_then(arch::hyp::wfi_wait) else {
+        return;
+    };
+    let hz = superior_objects::abi::TICK_HZ;
+    let per_tick = (arch::hyp::counter_hz() / hz).max(1);
+    let ticks = (wait / per_tick).saturating_add(1).min(hz);
+    let _ = sleep(k, cur, ticks);
 }
 
 /// A tick that emptied a budget lent to a thread with a timeout handler
@@ -1073,7 +1095,7 @@ fn raise_fault(k: &mut Kernel, cur: Tid, kind: FaultKind, addr: u64, pc: u64, co
 fn thread_registers(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
     use superior_objects::abi::{
         REGS_BARRIER, REGS_FOREIGN, REGS_FORK_FROM, REGS_FP_GET, REGS_FP_SET, REGS_GET, REGS_SET, REGS_SET_TLS,
-        REGS_SYSCALL, REGS_SYSCALL_MORE, REGS_TLS,
+        REGS_IRQ, REGS_SYSCALL, REGS_SYSCALL_MORE, REGS_TLS,
     };
     let t = thread_cap(k, cur, f.a0)? as usize;
     let r = k.frames[t].foreign_syscall();
@@ -1141,6 +1163,24 @@ fn thread_registers(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
         REGS_BARRIER => {
             if let Some(space) = space_of(k, t as Tid) {
                 smp::shootdown(space.root_pa(), false);
+            }
+            [0; 4]
+        }
+        REGS_IRQ => {
+            let Some(v) = k.vcpu[t].as_mut() else {
+                return Err(Error::InvalidArgument.code());
+            };
+            if !v.pend(f.a2) {
+                return Err(Error::InvalidArgument.code());
+            }
+            // A vCPU sleeps only in its guest's `wfi`.
+            if k.sleep_until[t].take().is_some() {
+                let _ = k.ipc.signal_irq(sleep_ntfn(t as Tid), 1);
+            }
+            if let Some(cpu) = k.running.iter().position(|r| *r == Some(t as Tid)) {
+                if cpu != arch::cpu_id() {
+                    smp::kick(cpu);
+                }
             }
             [0; 4]
         }
@@ -2022,6 +2062,9 @@ fn resume(mut guard: KernelGuard, frame: &mut UserFrame) -> Exit {
         // own. Counted as loaded here, so a shootdown of the space waits
         // until this CPU is out of the guest.
         arch::hyp::load(v, space.root_pa(), space_id as u8 + 1);
+        if let Some(v) = k.vcpu[n].as_mut() {
+            v.taken();
+        }
         smp::note_loaded(space.root_pa());
     } else {
         arch::hyp::unload();

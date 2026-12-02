@@ -12,6 +12,22 @@ impl VcpuState {
     pub fn reset(_sp: u64) -> VcpuState {
         VcpuState
     }
+
+    pub fn pend(&mut self, _id: u64) -> bool {
+        false
+    }
+
+    pub fn taken(&mut self) {}
+}
+
+#[allow(dead_code)]
+pub fn wfi_wait(_state: &VcpuState) -> Option<u64> {
+    None
+}
+
+#[allow(dead_code)]
+pub fn counter_hz() -> u64 {
+    1
 }
 
 #[derive(Clone, Copy, Debug)]

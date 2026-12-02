@@ -20,9 +20,9 @@
 //!                                  engine has (8), in release mode
 //!   cargo xtask shell-test [arch]  just the shell session
 //!   cargo xtask el2-test           AArch64 entered at EL2 (-kernel and UEFI)
-//!   cargo xtask vmm-test aarch64   the VMM (`boot/vmm.manifest`) runs a guest
-//!                                  at EL1 under the kernel's EL2 and emulates
-//!                                  its UART and PSCI; at EL1 it gets none
+//!   cargo xtask vmm-test aarch64   the VMM (`boot/vmm.manifest`) boots Linux
+//!                                  in a guest at EL1 under the kernel's EL2,
+//!                                  to its init; at EL1 it gets no guest
 //!   cargo xtask layout-test        AArch64 with ECAM moved (highmem=on): the
 //!                                  driver test from the device tree and ACPI
 //!   cargo xtask cm-test [arch]     the Component Manager's boot test: boot
@@ -770,6 +770,284 @@ fn alpine_apk(repo: &str, package: &str, sha256: &str, isa: &str) -> Result<Path
         return Err(format!("{} is not Alpine's {package}: delete it to fetch it again", apk.display()));
     }
     Ok(apk)
+}
+
+/// The VMM test's guest (`boot/vmm.manifest`): Alpine's linux-virt
+/// kernel, and BusyBox built static for its initramfs's init. (Alpine's
+/// repository, package, its SHA-256.)
+const VMM_LINUX: (&str, &str, &str) =
+    ("v3.18/main", "linux-virt-6.1.175-r0", "c4d1211237c65d9504c8c57223caf76abb23ae0c49de47bea0371f5d6b6b3265");
+const VMM_BUSYBOX: (&str, &str, &str) =
+    ("v3.18/main", "busybox-static-1.36.1-r7", "180af566b2276ac663860cca81c76df3d8d4e3ad428a1f71fb167267c3370466");
+/// What the initramfs's init says (the VMM looks for it), before it turns
+/// the machine off.
+const VMM_INIT: &str = "#!/bin/busybox sh\n\
+echo \"superior-vmm-init: hello from Linux's init, pid $$\"\n\
+exec /bin/busybox poweroff -f\n";
+
+/// The VMM's guest files: `linux-image`, the kernel's arm64 Image
+/// (Alpine ships it gzipped; inflated once, kept beside the package), and
+/// `initramfs`, a cpio archive (newc) of `/init`, BusyBox and the console.
+fn vmm_guest_files() -> Result<Vec<(String, Vec<u8>)>, String> {
+    let isa = "aarch64";
+    let dir = root().join("target/linux/alpine").join(isa);
+    let (repo, package, sha256) = VMM_LINUX;
+    let apk = alpine_apk(repo, package, sha256, isa)?;
+    let to = dir.join(package);
+    let image = to.join("Image");
+    if !image.exists() {
+        std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
+        run(Command::new("tar").arg("-xzf").arg(&apk).arg("-C").arg(&to).arg("boot/vmlinuz-virt"))?;
+        let gz = std::fs::read(to.join("boot/vmlinuz-virt")).map_err(|e| format!("reading {package}'s kernel: {e}"))?;
+        println!("== inflating {package}'s kernel");
+        let raw = gunzip(&gz).map_err(|e| format!("{package}'s kernel: {e}"))?;
+        if raw.get(56..60) != Some(b"ARM\x64") {
+            return Err(format!("{package}'s kernel is not an arm64 Image"));
+        }
+        std::fs::write(&image, raw).map_err(|e| format!("writing {}: {e}", image.display()))?;
+    }
+    let kernel = std::fs::read(&image).map_err(|e| format!("reading {}: {e}", image.display()))?;
+
+    let (repo, package, sha256) = VMM_BUSYBOX;
+    let apk = alpine_apk(repo, package, sha256, isa)?;
+    let to = dir.join(package);
+    std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
+    run(Command::new("tar").arg("-xzf").arg(&apk).arg("-C").arg(&to).arg("bin/busybox.static"))?;
+    let busybox = std::fs::read(to.join("bin/busybox.static")).map_err(|e| format!("reading {package}'s busybox: {e}"))?;
+
+    let mut cpio = Vec::new();
+    cpio_entry(&mut cpio, 1, "dev", 0o040755, (0, 0), &[]);
+    cpio_entry(&mut cpio, 2, "dev/console", 0o020600, (5, 1), &[]);
+    cpio_entry(&mut cpio, 3, "bin", 0o040755, (0, 0), &[]);
+    cpio_entry(&mut cpio, 4, "bin/busybox", 0o100755, (0, 0), &busybox);
+    cpio_entry(&mut cpio, 5, "init", 0o100755, (0, 0), VMM_INIT.as_bytes());
+    cpio_entry(&mut cpio, 6, "TRAILER!!!", 0, (0, 0), &[]);
+    Ok(vec![("linux-image".to_string(), kernel), ("initramfs".to_string(), cpio)])
+}
+
+/// One file of a cpio archive in the "newc" format Linux's initramfs
+/// takes: `mode` with its type bits, `rdev` (major, minor) for a device.
+fn cpio_entry(out: &mut Vec<u8>, ino: u32, name: &str, mode: u32, rdev: (u32, u32), data: &[u8]) {
+    let links = if mode & 0o170000 == 0o040000 { 2 } else { 1 };
+    let fields = [ino, mode, 0, 0, links, 0, data.len() as u32, 0, 0, rdev.0, rdev.1, name.len() as u32 + 1, 0];
+    out.extend_from_slice(b"070701");
+    for f in fields {
+        out.extend_from_slice(format!("{f:08x}").as_bytes());
+    }
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out.extend_from_slice(data);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+/// The data of a gzip file (RFC 1952), inflated.
+fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() < 18 || data[..3] != [0x1f, 0x8b, 8] {
+        return Err("not gzip data".into());
+    }
+    let flags = data[3];
+    let mut at = 10;
+    if flags & 4 != 0 {
+        at += 2 + u16::from_le_bytes([data[at], data[at + 1]]) as usize;
+    }
+    for flag in [8, 16] {
+        if flags & flag != 0 {
+            at += data[at..].iter().position(|&b| b == 0).ok_or("a gzip header string never ends")? + 1;
+        }
+    }
+    if flags & 2 != 0 {
+        at += 2;
+    }
+    let out = inflate(data.get(at..).ok_or("gzip header past the end")?)?;
+    let size = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap());
+    if out.len() as u32 != size {
+        return Err(format!("inflated to {} bytes, not the {size} its trailer says", out.len()));
+    }
+    Ok(out)
+}
+
+/// Bits of deflate data, least significant first.
+struct Bits<'a> {
+    data: &'a [u8],
+    at: usize,
+    buf: u64,
+    n: u32,
+}
+
+impl Bits<'_> {
+    fn get(&mut self, n: u32) -> Result<u32, String> {
+        while self.n < n {
+            let b = *self.data.get(self.at).ok_or("deflate data ends early")?;
+            self.at += 1;
+            self.buf |= (b as u64) << self.n;
+            self.n += 8;
+        }
+        let v = (self.buf & ((1u64 << n) - 1)) as u32;
+        self.buf >>= n;
+        self.n -= n;
+        Ok(v)
+    }
+}
+
+/// A canonical Huffman code: how many codes of each length, and the
+/// symbols in code order.
+struct Huffman {
+    count: [u16; 16],
+    symbol: Vec<u16>,
+}
+
+impl Huffman {
+    fn new(lengths: &[u8]) -> Huffman {
+        let mut count = [0u16; 16];
+        for &l in lengths {
+            count[l as usize] += 1;
+        }
+        count[0] = 0;
+        let mut offs = [0u16; 16];
+        for i in 1..16 {
+            offs[i] = offs[i - 1] + count[i - 1];
+        }
+        let mut symbol = vec![0u16; lengths.len()];
+        for (s, &l) in lengths.iter().enumerate() {
+            if l != 0 {
+                symbol[offs[l as usize] as usize] = s as u16;
+                offs[l as usize] += 1;
+            }
+        }
+        Huffman { count, symbol }
+    }
+
+    fn decode(&self, b: &mut Bits) -> Result<u16, String> {
+        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
+        for len in 1..16 {
+            code |= b.get(1)? as i32;
+            let count = self.count[len] as i32;
+            if code - count < first {
+                return Ok(self.symbol[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err("a bad Huffman code".into())
+    }
+}
+
+/// Deflate data (RFC 1951), inflated.
+fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut b = Bits { data, at: 0, buf: 0, n: 0 };
+    let mut out = Vec::with_capacity(data.len() * 3);
+    loop {
+        let last = b.get(1)?;
+        match b.get(2)? {
+            0 => {
+                // Stored: from the next byte (the bits left are this one's).
+                b.buf = 0;
+                b.n = 0;
+                let d = data.get(b.at..b.at + 4).ok_or("deflate data ends early")?;
+                let len = u16::from_le_bytes([d[0], d[1]]) as usize;
+                if u16::from_le_bytes([d[2], d[3]]) != !(len as u16) {
+                    return Err("a stored block's length is damaged".into());
+                }
+                out.extend_from_slice(data.get(b.at + 4..b.at + 4 + len).ok_or("deflate data ends early")?);
+                b.at += 4 + len;
+            }
+            1 => {
+                let mut lengths = [0u8; 288];
+                lengths[..144].fill(8);
+                lengths[144..256].fill(9);
+                lengths[256..280].fill(7);
+                lengths[280..].fill(8);
+                inflate_block(&mut b, &mut out, &Huffman::new(&lengths), &Huffman::new(&[5; 30]))?;
+            }
+            2 => {
+                let nlen = b.get(5)? as usize + 257;
+                let ndist = b.get(5)? as usize + 1;
+                let ncode = b.get(4)? as usize + 4;
+                const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+                let mut code_lengths = [0u8; 19];
+                for &i in &ORDER[..ncode] {
+                    code_lengths[i] = b.get(3)? as u8;
+                }
+                let codes = Huffman::new(&code_lengths);
+                let mut lengths = [0u8; 320];
+                let mut i = 0;
+                while i < nlen + ndist {
+                    let sym = codes.decode(&mut b)?;
+                    if sym < 16 {
+                        lengths[i] = sym as u8;
+                        i += 1;
+                        continue;
+                    }
+                    let (value, times) = match sym {
+                        16 if i > 0 => (lengths[i - 1], 3 + b.get(2)?),
+                        17 => (0, 3 + b.get(3)?),
+                        18 => (0, 11 + b.get(7)?),
+                        _ => return Err("a bad code length".into()),
+                    };
+                    for _ in 0..times {
+                        if i == nlen + ndist {
+                            return Err("too many code lengths".into());
+                        }
+                        lengths[i] = value;
+                        i += 1;
+                    }
+                }
+                let lit = Huffman::new(&lengths[..nlen]);
+                let dist = Huffman::new(&lengths[nlen..nlen + ndist]);
+                inflate_block(&mut b, &mut out, &lit, &dist)?;
+            }
+            _ => return Err("a deflate block of type 3".into()),
+        }
+        if last == 1 {
+            return Ok(out);
+        }
+    }
+}
+
+/// One Huffman-coded deflate block: literals, and copies of what came
+/// before, until its end code.
+fn inflate_block(b: &mut Bits, out: &mut Vec<u8>, lit: &Huffman, dist: &Huffman) -> Result<(), String> {
+    const LBASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+    const LEXT: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    const DBASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289,
+        16385, 24577,
+    ];
+    const DEXT: [u32; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+    loop {
+        let sym = lit.decode(b)? as usize;
+        if sym < 256 {
+            out.push(sym as u8);
+            continue;
+        }
+        if sym == 256 {
+            return Ok(());
+        }
+        let s = sym - 257;
+        if s >= 29 {
+            return Err("a bad length code".into());
+        }
+        let len = LBASE[s] as usize + b.get(LEXT[s])? as usize;
+        let d = dist.decode(b)? as usize;
+        if d >= 30 {
+            return Err("a bad distance code".into());
+        }
+        let back = DBASE[d] as usize + b.get(DEXT[d])? as usize;
+        if back > out.len() {
+            return Err("a copy from before the start".into());
+        }
+        let start = out.len() - back;
+        for i in 0..len {
+            let c = out[start + i];
+            out.push(c);
+        }
+    }
 }
 
 /// Packages the Linux test's guest installs itself, onto its disk: served
@@ -2204,6 +2482,10 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         let bytes = std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
         files.push((name.to_string(), bytes));
     }
+    // The VMM's guest: Linux's Image and its initramfs.
+    if manifest == "vmm" {
+        files.extend(vmm_guest_files()?);
+    }
     // The Linux programs the personality runs (`file` in its manifest).
     if manifest.starts_with("linux") {
         files.extend(alpine_files(arch)?);
@@ -2499,7 +2781,7 @@ fn image_sealed(
         firmware: None,
         // The Linux personality's: 128 MiB of its own (its files) and a
         // big program's memory from the rest of RAM.
-        memory: if matches!(manifest, "linux" | "linux-verify") { "1G" } else { "512M" },
+        memory: if matches!(manifest, "linux" | "linux-verify" | "vmm") { "1G" } else { "512M" },
     })
 }
 
@@ -8864,14 +9146,16 @@ fn el2_test() -> Result<(), String> {
 
 /// The VMM (`boot/vmm.manifest`, `user/vmm`), on AArch64 entered at EL2
 /// (QEMU's `virtualization=on`): the kernel keeps EL2 for guests, and the
-/// VMM makes a guest space with RAM, loads a guest of a few instructions
-/// and runs it on a vCPU at EL1. Each guest exit reaches the VMM as a
-/// fault call. The guest must say, through the PL011 the VMM emulates
-/// (its flag register read, its data register written, each an exit), that
-/// it runs at EL1, then ask PSCI's version and turn itself off over `hvc`,
-/// handing back the version it got: 26 bytes, 54 exits in all. Then the
-/// same image entered at EL1, where the kernel has no EL2 to give: the
-/// VMM must be refused its guest space.
+/// VMM boots Linux (Alpine's linux-virt) in a guest of 128 MiB on a vCPU
+/// at EL1, with a device tree it writes and an initramfs. Each guest exit
+/// the kernel does not handle (its `wfi` and timer it does) reaches the
+/// VMM as a fault call: the PL011, the GIC's distributor and
+/// redistributor, PSCI. Linux must print its version, find the GIC and
+/// its timer, run the initramfs's init, which says hello through the
+/// console's tty (the UART's interrupts), and turn the machine off. Then
+/// the same image entered at EL1, where the kernel has no EL2 to give: the
+/// VMM must be refused its guest space. The first run's log is kept in
+/// `target/vmm-test-aarch64.log`.
 fn vmm_test(arch: Arch) -> Result<(), String> {
     if arch != Arch::Aarch64 {
         return Err("vmm-test is for aarch64 (VT-x guests are not done yet)".into());
@@ -8879,25 +9163,44 @@ fn vmm_test(arch: Arch) -> Result<(), String> {
     let mut img = image_with(false, Arch::Aarch64, "vmm")?;
     img.el2 = true;
     println!("== VMM test at EL2 on {}", img.path.display());
-    let out = run_to_exit(&img, Duration::from_secs(90))?;
-    check_log(
-        "VMM test",
-        &out,
-        &[
+    let out = run_to_exit(&img, Duration::from_secs(600))?;
+    let log = root().join("target/vmm-test-aarch64.log");
+    std::fs::write(&log, &out).map_err(|e| format!("writing {}: {e}", log.display()))?;
+    let steps = [
             "[ok] entered at EL2: set EL1 up, with nothing trapped, and stepped down to it",
             "[ok] EL2 kept for guests: stage 2 for 39-bit guest-physical addresses, EL2's timer at interrupt 26",
             "[cm] started vmm (boot)",
-            "vmm: guest space with 16 KiB of RAM at 0x40000000, the guest's ",
-            "vmm: vCPU started at EL1, pc 0x40000000; its exits come here",
-            "vmm: guest says: hello from a guest at EL1",
-            "vmm: guest turned itself off (PSCI SYSTEM_OFF) after 54 exits; 26 bytes printed in 1 line; PSCI_VERSION answered 0x10000",
-            "[pass] vmm: a guest ran at EL1, printed through an emulated PL011 and stopped by hvc",
-        ],
-    )?;
-    for bad in ["[fault]", "touched", "not supported"] {
-        if out.contains(bad) {
+            "vmm: guest space with 128 MiB of RAM at 0x40000000: Linux's Image (",
+            "vmm: vCPU started at EL1, pc 0x40000000, x0 0x47e00000 (the device tree); its exits come here",
+            // The guest's console, each line after its printk timestamp.
+            "] Booting Linux on physical CPU 0x0000000000",
+            "] Linux version 6.1.175-0-virt",
+            "] Kernel command line: console=ttyAMA0 earlycon=pl011,0x9000000 panic=-1",
+            "] GICv3: CPU0: found redistributor 0 region 0:0x00000000080a0000",
+            "] arch_timer: cp15 timer(s) running at 62.50MHz (virt).",
+            "] CPU: All CPU(s) started at EL1",
+            "] 9000000.pl011: ttyAMA0 at MMIO 0x9000000",
+            "] Unpacking initramfs...",
+            "] Run /init as init process",
+            "vmm: guest: superior-vmm-init: hello from Linux's init, pid 1",
+            "] reboot: Power down",
+            "vmm: Linux turned the machine off (PSCI SYSTEM_OFF) after ",
+            "[pass] vmm: Linux ran in a guest to its init, which printed through the emulated PL011 and turned the machine off",
+    ];
+    if let Err(step) = find_in_order(&out, &steps) {
+        return Err(format!("VMM test: missing (in order) {step:?}"));
+    }
+    // The guest's console is Linux's to fill (its command line says
+    // `panic=-1`): the usual words are looked for in the rest, and only a
+    // panic of its own in the guest's.
+    let (guest, host): (Vec<&str>, Vec<&str>) = out.lines().partition(|l| l.contains("vmm: guest: "));
+    for bad in ["[fail]", "could not", "panic", "check FAILED", "[fault]", "touched", "does not handle"] {
+        if host.iter().any(|l| l.contains(bad)) {
             return Err(format!("VMM test: log contains {bad:?}"));
         }
+    }
+    if guest.iter().any(|l| l.contains("Kernel panic")) {
+        return Err("VMM test: Linux panicked".into());
     }
     img.el2 = false;
     println!("== VMM test at EL1 (no EL2: no guests) on {}", img.path.display());

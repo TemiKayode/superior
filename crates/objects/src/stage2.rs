@@ -236,9 +236,49 @@ const fn truncate(v: u64, size: u8) -> u64 {
     if size >= 8 { v } else { v & ((1 << (8 * size as u32)) - 1) }
 }
 
+/// A system register by its encoding, packed as in an `msr`/`mrs`
+/// instruction (op0, op1, CRn, CRm, op2).
+pub const fn sysreg_id(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) -> u32 {
+    op0 << 14 | op1 << 11 | crn << 7 | crm << 3 | op2
+}
+
+/// The GIC's SGI generation register, which EL1 writes to send an SGI
+/// and which traps to EL2 while it virtualises interrupts.
+pub const ICC_SGI1R_EL1: u32 = sysreg_id(3, 0, 12, 11, 5);
+
+/// A trapped system register access (EC [`EC_SYSREG`]): which register
+/// ([`sysreg_id`]), the general register (`Rt`; 31 the zero register), and
+/// whether it was read (`mrs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SysReg {
+    pub id: u32,
+    pub rt: u8,
+    pub read: bool,
+}
+
+pub fn sysreg(esr: u64) -> SysReg {
+    let iss = esr as u32 & 0x1ff_ffff;
+    let f = |shift: u32, bits: u32| (iss >> shift) & ((1 << bits) - 1);
+    SysReg {
+        id: sysreg_id(f(20, 2), f(14, 3), f(10, 4), f(1, 4), f(17, 3)),
+        rt: f(5, 5) as u8,
+        read: iss & 1 != 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trapped_sgi_write_decodes() {
+        // msr ICC_SGI1R_EL1, x3: op0 3, op2 5, op1 0, CRn 12, Rt 3, CRm 11, write.
+        let iss = 3 << 20 | 5 << 17 | 12 << 10 | 3 << 5 | 11 << 1;
+        let esr = EC_SYSREG << 26 | 1 << 25 | iss;
+        assert_eq!(ec(esr), EC_SYSREG);
+        assert_eq!(sysreg(esr), SysReg { id: ICC_SGI1R_EL1, rt: 3, read: false });
+        assert!(sysreg(esr | 1).read);
+    }
     use std::collections::HashMap;
     use std::vec::Vec;
 

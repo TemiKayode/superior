@@ -20,8 +20,20 @@
 //! The kernel's tick is the virtual timer, which a guest has as its own:
 //! while a guest runs, the host's deadline is on EL2's physical timer
 //! instead (PPI [`TIMER_PPI`]), so a guest that never exits is still
-//! preempted. A guest's own timer interrupts and the GIC's virtual
-//! interface (injecting interrupts) are not done yet.
+//! preempted.
+//!
+//! Interrupts reach a guest through the GICv3's virtual CPU interface: a
+//! vCPU has four list registers, its VMCR and active priorities, swapped
+//! in and out with it. Its VMM pends an interrupt (`REGS_IRQ`, for the
+//! devices it emulates: [`VcpuState::pend`]); at each entry pending ones go
+//! into free list registers. The guest's own timer (the virtual one, its
+//! counter offset by `CNTVOFF_EL2` so it starts at 0) is the kernel's to
+//! deliver: when it is due, PPI [`VTIMER_PPI`] goes into a list register
+//! tied to the physical interrupt (HW), which is made active while the
+//! guest runs, so the timer does not fire again until the guest's EOI
+//! deactivates it. A guest's `wfi` traps, and the kernel puts the vCPU to
+//! sleep until its timer is due or its VMM pends an interrupt
+//! ([`wfi_wait`]).
 
 use super::exceptions::UserFrame;
 use super::vm;
@@ -43,23 +55,107 @@ const CNTV_CTL: usize = 23;
 const CNTV_CVAL: usize = 24;
 pub const SYSREGS: usize = 25;
 
+/// The guest's virtual timer's interrupt (a PPI).
+pub const VTIMER_PPI: u32 = 27;
+/// Interrupt IDs a VMM may pend: SGIs, PPIs and the first 32 SPIs.
+pub const VIRQS: u32 = 64;
+
+/// The vGIC registers a vCPU has, by index into [`VcpuState::vgic`] (the
+/// order of the loads and stores in the world switch below): QEMU's GICv3
+/// has four list registers, and with 5 priority bits one active-priority
+/// register per group.
+const LRS: usize = 4;
+const ICH_HCR: usize = 7;
+const VGIC_REGS: usize = 8;
+/// A list register: its state (pending, active), HW (tied to a physical
+/// interrupt, whose ID is then bits 41:32), group 1, priority 0xa0 (below
+/// the masks Linux sets), and the virtual interrupt's ID.
+const LR_PENDING: u64 = 1 << 62;
+const LR_STATE: u64 = 3 << 62;
+const LR_HW: u64 = 1 << 61;
+const LR_GROUP1: u64 = 1 << 60;
+const LR_PRIORITY: u64 = 0xa0 << 48;
+
+fn list_register(id: u32) -> u64 {
+    let hw = if id == VTIMER_PPI { LR_HW | (id as u64) << 32 } else { 0 };
+    LR_PENDING | LR_GROUP1 | LR_PRIORITY | hw | id as u64
+}
+
+/// The physical counter.
+fn counter() -> u64 {
+    let c: u64;
+    // SAFETY: reads the counter, which EL1 may (CNTHCTL_EL2.EL1PCTEN).
+    unsafe { core::arch::asm!("isb", "mrs {}, cntpct_el0", out(reg) c, options(nostack)) };
+    c
+}
+
+/// The counter's frequency.
+pub fn counter_hz() -> u64 {
+    let f: u64;
+    // SAFETY: reads CNTFRQ_EL0.
+    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f, options(nostack)) };
+    f
+}
+
 /// A vCPU's EL1 system registers while it is not running.
+/// Its vGIC registers, its counter offset and MPIDR are its own too, and
+/// the interrupts pended for it not yet in a list register.
 #[derive(Clone, Copy)]
 pub struct VcpuState {
     sys: [u64; SYSREGS],
+    vgic: [u64; VGIC_REGS],
+    cntvoff: u64,
+    vmpidr: u64,
+    pending: u64,
 }
 
 impl VcpuState {
-    pub const ZERO: VcpuState = VcpuState { sys: [0; SYSREGS] };
+    pub const ZERO: VcpuState = VcpuState { sys: [0; SYSREGS], vgic: [0; VGIC_REGS], cntvoff: 0, vmpidr: 0, pending: 0 };
 
     /// A CPU out of reset, as Linux's boot protocol wants it: the MMU and
-    /// caches off (SCTLR_EL1's RES1 bits alone), `sp` its EL1 stack.
+    /// caches off (SCTLR_EL1's RES1 bits alone), `sp` its EL1 stack; its
+    /// counter at 0 now, CPU 0 of its machine (MPIDR affinity 0), its
+    /// virtual CPU interface on (ICH_HCR_EL2.En).
     pub fn reset(sp: u64) -> VcpuState {
         let mut s = VcpuState::ZERO;
         s.sys[SCTLR] = 0x30d0_0800;
         s.sys[SP_EL1] = sp;
+        s.cntvoff = counter();
+        s.vmpidr = 1 << 31;
+        s.vgic[ICH_HCR] = 1;
         s
     }
+
+    /// Pends interrupt `id` (below [`VIRQS`]) for the guest: it goes into
+    /// a list register at the vCPU's next entry.
+    pub fn pend(&mut self, id: u64) -> bool {
+        if id >= VIRQS as u64 {
+            return false;
+        }
+        self.pending |= 1 << id;
+        true
+    }
+
+    /// Forgets the pended interrupts: [`load`] took them.
+    pub fn taken(&mut self) {
+        self.pending = 0;
+    }
+}
+
+/// For a guest's `wfi`: `None` if an interrupt is there for it already
+/// (pended, in a list register, or its timer due), else how many counter
+/// ticks until its timer is due (`u64::MAX` if its timer is off).
+pub fn wfi_wait(state: &VcpuState) -> Option<u64> {
+    if state.pending != 0 || state.vgic[..LRS].iter().any(|l| l & LR_PENDING != 0) {
+        return None;
+    }
+    let ctl = state.sys[CNTV_CTL];
+    if ctl & 3 != 1 {
+        return Some(u64::MAX);
+    }
+    let now = counter().wrapping_sub(state.cntvoff);
+    let cval = state.sys[CNTV_CVAL];
+    if now >= cval { None } else { Some(cval - now) }
 }
 
 /// A vCPU starts at EL1 with its own stack pointer (EL1h), every
@@ -148,6 +244,12 @@ struct Context {
     kind: u64,
     guest: [u64; SYSREGS],
     host: [u64; SYSREGS],
+    vgic: [u64; VGIC_REGS],
+    cntvoff: u64,
+    vmpidr: u64,
+    /// Not touched by EL2: interrupts pended and not yet in a list
+    /// register.
+    pending: u64,
 }
 
 const HOST_GPR: usize = 0;
@@ -162,6 +264,9 @@ const HPFAR: usize = 160;
 const KIND: usize = 168;
 const GUEST: usize = 176;
 const HOST: usize = GUEST + 8 * SYSREGS;
+const VGIC: usize = HOST + 8 * SYSREGS;
+const CNTVOFF: usize = VGIC + 8 * VGIC_REGS;
+const VMPIDR: usize = CNTVOFF + 8;
 const _: () = {
     assert!(core::mem::offset_of!(Context, host_elr) == HOST_ELR);
     assert!(core::mem::offset_of!(Context, host_spsr) == HOST_SPSR);
@@ -174,6 +279,9 @@ const _: () = {
     assert!(core::mem::offset_of!(Context, kind) == KIND);
     assert!(core::mem::offset_of!(Context, guest) == GUEST);
     assert!(core::mem::offset_of!(Context, host) == HOST);
+    assert!(core::mem::offset_of!(Context, vgic) == VGIC);
+    assert!(core::mem::offset_of!(Context, cntvoff) == CNTVOFF);
+    assert!(core::mem::offset_of!(Context, vmpidr) == VMPIDR);
     assert!(core::mem::size_of::<UserFrame>() == 272);
 };
 
@@ -190,6 +298,10 @@ const CONTEXT_ZERO: Context = Context {
     kind: 0,
     guest: [0; SYSREGS],
     host: [0; SYSREGS],
+    vgic: [0; VGIC_REGS],
+    cntvoff: 0,
+    vmpidr: 0,
+    pending: 0,
 };
 
 /// Each CPU's context: its vCPU's system registers while that runs here.
@@ -224,13 +336,19 @@ fn context(cpu: usize) -> *mut Context {
 
 /// This CPU next runs the vCPU whose registers are `state` (its general
 /// registers are the frame the scheduler returns with), in the guest
-/// space whose top-level table is `root`, tagged `vmid`.
+/// space whose top-level table is `root`, tagged `vmid`. The interrupts
+/// pended for it come along: the caller then forgets them
+/// ([`VcpuState::taken`]).
 pub fn load(state: &VcpuState, root: u64, vmid: u8) {
     let cpu = super::cpu_id();
     // SAFETY: this CPU's context, which only it touches, outside a guest.
     unsafe {
         let c = &mut *context(cpu);
         c.guest = state.sys;
+        c.vgic = state.vgic;
+        c.cntvoff = state.cntvoff;
+        c.vmpidr = state.vmpidr;
+        c.pending = state.pending;
         c.hcr = HCR_GUEST;
         c.vttbr = stage2::vttbr(root, vmid);
     }
@@ -245,7 +363,47 @@ pub fn unload() {
 /// The registers of the vCPU this CPU ran last, as it left the guest.
 pub fn save(state: &mut VcpuState) {
     // SAFETY: as in `load`.
-    state.sys = unsafe { (*context(super::cpu_id())).guest };
+    let c = unsafe { &*context(super::cpu_id()) };
+    state.sys = c.guest;
+    state.vgic = c.vgic;
+    // Those pended meanwhile, by its VMM on another CPU, stay.
+    state.pending |= c.pending;
+}
+
+/// Before an entry: the guest's timer, if due, and the interrupts pended
+/// for it into free list registers (one already there is pended again,
+/// but for the timer's, tied to the physical interrupt, which may not be
+/// pending and active at once); those with no free register wait. While
+/// the timer's is there, the physical interrupt is active.
+fn fill_list_registers(c: &mut Context) {
+    let now = counter().wrapping_sub(c.cntvoff);
+    if c.guest[CNTV_CTL] & 3 == 1 && now >= c.guest[CNTV_CVAL] {
+        c.pending |= 1 << VTIMER_PPI;
+    }
+    let mut bits = c.pending;
+    while bits != 0 {
+        let id = bits.trailing_zeros();
+        bits &= bits - 1;
+        let lrs = &mut c.vgic[..LRS];
+        if let Some(l) = lrs.iter_mut().find(|l| **l & LR_STATE != 0 && **l as u32 == id) {
+            if id != VTIMER_PPI {
+                *l |= LR_PENDING;
+            }
+        } else if let Some(l) = lrs.iter_mut().find(|l| **l & LR_STATE == 0) {
+            *l = list_register(id);
+        } else {
+            continue;
+        }
+        c.pending &= !(1 << id);
+    }
+    if timer_in_flight(c) {
+        super::gic::set_ppi_active(VTIMER_PPI, true);
+    }
+}
+
+/// The guest's timer interrupt is in a list register, pending or active.
+fn timer_in_flight(c: &Context) -> bool {
+    c.vgic[..LRS].iter().any(|l| l & LR_STATE != 0 && *l as u32 == VTIMER_PPI)
 }
 
 /// Why a guest stopped running.
@@ -276,6 +434,8 @@ fn run(cpu: usize, frame: &mut UserFrame) -> Exit {
         frame.spsr = ENTRY_PSTATE;
     }
     let ctx = context(cpu);
+    // SAFETY: as in `load`.
+    fill_list_registers(unsafe { &mut *ctx });
     let frame_pa = frame as *mut UserFrame as u64 - vm::KERNEL_OFFSET;
     // SAFETY: EL2 swaps the EL1 system registers with the guest's and
     // back, and returns with every host register this names as kept
@@ -292,6 +452,10 @@ fn run(cpu: usize, frame: &mut UserFrame) -> Exit {
     }
     // SAFETY: as in `load`.
     let c = unsafe { &*ctx };
+    // The host's tick is on this interrupt again.
+    if timer_in_flight(c) {
+        super::gic::set_ppi_active(VTIMER_PPI, false);
+    }
     if c.kind != 0 {
         return Exit::Interrupt;
     }
@@ -509,6 +673,27 @@ core::arch::global_asm!(
     "    msr cnthp_ctl_el2, x2",
     "    mov x2, #1",
     "    msr cnthctl_el2, x2",
+    // Its vGIC, counter offset and MPIDR.
+    "    ldr x2, [x1, #{vgic} + 0]",
+    "    msr ich_lr0_el2, x2",
+    "    ldr x2, [x1, #{vgic} + 8]",
+    "    msr ich_lr1_el2, x2",
+    "    ldr x2, [x1, #{vgic} + 16]",
+    "    msr ich_lr2_el2, x2",
+    "    ldr x2, [x1, #{vgic} + 24]",
+    "    msr ich_lr3_el2, x2",
+    "    ldr x2, [x1, #{vgic} + 32]",
+    "    msr ich_vmcr_el2, x2",
+    "    ldr x2, [x1, #{vgic} + 40]",
+    "    msr ich_ap0r0_el2, x2",
+    "    ldr x2, [x1, #{vgic} + 48]",
+    "    msr ich_ap1r0_el2, x2",
+    "    ldr x2, [x1, #{vgic} + 56]",
+    "    msr ich_hcr_el2, x2",
+    "    ldr x2, [x1, #{cntvoff}]",
+    "    msr cntvoff_el2, x2",
+    "    ldr x2, [x1, #{vmpidr}]",
+    "    msr vmpidr_el2, x2",
     "    ldr x2, [x1, #{hcr}]",
     "    msr hcr_el2, x2",
     "    ldr x2, [x1, #{vttbr}]",
@@ -569,6 +754,24 @@ core::arch::global_asm!(
     "    mrs x2, hpfar_el2",
     "    str x2, [x1, #{hpfar}]",
     "    msr cnthp_ctl_el2, xzr",
+    "    mrs x2, ich_lr0_el2",
+    "    str x2, [x1, #{vgic} + 0]",
+    "    mrs x2, ich_lr1_el2",
+    "    str x2, [x1, #{vgic} + 8]",
+    "    mrs x2, ich_lr2_el2",
+    "    str x2, [x1, #{vgic} + 16]",
+    "    mrs x2, ich_lr3_el2",
+    "    str x2, [x1, #{vgic} + 24]",
+    "    mrs x2, ich_vmcr_el2",
+    "    str x2, [x1, #{vgic} + 32]",
+    "    mrs x2, ich_ap0r0_el2",
+    "    str x2, [x1, #{vgic} + 40]",
+    "    mrs x2, ich_ap1r0_el2",
+    "    str x2, [x1, #{vgic} + 48]",
+    "    msr ich_hcr_el2, xzr",
+    "    msr cntvoff_el2, xzr",
+    "    mrs x2, mpidr_el1",
+    "    msr vmpidr_el2, x2",
     "    SWAP_EL1 {guest}, {host}",
     "    mov x2, #{hcr_host}",
     "    msr hcr_el2, x2",
@@ -598,6 +801,9 @@ core::arch::global_asm!(
     kind = const KIND,
     guest = const GUEST,
     host = const HOST,
+    vgic = const VGIC,
+    cntvoff = const CNTVOFF,
+    vmpidr = const VMPIDR,
     hcr_host = const HCR_HOST,
     cntv_ctl = const 8 * CNTV_CTL,
     cntv_cval = const 8 * CNTV_CVAL,

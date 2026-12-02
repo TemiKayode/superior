@@ -613,6 +613,12 @@ pub const REGS_FP_WORDS: u64 = if cfg!(target_arch = "x86_64") { 104 } else { 65
 /// returns once each has passed one (Linux's `membarrier`). The thread
 /// may be running; it is only how the address space is named.
 pub const REGS_BARRIER: u64 = 10;
+/// Pends interrupt `rdx` for a vCPU's guest (an SGI, PPI or one of the
+/// first 32 SPIs: below 64), as a device its VMM emulates raises it: it
+/// reaches the guest through the virtual GIC at the vCPU's next entry. A
+/// vCPU asleep in its guest's `wfi` wakes; one running is made to exit
+/// and enter again.
+pub const REGS_IRQ: u64 = 11;
 
 /// [`Syscall::FrameMapInto`] flags.
 pub const MAP_WRITE: u64 = 1;

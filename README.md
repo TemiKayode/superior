@@ -2340,15 +2340,41 @@ holds the rest):
   (`FaultReply::Emulate` steps past an emulated load with its value). The
   guest has the virtual timer; the host's deadline moves to EL2's timer
   while a guest runs, so a guest that never exits is still preempted. A
-  vCPU's floating-point registers are kept like a foreign thread's. The VMM
-  builds a machine with 16 KiB of RAM and runs a guest of a few instructions
-  that prints, through a polled PL011 the VMM emulates, which exception
-  level it runs at, asks PSCI's version and turns itself off over `hvc`.
-  `cargo xtask vmm-test aarch64` checks the guest says it is at EL1, in 56
-  exits (each UART access and each `hvc`), that PSCI's answer reached it,
-  and that, entered at EL1, the VMM is refused its guest space. Not yet: the
-  GIC's virtual interface (interrupts into a guest, its timer's included),
-  more than one vCPU, and a Linux guest; VT-x on x86-64.
+  vCPU's floating-point registers are kept like a foreign thread's. Entered
+  at EL1, the kernel has no EL2 to give, and a guest space cannot be made.
+- Virtual machines, a Linux guest (Phase 3, `kernel/src/arch/aarch64/hyp.rs`,
+  `user/vmm`, `superior_objects::vdev`, `superior_objects::fdt`): the VMM
+  boots Alpine's linux-virt kernel (6.1, pinned in xtask by its SHA-256,
+  its gzipped Image inflated once on the host) in a guest of 128 MiB, to an
+  initramfs whose init says hello and turns the machine off. Interrupts
+  reach a guest through the GICv3's virtual CPU interface: a vCPU's four
+  list registers, VMCR and active priorities are swapped with it, and at
+  each entry the interrupts pended for it go into free list registers; its
+  VMM pends one with `ThreadRegisters` `REGS_IRQ`, waking a vCPU asleep in
+  `wfi` or kicking one running on another CPU. The guest's own virtual
+  timer, its counter offset to start at 0 (`CNTVOFF_EL2`), is the kernel's
+  to deliver: when it is due its PPI goes into a list register tied to the
+  physical interrupt, which is kept active while the guest runs, so it does
+  not fire again until the guest's EOI deactivates it, and the guest's view
+  of its timer is never touched. A guest's `wfi` no longer reaches the VMM:
+  the kernel puts the vCPU to sleep until its timer is due (to the next
+  tick) or an interrupt is pended. A vCPU's MPIDR is its own (CPU 0 of its
+  machine). The VMM maps the Component Manager's pages of two bundle files
+  (`file` directives) straight into the guest, the Image where its header
+  says, the initramfs near the end of RAM, writes a device tree (one CPU,
+  PSCI over `hvc`, a GICv3, the architected timer, a PL011 and its clock)
+  and fills the rest of RAM from spare memory. It emulates the
+  distributor and redistributor (read back as written, enables tracked),
+  the PL011 (transmitting at once; its transmit interrupt pended when its
+  line rises, so the console's tty works, not only Linux's polled
+  console), SGIs a guest sends itself (trapped `ICC_SGI1R_EL1`) and PSCI
+  1.0. `cargo xtask vmm-test aarch64` checks Linux prints its version,
+  finds the redistributor and its timer, starts at EL1, unpacks the
+  initramfs and runs `/init`, whose `echo` comes out through the tty, then
+  powers off (some 27,000 exits, five seconds of guest time), and that
+  entered at EL1 the VMM is refused its guest space. Not yet: more than one
+  vCPU (PSCI `CPU_ON`, SGIs between them), input to the guest's console,
+  virtio devices (a disk, the network), and Android; VT-x on x86-64.
 - Interrupt and exception entries clear the direction flag. User code may be
   interrupted mid-way through a backward copy, with the flag set; the kernel's own
   copies need it clear, and without the `cld` they ran backwards, wrecking saved
@@ -2529,7 +2555,7 @@ cargo xtask console-shell-test  # type on QEMU's PS/2 keyboard; the screen conso
 cargo xtask uefi-test      # x86-64 booted by UEFI firmware (OVMF): the shell session and the driver test
 cargo xtask uefi-test aarch64  # AArch64 booted by UEFI firmware (edk2) through loader/, from its device tree and from ACPI: the shell session and the driver test
 cargo xtask el2-test       # AArch64 entered at EL2, from -kernel and from UEFI firmware: the shell session (and the driver test)
-cargo xtask vmm-test aarch64  # a guest at EL1 under the kernel's EL2: the VMM emulates its PL011 and PSCI; at EL1 no guest space
+cargo xtask vmm-test aarch64  # Linux in a guest at EL1 under the kernel's EL2, to its init (fetches Alpine's linux-virt the first time); at EL1 no guest space
 cargo xtask layout-test    # AArch64 with ECAM moved above 256 GiB (highmem=on): the driver test from the device tree and from ACPI
 cargo xtask idl    # generate Rust from the interface descriptions in interfaces/
 cargo xtask image  # just build target/superior.img

@@ -18,6 +18,7 @@ pub mod crypto;
 #[cfg(test)]
 pub mod cspace_model;
 pub mod elf;
+pub mod fdt;
 pub mod http;
 pub mod idl;
 pub mod image;
@@ -31,6 +32,7 @@ pub mod model;
 #[cfg(test)]
 pub mod sim;
 pub mod stage2;
+pub mod vdev;
 pub mod time;
 pub mod tls;
 pub mod untyped;
