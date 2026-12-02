@@ -914,15 +914,26 @@ const DISK_PACKAGES_AARCH64: &[DiskPackage] = &[
     ("v3.18/community", "firefox-esr-115.22.0-r0", "4e1c707614a1d18f3c8cf1ada877830f01799bfab97a0f46d8a01dcfabeb048b"),
 ];
 
+/// And on AArch64, a binary translator and an x86-64 program for it:
+/// QEMU's user-mode x86-64 emulator, built for AArch64 (static), and
+/// BusyBox built for x86-64 (static), each with its ISA.
+const TRANSLATOR_PACKAGES: [(&str, &str, &str, &str); 2] = [
+    ("v3.18/community", "qemu-x86_64-8.0.5-r0", "aarch64", "e4177ca76d406b4100a0bfaab0c83bf8660a2b6e94223f27f77e597b9245b683"),
+    ("v3.18/main", "busybox-static-1.36.1-r7", "x86_64", "37cfc28a48aef82f7bec59c99fba2eda68298e6d0be2a7b6ce0132cc4cc8244e"),
+];
+
 /// The disk packages for `arch`, each as (its request path, its bytes).
 fn disk_packages(arch: Arch) -> Result<Vec<(String, Vec<u8>)>, String> {
     let (isa, packages) = match arch {
         Arch::X86_64 => ("x86_64", DISK_PACKAGES_X86_64),
         Arch::Aarch64 => ("aarch64", DISK_PACKAGES_AARCH64),
     };
+    let translator: &[_] = if arch == Arch::Aarch64 { &TRANSLATOR_PACKAGES } else { &[] };
     packages
         .iter()
-        .map(|&(repo, package, sha256)| {
+        .map(|&(repo, package, sha256)| (repo, package, isa, sha256))
+        .chain(translator.iter().copied())
+        .map(|(repo, package, isa, sha256)| {
             let apk = alpine_apk(repo, package, sha256, isa)?;
             let bytes = std::fs::read(&apk).map_err(|e| format!("reading {}: {e}", apk.display()))?;
             Ok((format!("/apk/{package}.apk"), bytes))
@@ -1543,6 +1554,15 @@ fn linux_test(img: &Image) -> Result<(), String> {
         Some((reads, maps)) if reads > 0 && maps >= reads + 10240 => println!("== page cache: {reads} pages read, mapped {maps} times"),
         Some((reads, maps)) => return Err(format!("Linux personality test: the page cache read {reads} pages and mapped {maps}: fewer than 10240 mapped without a read")),
         None => return Err("Linux personality test: missing the page cache's counts".into()),
+    }
+    // On AArch64, x86-64 BusyBox run through QEMU's binary translator: it
+    // says its machine is x86-64, and its shell does arithmetic (the run's
+    // status counts towards the pass below).
+    let translated = ["linux: > x86_64", "linux: > x86-64 BusyBox, translated: 42"];
+    if img.arch == Arch::Aarch64 {
+        if let Err(step) = find_in_order(&out, &translated) {
+            return Err(format!("Linux personality test: missing (in order) {step:?}"));
+        }
     }
     for bad in ["[fail]", "could not", "panic", "[fault]", "not implemented", "killed"] {
         if out.contains(bad) {
