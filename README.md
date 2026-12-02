@@ -2372,9 +2372,39 @@ holds the rest):
   finds the redistributor and its timer, starts at EL1, unpacks the
   initramfs and runs `/init`, whose `echo` comes out through the tty, then
   powers off (some 27,000 exits, five seconds of guest time), and that
-  entered at EL1 the VMM is refused its guest space. Not yet: more than one
-  vCPU (PSCI `CPU_ON`, SGIs between them), input to the guest's console,
-  virtio devices (a disk, the network), and Android; VT-x on x86-64.
+  entered at EL1 the VMM is refused its guest space.
+- Virtual machines, two vCPUs, virtio, and an Android guest (Phase 3,
+  `user/vmm`, `superior_objects::vdev`, `boot/vmm-android.manifest`): a
+  guest now has two vCPUs. The second is started by the guest with PSCI
+  `CPU_ON`: the VMM makes another thread in the guest space, numbers it
+  (`ThreadRegisters` `REGS_VCPU_ID`, its MPIDR's affinity 0) and gives it
+  its own badged copy of the exit endpoint, so each exit says which vCPU
+  it is from. All of a machine's vCPUs share one counter offset, taken
+  when its guest space is made (with an offset per vCPU, Linux's two CPUs
+  disagreed about the time by hours and its timers never came due). The
+  emulated GIC has a redistributor per CPU, and an SGI written to
+  `ICC_SGI1R_EL1` is pended on each vCPU in its target list (or all but
+  the sender). Every guest page is also mapped into the VMM, for two
+  virtio-mmio devices (version 2, split virtqueues, `vdev::VirtioMmio`): a
+  block device on a third bundle file, `rootfs`, mapped writable into the
+  VMM, and a console. A one-page `guest` file tells the VMM which guest it
+  runs. `cargo xtask vmm-test aarch64` now boots Linux on both CPUs, to an
+  initramfs that loads Alpine's virtio-mmio, virtio-blk and romfs modules,
+  writes a sector past the root filesystem and reads it back (the VMM then
+  finds it on its disk), mounts the romfs xtask writes on `/dev/vda` and
+  switches to it, whose init speaks on `hvc0` and turns the machine off
+  (some 32,000 exits, 800 SGIs, 1,000 disk requests). Then it boots
+  Android 14's GKI kernel (6.1) with Android's generic ramdisk, both from
+  AOSP's arm64 emulator system image on Google's SDK repository: xtask
+  reads that zip's central directory by HTTP range and fetches only those
+  two members (14 MB of 705 MB), each pinned by its SHA-256. On two vCPUs,
+  Android's first-stage init starts, loads the image's virtio modules
+  (virtio-mmio finds the VMM's devices), finds no fstab (there is no
+  vendor ramdisk and no system image), and reboots, which ends the run.
+  Not yet: Android's second stage (it needs an fstab in the device tree, a
+  system image on a disk and dm-verity, or a vendor ramdisk), input to the
+  guest's consoles, a network device, more than one vCPU on the console's
+  interrupts (SPIs all go to vCPU 0), and VT-x on x86-64.
 - Interrupt and exception entries clear the direction flag. User code may be
   interrupted mid-way through a backward copy, with the flag set; the kernel's own
   copies need it clear, and without the `cld` they ran backwards, wrecking saved
@@ -2555,7 +2585,7 @@ cargo xtask console-shell-test  # type on QEMU's PS/2 keyboard; the screen conso
 cargo xtask uefi-test      # x86-64 booted by UEFI firmware (OVMF): the shell session and the driver test
 cargo xtask uefi-test aarch64  # AArch64 booted by UEFI firmware (edk2) through loader/, from its device tree and from ACPI: the shell session and the driver test
 cargo xtask el2-test       # AArch64 entered at EL2, from -kernel and from UEFI firmware: the shell session (and the driver test)
-cargo xtask vmm-test aarch64  # Linux in a guest at EL1 under the kernel's EL2, to its init (fetches Alpine's linux-virt the first time); at EL1 no guest space
+cargo xtask vmm-test aarch64  # Linux on 2 vCPUs in a guest under the kernel's EL2, its root filesystem on a virtio disk; then Android's GKI kernel to its first-stage init (fetches Alpine's linux-virt and two members of AOSP's emulator image the first time); at EL1 no guest space
 cargo xtask layout-test    # AArch64 with ECAM moved above 256 GiB (highmem=on): the driver test from the device tree and from ACPI
 cargo xtask idl    # generate Rust from the interface descriptions in interfaces/
 cargo xtask image  # just build target/superior.img

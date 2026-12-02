@@ -8,8 +8,12 @@ use crate::memory::{MapError, TablePool};
 #[derive(Clone, Copy)]
 pub struct VcpuState;
 
+pub fn epoch() -> u64 {
+    0
+}
+
 impl VcpuState {
-    pub fn reset(_sp: u64) -> VcpuState {
+    pub fn reset(_sp: u64, _epoch: u64) -> VcpuState {
         VcpuState
     }
 
@@ -18,6 +22,10 @@ impl VcpuState {
     }
 
     pub fn taken(&mut self) {}
+
+    pub fn set_id(&mut self, _id: u64) -> bool {
+        false
+    }
 }
 
 #[allow(dead_code)]

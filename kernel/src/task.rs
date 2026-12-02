@@ -161,6 +161,9 @@ struct VSpace {
     /// A guest space (`ObjectType::GuestSpace`): stage-2 tables, a
     /// virtual machine's guest-physical memory. Its threads are vCPUs.
     guest: bool,
+    /// For a guest space, the physical count its vCPUs' virtual counters
+    /// start from (one machine, one time for all its CPUs).
+    epoch: u64,
 }
 
 /// An I/O address space: its memory (header page, top-level table, then
@@ -549,6 +552,7 @@ pub fn spawn_process_with(
         pool,
         object: false,
         guest: false,
+        epoch: 0,
     });
     k.frames[t] = UserFrame::new_thread(entry, stack_top, arg);
     k.spaces[t] = Some(id as u16);
@@ -1095,7 +1099,7 @@ fn raise_fault(k: &mut Kernel, cur: Tid, kind: FaultKind, addr: u64, pc: u64, co
 fn thread_registers(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
     use superior_objects::abi::{
         REGS_BARRIER, REGS_FOREIGN, REGS_FORK_FROM, REGS_FP_GET, REGS_FP_SET, REGS_GET, REGS_SET, REGS_SET_TLS,
-        REGS_IRQ, REGS_SYSCALL, REGS_SYSCALL_MORE, REGS_TLS,
+        REGS_IRQ, REGS_SYSCALL, REGS_VCPU_ID, REGS_SYSCALL_MORE, REGS_TLS,
     };
     let t = thread_cap(k, cur, f.a0)? as usize;
     let r = k.frames[t].foreign_syscall();
@@ -1163,6 +1167,12 @@ fn thread_registers(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
         REGS_BARRIER => {
             if let Some(space) = space_of(k, t as Tid) {
                 smp::shootdown(space.root_pa(), false);
+            }
+            [0; 4]
+        }
+        REGS_VCPU_ID => {
+            if !k.vcpu[t].as_mut().is_some_and(|v| v.set_id(f.a2)) {
+                return Err(Error::InvalidArgument.code());
             }
             [0; 4]
         }
@@ -2504,10 +2514,10 @@ fn thread_set_vspace(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
     k.spaces[t as usize] = Some(id);
     // In a guest space it is a vCPU, from reset; out of one, a user
     // thread again, whose frame never returns to anything but user mode.
-    let guest = k.vspaces[id as usize].is_some_and(|v| v.guest);
+    let guest = k.vspaces[id as usize].as_ref().filter(|v| v.guest).map(|v| v.epoch);
     let i = t as usize;
-    if guest {
-        k.vcpu[i] = Some(arch::hyp::VcpuState::reset(0));
+    if let Some(epoch) = guest {
+        k.vcpu[i] = Some(arch::hyp::VcpuState::reset(0, epoch));
         k.frames[i] = arch::hyp::entry_frame(k.frames[i].pc(), 0);
     } else if k.vcpu[i].take().is_some() {
         k.frames[i] = UserFrame::ZERO;
@@ -2775,7 +2785,8 @@ fn thread_configure(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
     disown(k, t);
     if guest {
         k.frames[i] = arch::hyp::entry_frame(entry, f.a3);
-        k.vcpu[i] = Some(arch::hyp::VcpuState::reset(stack_top));
+        let epoch = k.spaces[i].and_then(|id| k.vspaces[id as usize].as_ref()).map_or(0, |v| v.epoch);
+        k.vcpu[i] = Some(arch::hyp::VcpuState::reset(stack_top, epoch));
     } else {
         k.frames[i] = UserFrame::new_thread(entry, stack_top, f.a3);
         k.vcpu[i] = None;
@@ -3072,6 +3083,7 @@ fn retype(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
                 },
                 object: true,
                 guest: false,
+                epoch: 0,
             });
             Capability::new(
                 Object::AddressSpace { id: id as u32 },
@@ -3090,6 +3102,7 @@ fn retype(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
                 },
                 object: true,
                 guest: true,
+                epoch: arch::hyp::epoch(),
             });
             Capability::new(
                 Object::AddressSpace { id: id as u32 },

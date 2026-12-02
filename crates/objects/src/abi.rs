@@ -619,6 +619,9 @@ pub const REGS_BARRIER: u64 = 10;
 /// vCPU asleep in its guest's `wfi` wakes; one running is made to exit
 /// and enter again.
 pub const REGS_IRQ: u64 = 11;
+/// Makes a vCPU CPU `rdx` (below 256) of its machine: the affinity its
+/// guest reads in MPIDR_EL1 (`ThreadConfigure` makes it CPU 0 again).
+pub const REGS_VCPU_ID: u64 = 12;
 
 /// [`Syscall::FrameMapInto`] flags.
 pub const MAP_WRITE: u64 = 1;

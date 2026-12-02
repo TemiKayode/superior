@@ -779,16 +779,58 @@ const VMM_LINUX: (&str, &str, &str) =
     ("v3.18/main", "linux-virt-6.1.175-r0", "c4d1211237c65d9504c8c57223caf76abb23ae0c49de47bea0371f5d6b6b3265");
 const VMM_BUSYBOX: (&str, &str, &str) =
     ("v3.18/main", "busybox-static-1.36.1-r7", "180af566b2276ac663860cca81c76df3d8d4e3ad428a1f71fb167267c3370466");
-/// What the initramfs's init says (the VMM looks for it), before it turns
-/// the machine off.
+/// The kernel modules the initramfs loads, in order (none needs another
+/// that is not built in): virtio-mmio's transport, virtio-blk, romfs.
+const VMM_MODULES: [(&str, &str); 3] = [
+    ("virtio_mmio", "drivers/virtio/virtio_mmio"),
+    ("virtio_blk", "drivers/block/virtio_blk"),
+    ("romfs", "fs/romfs/romfs"),
+];
+/// Free sectors on the VMM's disk past the root filesystem: the
+/// initramfs's init writes one of them and reads it back.
+const VMM_DISK_SPARE: usize = 64 << 10;
+/// What the VMM's guest writes there (the VMM looks for it on the disk).
+const VMM_DISK_MARK: &str = "superior-vmm-disk-check";
+
+/// The initramfs's init: mounts devtmpfs, loads the virtio drivers, waits
+/// for the disk and the virtio console, writes a sector past the root
+/// filesystem and reads it back, mounts the root filesystem (romfs) from
+/// the disk and switches to it. `{SEEK}` is the sector.
 const VMM_INIT: &str = "#!/bin/busybox sh\n\
-echo \"superior-vmm-init: hello from Linux's init, pid $$\"\n\
-exec /bin/busybox poweroff -f\n";
+b=/bin/busybox\n\
+$b mount -t proc proc /proc\n\
+$b mount -t sysfs sys /sys\n\
+$b mount -t devtmpfs dev /dev\n\
+echo \"superior-vmm-init: pid $$, $($b nproc) CPUs online; loading the virtio drivers\"\n\
+for m in virtio_mmio virtio_blk romfs; do $b insmod /lib/$m.ko || echo \"superior-vmm-init: insmod $m failed\"; done\n\
+i=0\n\
+while [ ! -b /dev/vda -o ! -c /dev/hvc0 ] && [ $i -lt 20 ]; do $b sleep 1; i=$((i+1)); done\n\
+echo \"superior-vmm-init: $($b cat /sys/block/vda/size) sectors on /dev/vda\" > /dev/hvc0\n\
+echo {MARK} | $b dd of=/dev/vda bs=512 seek={SEEK} conv=notrunc,fsync 2>/dev/null\n\
+$b sync\n\
+echo 3 > /proc/sys/vm/drop_caches\n\
+echo \"superior-vmm-init: read back $($b dd if=/dev/vda bs=512 skip={SEEK} count=1 2>/dev/null | $b head -c {MARKLEN})\" > /dev/hvc0\n\
+$b mount -t romfs -o ro /dev/vda /newroot || echo \"superior-vmm-init: no root filesystem on /dev/vda\"\n\
+$b umount /proc /sys\n\
+$b mount --move /dev /newroot/dev\n\
+exec $b switch_root /newroot /init\n";
+
+/// The root filesystem's init: says hello on the virtio console (the VMM
+/// looks for it), says what / is, and turns the machine off.
+const VMM_ROOTFS_INIT: &str = "#!/bin/busybox sh\n\
+b=/bin/busybox\n\
+$b mount -t proc proc /proc\n\
+echo \"superior-vmm-rootfs: hello from the root filesystem on the virtio disk\" > /dev/hvc0\n\
+echo \"superior-vmm-rootfs: $($b grep ' / ' /proc/mounts), $($b nproc) CPUs online\" > /dev/hvc0\n\
+exec $b poweroff -f\n";
 
 /// The VMM's guest files: `linux-image`, the kernel's arm64 Image
-/// (Alpine ships it gzipped; inflated once, kept beside the package), and
-/// `initramfs`, a cpio archive (newc) of `/init`, BusyBox and the console.
-fn vmm_guest_files() -> Result<Vec<(String, Vec<u8>)>, String> {
+/// (Alpine ships it gzipped; inflated once, kept beside the package);
+/// `initramfs`, a cpio archive (newc) of `/init`, BusyBox, the console
+/// and the virtio modules; and `rootfs`, the disk: a romfs of BusyBox and
+/// its own `/init`, then [`VMM_DISK_SPARE`] free bytes. With the disk's
+/// size in sectors.
+fn vmm_guest_files() -> Result<(Vec<(String, Vec<u8>)>, usize), String> {
     let isa = "aarch64";
     let dir = root().join("target/linux/alpine").join(isa);
     let (repo, package, sha256) = VMM_LINUX;
@@ -807,6 +849,17 @@ fn vmm_guest_files() -> Result<Vec<(String, Vec<u8>)>, String> {
         std::fs::write(&image, raw).map_err(|e| format!("writing {}: {e}", image.display()))?;
     }
     let kernel = std::fs::read(&image).map_err(|e| format!("reading {}: {e}", image.display()))?;
+    let release = "6.1.175-0-virt";
+    let mut modules = Vec::new();
+    for (name, path) in VMM_MODULES {
+        let member = format!("lib/modules/{release}/kernel/{path}.ko.gz");
+        let file = to.join(&member);
+        if !file.exists() {
+            run(Command::new("tar").arg("-xzf").arg(&apk).arg("-C").arg(&to).arg(&member))?;
+        }
+        let gz = std::fs::read(&file).map_err(|e| format!("reading {member}: {e}"))?;
+        modules.push((name, gunzip(&gz).map_err(|e| format!("{member}: {e}"))?));
+    }
 
     let (repo, package, sha256) = VMM_BUSYBOX;
     let apk = alpine_apk(repo, package, sha256, isa)?;
@@ -815,14 +868,227 @@ fn vmm_guest_files() -> Result<Vec<(String, Vec<u8>)>, String> {
     run(Command::new("tar").arg("-xzf").arg(&apk).arg("-C").arg(&to).arg("bin/busybox.static"))?;
     let busybox = std::fs::read(to.join("bin/busybox.static")).map_err(|e| format!("reading {package}'s busybox: {e}"))?;
 
+    // The disk: the root filesystem, then free sectors, a whole number of
+    // pages (the VMM's disk is the file's pages).
+    let mut disk = romfs(
+        "superior-vmm",
+        vec![
+            Rom::Dir("bin", vec![Rom::File("busybox", &busybox, true)]),
+            Rom::Dir("dev", vec![]),
+            Rom::Dir("proc", vec![]),
+            Rom::File("init", VMM_ROOTFS_INIT.as_bytes(), true),
+        ],
+    );
+    let seek = disk.len() / 512 + 8;
+    disk.resize((disk.len() + VMM_DISK_SPARE).next_multiple_of(4096), 0);
+
+    let init = VMM_INIT
+        .replace("{SEEK}", &seek.to_string())
+        .replace("{MARKLEN}", &VMM_DISK_MARK.len().to_string())
+        .replace("{MARK}", VMM_DISK_MARK);
     let mut cpio = Vec::new();
-    cpio_entry(&mut cpio, 1, "dev", 0o040755, (0, 0), &[]);
-    cpio_entry(&mut cpio, 2, "dev/console", 0o020600, (5, 1), &[]);
-    cpio_entry(&mut cpio, 3, "bin", 0o040755, (0, 0), &[]);
-    cpio_entry(&mut cpio, 4, "bin/busybox", 0o100755, (0, 0), &busybox);
-    cpio_entry(&mut cpio, 5, "init", 0o100755, (0, 0), VMM_INIT.as_bytes());
-    cpio_entry(&mut cpio, 6, "TRAILER!!!", 0, (0, 0), &[]);
-    Ok(vec![("linux-image".to_string(), kernel), ("initramfs".to_string(), cpio)])
+    let mut ino = 0;
+    let mut entry = |cpio: &mut Vec<u8>, name: &str, mode: u32, rdev: (u32, u32), data: &[u8]| {
+        ino += 1;
+        cpio_entry(cpio, ino, name, mode, rdev, data);
+    };
+    for d in ["dev", "proc", "sys", "newroot", "bin", "lib"] {
+        entry(&mut cpio, d, 0o040755, (0, 0), &[]);
+    }
+    entry(&mut cpio, "dev/console", 0o020600, (5, 1), &[]);
+    entry(&mut cpio, "bin/busybox", 0o100755, (0, 0), &busybox);
+    for (name, ko) in &modules {
+        entry(&mut cpio, &format!("lib/{name}.ko"), 0o100644, (0, 0), ko);
+    }
+    entry(&mut cpio, "init", 0o100755, (0, 0), init.as_bytes());
+    entry(&mut cpio, "TRAILER!!!", 0, (0, 0), &[]);
+    let sectors = disk.len() / 512;
+    Ok((
+        vec![
+            ("linux-image".to_string(), kernel),
+            ("initramfs".to_string(), cpio),
+            ("rootfs".to_string(), disk),
+            ("guest".to_string(), b"linux\n".to_vec()),
+        ],
+        sectors,
+    ))
+}
+
+/// A file or directory of a romfs image.
+enum Rom<'a> {
+    /// Its name, contents, and whether it is executable.
+    File(&'a str, &'a [u8], bool),
+    Dir(&'a str, Vec<Rom<'a>>),
+}
+
+/// A romfs image (Linux's `fs/romfs`): the superblock (`-rom1fs-`, size,
+/// checksum, volume name), then the root directory's header, each
+/// directory's entries a list linked by their headers' `next`, everything
+/// 16-byte aligned and big-endian; padded to 1 KiB.
+fn romfs(volume: &str, root: Vec<Rom>) -> Vec<u8> {
+    let mut out = b"-rom1fs-".to_vec();
+    out.extend_from_slice(&[0; 8]);
+    rom_name(&mut out, volume);
+    rom_node(&mut out, &Rom::Dir(".", root));
+    out.resize(out.len().next_multiple_of(1024), 0);
+    let size = out.len() as u32;
+    out[8..12].copy_from_slice(&size.to_be_bytes());
+    // The first 512 bytes sum to 0.
+    let sum = rom_sum(&out[..512.min(out.len())]);
+    out[12..16].copy_from_slice(&0u32.wrapping_sub(sum).to_be_bytes());
+    out
+}
+
+/// A name, NUL-terminated, padded to 16 bytes.
+fn rom_name(out: &mut Vec<u8>, name: &str) {
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+    out.resize(out.len().next_multiple_of(16), 0);
+}
+
+fn rom_sum(b: &[u8]) -> u32 {
+    b.chunks(4).fold(0u32, |s, c| s.wrapping_add(u32::from_be_bytes(c.try_into().unwrap())))
+}
+
+/// Writes a file's or directory's header, name and contents (a
+/// directory's: its entries, linked): where its header is.
+fn rom_node(out: &mut Vec<u8>, node: &Rom) -> usize {
+    const DIR: u32 = 1;
+    const FILE: u32 = 2;
+    const EXEC: u32 = 8;
+    let at = out.len();
+    out.extend_from_slice(&[0; 16]);
+    let (kind, spec, size) = match node {
+        Rom::File(name, data, exec) => {
+            rom_name(out, name);
+            out.extend_from_slice(data);
+            out.resize(out.len().next_multiple_of(16), 0);
+            (FILE | if *exec { EXEC } else { 0 }, 0, data.len() as u32)
+        }
+        Rom::Dir(name, entries) => {
+            rom_name(out, name);
+            let first = if entries.is_empty() { 0 } else { out.len() as u32 };
+            let mut prev: Option<usize> = None;
+            for e in entries {
+                let h = rom_node(out, e);
+                if let Some(p) = prev {
+                    let next = u32::from_be_bytes(out[p..p + 4].try_into().unwrap()) | h as u32;
+                    out[p..p + 4].copy_from_slice(&next.to_be_bytes());
+                    rom_checksum(out, p);
+                }
+                prev = Some(h);
+            }
+            (DIR | EXEC, first, 0)
+        }
+    };
+    out[at..at + 4].copy_from_slice(&kind.to_be_bytes());
+    out[at + 4..at + 8].copy_from_slice(&spec.to_be_bytes());
+    out[at + 8..at + 12].copy_from_slice(&size.to_be_bytes());
+    rom_checksum(out, at);
+    at
+}
+
+/// Sets the checksum of the header at `at`: its 16 bytes and its padded
+/// name sum to 0.
+fn rom_checksum(out: &mut [u8], at: usize) {
+    let name = out[at + 16..].iter().position(|&b| b == 0).unwrap_or(0);
+    let end = at + 16 + (name + 1).next_multiple_of(16);
+    out[at + 12..at + 16].copy_from_slice(&[0; 4]);
+    let sum = rom_sum(&out[at..end]);
+    out[at + 12..at + 16].copy_from_slice(&0u32.wrapping_sub(sum).to_be_bytes());
+}
+
+/// The VMM's Android guest (`boot/vmm-android.manifest`): AOSP's arm64
+/// emulator system image for Android 14 (API 34, revision 4) from Google's
+/// SDK repository, whose index gives the zip's SHA-1 as
+/// d9f2011131919abe952814e041f16f317242c3fa. Of its 705 MB only two
+/// members are fetched, by HTTP range: the kernel (GKI 6.1, gzipped) and
+/// the generic ramdisk (LZ4), each pinned by its SHA-256.
+const VMM_ANDROID_ZIP: &str = "https://dl.google.com/android/repository/sys-img/android/arm64-v8a-34_r04.zip";
+const VMM_ANDROID_MEMBERS: [(&str, &str); 2] = [
+    ("arm64-v8a/kernel-ranchu", "4076bd230e0832e23837e62c1fb03daf5eb4fd5aac731818320c26fa1bf8b2e5"),
+    ("arm64-v8a/ramdisk.img", "91d2259c141607b5fda903afa4d0a6912389753f40e24015aed74db19fd6bd6c"),
+];
+
+/// Bytes `range` (curl's `-r`: `a-b`, or `-n` for the last n) of `url`.
+fn http_range(url: &str, range: &str, scratch: &Path) -> Result<Vec<u8>, String> {
+    run(Command::new("curl").args(["-sSfL", "-r", range, "-o"]).arg(scratch).arg(url))?;
+    let bytes = std::fs::read(scratch).map_err(|e| format!("reading {}: {e}", scratch.display()))?;
+    let _ = std::fs::remove_file(scratch);
+    Ok(bytes)
+}
+
+/// The members `names` of the zip at `url`, read by range from its central
+/// directory and inflated, each checked against its SHA-256; kept in `dir`
+/// once fetched.
+fn zip_members(url: &str, members: &[(&str, &str)], dir: &Path) -> Result<Vec<Vec<u8>>, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let sha = |b: &[u8]| -> String { superior_objects::crypto::sha2::sha256(b).iter().map(|b| format!("{b:02x}")).collect() };
+    let cached: Vec<Option<Vec<u8>>> = members
+        .iter()
+        .map(|(name, sha256)| {
+            let file = dir.join(name.rsplit('/').next().unwrap_or(name));
+            std::fs::read(file).ok().filter(|b| sha(b) == *sha256)
+        })
+        .collect();
+    if cached.iter().all(Option::is_some) {
+        return Ok(cached.into_iter().flatten().collect());
+    }
+    println!("== fetching {} member(s) of {url} by range", members.len());
+    let scratch = dir.join("range.part");
+    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]) as usize;
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let tail = http_range(url, "-65536", &scratch)?;
+    let end = tail.windows(4).rposition(|w| w == b"PK\x05\x06").ok_or("no end of central directory in the zip")?;
+    let (cd_size, cd_off) = (u32_at(&tail, end + 12), u32_at(&tail, end + 16));
+    let cd = http_range(url, &format!("{cd_off}-{}", cd_off + cd_size - 1), &scratch)?;
+    let mut out = Vec::new();
+    for (name, sha256) in members {
+        let mut at = 0;
+        let found = loop {
+            if at + 46 > cd.len() || cd[at..at + 4] != *b"PK\x01\x02" {
+                break None;
+            }
+            let (nlen, xlen, clen) = (u16_at(&cd, at + 28), u16_at(&cd, at + 30), u16_at(&cd, at + 32));
+            if &cd[at + 46..at + 46 + nlen] == name.as_bytes() {
+                break Some((u16_at(&cd, at + 10), u32_at(&cd, at + 20), u32_at(&cd, at + 42)));
+            }
+            at += 46 + nlen + xlen + clen;
+        };
+        let (method, csize, local) = found.ok_or(format!("{name} is not in {url}"))?;
+        let header = http_range(url, &format!("{local}-{}", local + 29), &scratch)?;
+        let data_at = local + 30 + u16_at(&header, 26) + u16_at(&header, 28);
+        let raw = http_range(url, &format!("{data_at}-{}", data_at + csize - 1), &scratch)?;
+        let data = match method {
+            0 => raw,
+            8 => inflate(&raw).map_err(|e| format!("{name}: {e}"))?,
+            m => return Err(format!("{name}: zip method {m}")),
+        };
+        if sha(&data) != *sha256 {
+            return Err(format!("{name} from {url} is not the one pinned (SHA-256 {})", sha(&data)));
+        }
+        std::fs::write(dir.join(name.rsplit('/').next().unwrap_or(name)), &data).map_err(|e| e.to_string())?;
+        out.push(data);
+    }
+    Ok(out)
+}
+
+/// The VMM's Android guest files: `linux-image`, Android's GKI kernel as
+/// an arm64 Image (inflated); `initramfs`, the generic ramdisk as it is
+/// (LZ4, which the kernel unpacks); and `guest`, saying it is Android.
+fn vmm_android_files() -> Result<Vec<(String, Vec<u8>)>, String> {
+    let dir = root().join("target/android/arm64-v8a-34_r04");
+    let mut members = zip_members(VMM_ANDROID_ZIP, &VMM_ANDROID_MEMBERS, &dir)?.into_iter();
+    let (kernel, ramdisk) = (members.next().unwrap(), members.next().unwrap());
+    let image = gunzip(&kernel).map_err(|e| format!("Android's kernel: {e}"))?;
+    if image.get(56..60) != Some(b"ARM\x64") {
+        return Err("Android's kernel is not an arm64 Image".into());
+    }
+    Ok(vec![
+        ("linux-image".to_string(), image),
+        ("initramfs".to_string(), ramdisk),
+        ("guest".to_string(), b"android\n".to_vec()),
+    ])
 }
 
 /// One file of a cpio archive in the "newc" format Linux's initramfs
@@ -2475,7 +2741,7 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
             }
             lde_objects(arch, driver)?;
         }
-        if name == "vmm" && manifest != "vmm" {
+        if name == "vmm" && !manifest.starts_with("vmm") {
             continue;
         }
         let path = user_program(package, arch)?;
@@ -2484,7 +2750,11 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
     }
     // The VMM's guest: Linux's Image and its initramfs.
     if manifest == "vmm" {
-        files.extend(vmm_guest_files()?);
+        files.extend(vmm_guest_files()?.0);
+    }
+    // Or its Android guest: Android's kernel and generic ramdisk.
+    if manifest == "vmm-android" {
+        files.extend(vmm_android_files()?);
     }
     // The Linux programs the personality runs (`file` in its manifest).
     if manifest.starts_with("linux") {
@@ -2781,7 +3051,7 @@ fn image_sealed(
         firmware: None,
         // The Linux personality's: 128 MiB of its own (its files) and a
         // big program's memory from the rest of RAM.
-        memory: if matches!(manifest, "linux" | "linux-verify" | "vmm") { "1G" } else { "512M" },
+        memory: if matches!(manifest, "linux" | "linux-verify" | "vmm" | "vmm-android") { "1G" } else { "512M" },
     })
 }
 
@@ -9162,30 +9432,43 @@ fn vmm_test(arch: Arch) -> Result<(), String> {
     }
     let mut img = image_with(false, Arch::Aarch64, "vmm")?;
     img.el2 = true;
+    let disk_line = format!("vmm: guest hvc0: superior-vmm-init: {} sectors on /dev/vda", vmm_guest_files()?.1);
     println!("== VMM test at EL2 on {}", img.path.display());
-    let out = run_to_exit(&img, Duration::from_secs(600))?;
+    // The whole log is kept, passed or not.
+    let (code, out) = run_capture(&img, Duration::from_secs(300), |_| {})?;
     let log = root().join("target/vmm-test-aarch64.log");
     std::fs::write(&log, &out).map_err(|e| format!("writing {}: {e}", log.display()))?;
+    if code != Some(QEMU_PASS) {
+        return Err(format!("QEMU did not exit with the pass code (exit {code:?}); see {}", log.display()));
+    }
     let steps = [
             "[ok] entered at EL2: set EL1 up, with nothing trapped, and stepped down to it",
             "[ok] EL2 kept for guests: stage 2 for 39-bit guest-physical addresses, EL2's timer at interrupt 26",
             "[cm] started vmm (boot)",
-            "vmm: guest space with 128 MiB of RAM at 0x40000000: Linux's Image (",
-            "vmm: vCPU started at EL1, pc 0x40000000, x0 0x47e00000 (the device tree); its exits come here",
-            // The guest's console, each line after its printk timestamp.
+            "vmm: Linux guest space with 128 MiB of RAM at 0x40000000: its kernel's Image (",
+            "vmm: vCPU 0 of 2 started at EL1, pc 0x40000000, x0 0x47e00000 (the device tree); its exits come here",
+            // The guest's consoles, each kernel line after its printk
+            // timestamp.
             "] Booting Linux on physical CPU 0x0000000000",
             "] Linux version 6.1.175-0-virt",
             "] Kernel command line: console=ttyAMA0 earlycon=pl011,0x9000000 panic=-1",
             "] GICv3: CPU0: found redistributor 0 region 0:0x00000000080a0000",
             "] arch_timer: cp15 timer(s) running at 62.50MHz (virt).",
+            "vmm: vCPU 0 started vCPU 1 (PSCI CPU_ON) at pc 0x",
+            "] GICv3: CPU1: found redistributor 1 region 0:0x00000000080c0000",
+            "] CPU1: Booted secondary processor 0x0000000001",
+            "] smp: Brought up 1 node, 2 CPUs",
             "] CPU: All CPU(s) started at EL1",
             "] 9000000.pl011: ttyAMA0 at MMIO 0x9000000",
-            "] Unpacking initramfs...",
             "] Run /init as init process",
-            "vmm: guest: superior-vmm-init: hello from Linux's init, pid 1",
+            "vmm: guest ttyAMA0: superior-vmm-init: pid 1, 2 CPUs online; loading the virtio drivers",
+            &disk_line,
+            "vmm: guest hvc0: superior-vmm-init: read back superior-vmm-disk-check",
+            "vmm: guest hvc0: superior-vmm-rootfs: hello from the root filesystem on the virtio disk",
+            "vmm: guest hvc0: superior-vmm-rootfs: /dev/vda / romfs ro",
             "] reboot: Power down",
             "vmm: Linux turned the machine off (PSCI SYSTEM_OFF) after ",
-            "[pass] vmm: Linux ran in a guest to its init, which printed through the emulated PL011 and turned the machine off",
+            "[pass] vmm: Linux ran in a guest on 2 vCPUs, mounted its root filesystem from the virtio disk, and its init spoke on the virtio console and turned the machine off",
     ];
     if let Err(step) = find_in_order(&out, &steps) {
         return Err(format!("VMM test: missing (in order) {step:?}"));
@@ -9193,7 +9476,7 @@ fn vmm_test(arch: Arch) -> Result<(), String> {
     // The guest's console is Linux's to fill (its command line says
     // `panic=-1`): the usual words are looked for in the rest, and only a
     // panic of its own in the guest's.
-    let (guest, host): (Vec<&str>, Vec<&str>) = out.lines().partition(|l| l.contains("vmm: guest: "));
+    let (guest, host): (Vec<&str>, Vec<&str>) = out.lines().partition(|l| l.contains("vmm: guest "));
     for bad in ["[fail]", "could not", "panic", "check FAILED", "[fault]", "touched", "does not handle"] {
         if host.iter().any(|l| l.contains(bad)) {
             return Err(format!("VMM test: log contains {bad:?}"));
@@ -9202,6 +9485,7 @@ fn vmm_test(arch: Arch) -> Result<(), String> {
     if guest.iter().any(|l| l.contains("Kernel panic")) {
         return Err("VMM test: Linux panicked".into());
     }
+    vmm_android_test()?;
     img.el2 = false;
     println!("== VMM test at EL1 (no EL2: no guests) on {}", img.path.display());
     let (_, out) = run_capture(&img, Duration::from_secs(60), |_| {})?;
@@ -9209,6 +9493,56 @@ fn vmm_test(arch: Arch) -> Result<(), String> {
         return Err("VMM test: entered at EL1, the VMM was not refused its guest space".into());
     }
     println!("== VMM test passed (aarch64)");
+    Ok(())
+}
+
+/// The VMM's Android guest: Android 14's GKI kernel on two vCPUs, from
+/// its generic ramdisk to the first-stage init's first line. With no
+/// vendor ramdisk (no fstab, no modules), init then finds nothing to mount
+/// and reboots, which ends the run.
+fn vmm_android_test() -> Result<(), String> {
+    let mut img = image_with(false, Arch::Aarch64, "vmm-android")?;
+    img.el2 = true;
+    println!("== VMM test with an Android guest on {}", img.path.display());
+    // The whole log is kept, passed or not.
+    let (code, out) = run_capture(&img, Duration::from_secs(300), |_| {})?;
+    let log = root().join("target/vmm-android-test-aarch64.log");
+    std::fs::write(&log, &out).map_err(|e| format!("writing {}: {e}", log.display()))?;
+    if code != Some(QEMU_PASS) {
+        return Err(format!("QEMU did not exit with the pass code (exit {code:?}); see {}", log.display()));
+    }
+    let steps = [
+        "[cm] started vmm (boot)",
+        "vmm: Android guest space with 128 MiB of RAM at 0x40000000: its kernel's Image (",
+        "vmm: vCPU 0 of 2 started at EL1, pc 0x40000000, x0 0x47e00000 (the device tree); its exits come here",
+        "] Booting Linux on physical CPU 0x0000000000",
+        "] Linux version 6.1.23-android14-4-00257-g7e35917775b8-ab9964412",
+        "vmm: vCPU 0 started vCPU 1 (PSCI CPU_ON) at pc 0x",
+        "] CPU1: Booted secondary processor 0x0000000001",
+        "] Run /init as init process",
+        "] init: init first stage started!",
+        // The emulator's modules in the generic ramdisk: virtio-mmio's
+        // transport finds the VMM's devices (an empty disk here).
+        "] init: Loading module /lib/modules/virtio_mmio.ko",
+        "] virtio_blk virtio0: [vda] 0 512-byte logical blocks",
+        // No vendor ramdisk: no fstab, so nothing to mount.
+        "] init: Failed to mount required partitions early ...",
+        "] reboot: Restarting system with command 'bootloader'",
+        "vmm: Android's kernel reset the machine (PSCI) after ",
+        "[pass] vmm: Android's kernel ran in a guest on 2 vCPUs, and its first-stage init started from the generic ramdisk",
+    ];
+    if let Err(step) = find_in_order(&out, &steps) {
+        return Err(format!("VMM test (Android): missing (in order) {step:?}; see {}", log.display()));
+    }
+    let host = out.lines().filter(|l| !l.contains("vmm: guest "));
+    for l in host {
+        for bad in ["[fail]", "could not", "panic", "[fault]", "touched", "does not handle"] {
+            if l.contains(bad) {
+                return Err(format!("VMM test (Android): log contains {bad:?}"));
+            }
+        }
+    }
+    println!("== VMM test with an Android guest passed");
     Ok(())
 }
 

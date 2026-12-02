@@ -109,18 +109,24 @@ pub struct VcpuState {
     pending: u64,
 }
 
+/// Now, as a machine's epoch: its vCPUs' virtual counters count from it.
+pub fn epoch() -> u64 {
+    counter()
+}
+
 impl VcpuState {
     pub const ZERO: VcpuState = VcpuState { sys: [0; SYSREGS], vgic: [0; VGIC_REGS], cntvoff: 0, vmpidr: 0, pending: 0 };
 
     /// A CPU out of reset, as Linux's boot protocol wants it: the MMU and
     /// caches off (SCTLR_EL1's RES1 bits alone), `sp` its EL1 stack; its
-    /// counter at 0 now, CPU 0 of its machine (MPIDR affinity 0), its
-    /// virtual CPU interface on (ICH_HCR_EL2.En).
-    pub fn reset(sp: u64) -> VcpuState {
+    /// counter at 0 at `epoch` (its machine's, from [`epoch`]), CPU 0 of
+    /// its machine (MPIDR affinity 0), its virtual CPU interface on
+    /// (ICH_HCR_EL2.En).
+    pub fn reset(sp: u64, epoch: u64) -> VcpuState {
         let mut s = VcpuState::ZERO;
         s.sys[SCTLR] = 0x30d0_0800;
         s.sys[SP_EL1] = sp;
-        s.cntvoff = counter();
+        s.cntvoff = epoch;
         s.vmpidr = 1 << 31;
         s.vgic[ICH_HCR] = 1;
         s
@@ -133,6 +139,15 @@ impl VcpuState {
             return false;
         }
         self.pending |= 1 << id;
+        true
+    }
+
+    /// Makes it CPU `id` (below 256) of its machine: MPIDR affinity 0.
+    pub fn set_id(&mut self, id: u64) -> bool {
+        if id >= 256 {
+            return false;
+        }
+        self.vmpidr = 1 << 31 | id;
         true
     }
 
