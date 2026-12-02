@@ -483,6 +483,16 @@ pub enum FaultKind {
     /// leaves it to wait for the caller's next refill; `Stop` stops it,
     /// failing that caller with [`Error::PeerRestarted`].
     Timeout = 6,
+    /// A vCPU (a thread in a guest space, [`ObjectType::GuestSpace`]) left
+    /// its guest for something only its VMM can do: `msg[3]` = the
+    /// exception syndrome (`ESR_EL2` on AArch64; `stage2::ec` and
+    /// `stage2::mmio` decode it), `msg[2]` = the guest's program counter,
+    /// `msg[1]` = the guest-physical address an abort hit (an access to
+    /// nothing mapped: a device to emulate), else 0. `hvc` leaves the pc
+    /// past it, so `Retry` continues; for the rest [`FaultReply::Emulate`]
+    /// steps past the instruction. Read and set the guest's registers with
+    /// `ThreadRegisters` meanwhile.
+    GuestExit = 7,
 }
 
 impl FaultKind {
@@ -494,6 +504,7 @@ impl FaultKind {
             4 => FaultKind::DivideError,
             5 => FaultKind::ForeignSyscall,
             6 => FaultKind::Timeout,
+            7 => FaultKind::GuestExit,
             _ => return None,
         })
     }
@@ -510,6 +521,11 @@ pub enum FaultReply {
     ResumeAt = 1,
     /// Stop the thread. Any other value, or a failed reply, also stops it.
     Stop = 2,
+    /// For a vCPU's [`FaultKind::GuestExit`] only: continue past the
+    /// instruction that exited (the pc plus 4), with guest register
+    /// `msg[1]` (`x0` to `x30`; 31 or more for none) set to `msg[2]`: an
+    /// emulated device's answer to a load.
+    Emulate = 3,
 }
 
 /// The kernel's timer rate on every architecture.
@@ -630,6 +646,18 @@ pub enum ObjectType {
     /// no budget until configured ([`Syscall::SchedControlConfigure`]),
     /// and deleting its last capability leaves its threads with none.
     SchedContext = 8,
+    /// A guest-physical address space for a virtual machine (stage-2
+    /// tables on AArch64), sized like an address space, its tables out of
+    /// its memory the same way. Frames mapped into it (`FrameMapInto`, at
+    /// any page-aligned guest-physical address below `stage2::IPA_END`) are
+    /// the guest's RAM, and may be writable and executable at once; an
+    /// access anywhere else exits to the VMM. A thread put in one
+    /// (`ThreadSetVSpace`) is a vCPU: `ThreadConfigure` starts it at EL1
+    /// at its entry (with the MMU off, interrupts masked, `x0` = the
+    /// argument, the stack top its EL1 stack pointer), and each guest exit
+    /// is a [`FaultKind::GuestExit`] to its fault handler, the VMM. Only
+    /// where the kernel has EL2 (`IllegalOperation` elsewhere).
+    GuestSpace = 9,
 }
 
 impl ObjectType {
@@ -644,6 +672,7 @@ impl ObjectType {
             6 => ObjectType::AddressSpace,
             7 => ObjectType::IoSpace,
             8 => ObjectType::SchedContext,
+            9 => ObjectType::GuestSpace,
             _ => return None,
         })
     }
@@ -672,6 +701,10 @@ impl ObjectType {
                 Some(requested as u8)
             }
             ObjectType::IoSpace => None,
+            ObjectType::GuestSpace if requested >= VSPACE_MIN_BITS && requested <= VSPACE_MAX_BITS => {
+                Some(requested as u8)
+            }
+            ObjectType::GuestSpace => None,
             ObjectType::SchedContext => Some(8),
         }
     }

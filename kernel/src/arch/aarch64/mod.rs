@@ -20,6 +20,7 @@ mod acpi;
 pub mod exceptions;
 mod fdt;
 mod gic;
+pub mod hyp;
 #[path = "smmu.rs"]
 pub mod iommu;
 mod platform;
@@ -335,6 +336,7 @@ extern "C" fn ap_main(cpu: u64) -> ! {
     gic::init_cpu(cpu as usize);
     timer::init_cpu();
     gic::unmask(timer::intid());
+    hyp::init_cpu();
     smp::ONLINE.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     crate::task::start()
 }
@@ -488,6 +490,37 @@ core::arch::global_asm!(
     "    msr vpidr_el2, x9",
     "    mrs x9, mpidr_el1",
     "    msr vmpidr_el2, x9",
+    // What stays at EL2, for guests (`hyp`): its vectors, a small stack
+    // of this CPU's, and an identity map of the kernel's RAM with the MMU
+    // and caches on, as EL1 will see it; the walk for guests' stage 2.
+    "    adrp x9, hyp_vectors",
+    "    add x9, x9, :lo12:hyp_vectors",
+    "    msr vbar_el2, x9",
+    "    msr spsel, #1",
+    "    adrp x9, {hyp_stacks}",
+    "    add x9, x9, :lo12:{hyp_stacks}",
+    "    mrs x10, mpidr_el1",
+    "    and x10, x10, #0xff",
+    "    add x10, x10, #1",
+    "    add x9, x9, x10, lsl #{hyp_stack_shift}",
+    "    mov sp, x9",
+    "    ldr x9, ={mair}",
+    "    msr mair_el2, x9",
+    "    ldr x9, ={tcr_el2}",
+    "    msr tcr_el2, x9",
+    "    adrp x9, {hyp_l1}",
+    "    add x9, x9, :lo12:{hyp_l1}",
+    "    msr ttbr0_el2, x9",
+    "    ldr x9, ={vtcr}",
+    "    msr vtcr_el2, x9",
+    "    isb",
+    "    tlbi alle2",
+    "    tlbi alle1",
+    "    dsb ish",
+    "    isb",
+    "    ldr x9, ={sctlr_el2}",
+    "    msr sctlr_el2, x9",
+    "    isb",
     "    ldr x9, =0x30d00800", // SCTLR_EL1: its RES1 bits; MMU, caches off
     "    msr sctlr_el1, x9",
     "    mov x9, #0x3c5", // SPSR_EL2: EL1h, D, A, I and F masked
@@ -508,6 +541,12 @@ core::arch::global_asm!(
     offset = const vm::KERNEL_OFFSET,
     main = sym kernel_main,
     ap_main = sym ap_main,
+    hyp_stacks = sym hyp::HYP_STACKS,
+    hyp_stack_shift = const hyp::STACK_SHIFT,
+    hyp_l1 = sym hyp::HYP_L1,
+    tcr_el2 = const hyp::TCR_EL2,
+    sctlr_el2 = const hyp::SCTLR_EL2,
+    vtcr = const superior_objects::stage2::VTCR,
 );
 
 #[no_mangle]
@@ -538,6 +577,7 @@ extern "C" fn kernel_main(dtb: u64, from_el2: u64) -> ! {
     }
     crate::banner();
     exceptions::init();
+    hyp::init(from_el2 != 0);
     if from_el2 != 0 {
         kprintln!("[ok] entered at EL2: set EL1 up, with nothing trapped, and stepped down to it");
     }
@@ -616,6 +656,10 @@ extern "C" fn kernel_main(dtb: u64, from_el2: u64) -> ! {
     gic::init();
     let hz = timer::init();
     gic::unmask(timer::intid());
+    hyp::init_cpu();
+    if hyp::available() {
+        kprintln!("[ok] EL2 kept for guests: stage 2 for 39-bit guest-physical addresses, EL2's timer at interrupt {}", hyp::TIMER_PPI);
+    }
     kprintln!(
         "[ok] GICv3{}, generic timer: {} kHz counter, {} Hz tick",
         if gic::its_present() { " with ITS" } else { "" },

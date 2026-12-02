@@ -158,6 +158,9 @@ struct VSpace {
     /// Made by retype (so destroyed with its last capability), not by the
     /// kernel at boot.
     object: bool,
+    /// A guest space (`ObjectType::GuestSpace`): stage-2 tables, a
+    /// virtual machine's guest-physical memory. Its threads are vCPUs.
+    guest: bool,
 }
 
 /// An I/O address space: its memory (header page, top-level table, then
@@ -244,6 +247,9 @@ struct Kernel {
     fp: [arch::FpState; MAX_THREADS],
     /// The thread whose FPU registers each CPU holds, if any.
     fp_owner: [Option<Tid>; MAX_CPUS],
+    /// A vCPU's EL1 system registers (a thread in a guest space; its
+    /// general registers are its frame), while it is not running.
+    vcpu: [Option<arch::hyp::VcpuState>; MAX_THREADS],
     /// Thread table entries in use, by a boot thread or a Thread object.
     thread_used: [bool; MAX_THREADS],
     /// Made by retype (so destroyed with its last capability).
@@ -452,6 +458,7 @@ static KERNEL: Mutex<Kernel> = Mutex::new(Kernel {
     tls: [0; MAX_THREADS],
     fp: [arch::FpState::INITIAL; MAX_THREADS],
     fp_owner: [None; MAX_CPUS],
+    vcpu: [None; MAX_THREADS],
     thread_used: [false; MAX_THREADS],
     thread_object: [false; MAX_THREADS],
     sc_used: [false; MAX_THREADS],
@@ -541,6 +548,7 @@ pub fn spawn_process_with(
         root: space,
         pool,
         object: false,
+        guest: false,
     });
     k.frames[t] = UserFrame::new_thread(entry, stack_top, arg);
     k.spaces[t] = Some(id as u16);
@@ -726,7 +734,10 @@ fn save_running(k: &mut Kernel, frame: &UserFrame, syscall: bool) -> Option<Tid>
     if let Some(t) = t {
         k.frames[t as usize] = *frame;
         k.preempted[t as usize] = !syscall;
-        if let Some(tls) = arch::user_tls() {
+        if let Some(v) = k.vcpu[t as usize].as_mut() {
+            // Its system registers, as it left the guest.
+            arch::hyp::save(v);
+        } else if let Some(tls) = arch::user_tls() {
             k.tls[t as usize] = tls;
         }
         if k.fp_owner[me] == Some(t) {
@@ -978,6 +989,28 @@ pub fn handle_fault(frame: &mut UserFrame, kind: FaultKind, code: u64, addr: u64
     resume(guard, frame)
 }
 
+/// A vCPU left its guest (`arch::hyp`), whose registers `frame` holds:
+/// for an interrupt, which is taken now, it only lost the CPU; anything
+/// else becomes a [`FaultKind::GuestExit`] call to its fault handler, its
+/// VMM, whose reply resumes it (or stops it). Then the scheduler picks the
+/// next thread, which may be a vCPU again.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+pub fn handle_guest_exit(frame: &mut UserFrame, exit: arch::hyp::Exit) {
+    if let arch::hyp::Exit::Interrupt = exit {
+        arch::hyp::take_interrupt();
+    }
+    let mut guard = lock_kernel();
+    let k = &mut *guard;
+    let Some(cur) = save_running(k, frame, false) else {
+        resume(guard, frame);
+        return;
+    };
+    if let arch::hyp::Exit::Trap { esr, ipa } = exit {
+        raise_fault(k, cur, FaultKind::GuestExit, ipa, frame.pc(), esr);
+    }
+    resume(guard, frame);
+}
+
 /// A tick that emptied a budget lent to a thread with a timeout handler
 /// made it call that handler: from here on it is a fault like any other,
 /// resumed or stopped by the handler's reply. Its registers were saved
@@ -992,8 +1025,10 @@ fn note_timeout(k: &mut Kernel) {
 
 /// Whether a fault handler's reply `msg` stops the thread rather than
 /// resuming it (see [`apply_fault_reply`]).
-fn fault_reply_stops(msg: &[u64; 4]) -> bool {
-    !(msg[0] == FaultReply::Retry as u64 || (msg[0] == FaultReply::ResumeAt as u64 && vm::is_user(msg[1])))
+fn fault_reply_stops(msg: &[u64; 4], vcpu: bool) -> bool {
+    !(msg[0] == FaultReply::Retry as u64
+        || (msg[0] == FaultReply::ResumeAt as u64 && (vcpu || vm::is_user(msg[1])))
+        || (msg[0] == FaultReply::Emulate as u64 && vcpu))
 }
 
 /// After a reply to `to`: if `to` waits in a fault and the reply says
@@ -1002,7 +1037,7 @@ fn fault_reply_stops(msg: &[u64; 4]) -> bool {
 /// budget, and that caller learns it has to retry only once it stops.
 fn stop_if_told(k: &mut Kernel, to: Option<Tid>, msg: &[u64; 4]) {
     let Some(t) = to else { return };
-    if !k.in_fault[t as usize] || k.ipc.thread(t).status != 0 || !fault_reply_stops(msg) {
+    if !k.in_fault[t as usize] || k.ipc.thread(t).status != 0 || !fault_reply_stops(msg, k.vcpu[t as usize].is_some()) {
         return;
     }
     // Woken by this reply, it is not running anywhere yet.
@@ -1066,9 +1101,14 @@ fn thread_registers(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
                 return Err(Error::IllegalOperation.code());
             }
             let mut frame = k.frames[t];
+            // A vCPU's pc and stack pointer are the guest's own: any value.
+            fn any(_: u64) -> bool {
+                true
+            }
+            let allowed: fn(u64) -> bool = if k.vcpu[t].is_some() { any } else { vm::is_user };
             for (n, v) in [(0, f.a3), (1, f.a4)] {
                 if let Some(i) = f.a2.checked_add(n) {
-                    if !frame.set_linux_reg(i, v, vm::is_user) {
+                    if !frame.set_linux_reg(i, v, allowed) {
                         return Err(Error::InvalidArgument.code());
                     }
                 }
@@ -1106,7 +1146,14 @@ fn thread_registers(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
         }
         REGS_FORK_FROM => {
             let from = thread_cap(k, cur, f.a2)? as usize;
-            if !thread_inactive(k, t as Tid) || k.configured[t].is_none() || from == t {
+            // Never a guest's registers for a user thread (a vCPU's pstate
+            // is EL1's), nor the other way round.
+            if !thread_inactive(k, t as Tid)
+                || k.configured[t].is_none()
+                || from == t
+                || k.vcpu[t].is_some()
+                || k.vcpu[from].is_some()
+            {
                 return Err(Error::IllegalOperation.code());
             }
             disown(k, t as Tid);
@@ -1762,11 +1809,16 @@ fn apply_fault_reply(k: &mut Kernel, t: Tid) -> bool {
         x if x == FaultReply::Retry as u64 => true,
         x if x == FaultReply::ResumeAt as u64 => {
             // Returning to an address outside the user window could fault
-            // in the kernel (a non-canonical rip on x86-64).
-            if !vm::is_user(msg[1]) {
+            // in the kernel (a non-canonical rip on x86-64); a vCPU's pc is
+            // its guest's.
+            if !vm::is_user(msg[1]) && k.vcpu[t as usize].is_none() {
                 return false;
             }
             k.frames[t as usize].resume_at(msg[1], msg[2]);
+            true
+        }
+        x if x == FaultReply::Emulate as u64 && k.vcpu[t as usize].is_some() => {
+            arch::hyp::emulate(&mut k.frames[t as usize], msg[1], msg[2]);
             true
         }
         _ => false,
@@ -1929,7 +1981,12 @@ fn resume(mut guard: KernelGuard, frame: &mut UserFrame) -> Exit {
     let k = &mut *guard;
     let n = next as usize;
     let mut out = k.frames[n];
-    let exit = if core::mem::take(&mut k.fresh[n]) {
+    let vcpu = k.vcpu[n];
+    let exit = if vcpu.is_some() {
+        // A vCPU makes no system calls: its registers are the guest's.
+        k.fresh[n] = false;
+        Exit::Iret
+    } else if core::mem::take(&mut k.fresh[n]) {
         // First run: start registers, no results to deliver.
         Exit::Sysret
     } else if k.preempted[n] {
@@ -1958,13 +2015,28 @@ fn resume(mut guard: KernelGuard, frame: &mut UserFrame) -> Exit {
             core::array::from_fn::<Option<Tid>, MAX_CPUS, _>(|c| k.ipc.current_on(c)),
         )
     };
-    space.activate();
-    smp::note_loaded(space.root_pa());
+    let space_id = k.spaces[n].unwrap_or(0);
+    if let Some(v) = &vcpu {
+        // Into its guest, not user mode, from the common exit (`hyp`):
+        // its space's stage-2 tables, tagged with a VMID of the space's
+        // own. Counted as loaded here, so a shootdown of the space waits
+        // until this CPU is out of the guest.
+        arch::hyp::load(v, space.root_pa(), space_id as u8 + 1);
+        smp::note_loaded(space.root_pa());
+    } else {
+        arch::hyp::unload();
+        // Nothing but user mode, whatever went wrong elsewhere.
+        assert!(out.is_user_mode(), "thread {next} would return to kernel mode");
+        space.activate();
+        smp::note_loaded(space.root_pa());
+        arch::set_user_tls(k.tls[n]);
+    }
     k.running[arch::cpu_id()] = Some(next);
     k.stats.resumes[arch::cpu_id()] += 1;
-    arch::set_user_tls(k.tls[n]);
     let cpu = arch::cpu_id();
-    if k.foreign[n] {
+    // A vCPU's FP and SIMD registers are its guest's, kept like a foreign
+    // thread's.
+    if k.foreign[n] || vcpu.is_some() {
         arch::fp_enable(true);
         arch::fp_restore(&k.fp[n]);
         k.fp_owner[cpu] = Some(next);
@@ -2081,10 +2153,19 @@ fn unmap_parts(
 ) {
     if let Some((id, va)) = mapped[s].take() {
         if let Some(v) = vspaces[id as usize] {
-            for p in 0..pages {
-                v.root.unmap(va + p * 4096);
+            if v.guest {
+                // Gone from every CPU's TLB, a guest's on another included,
+                // when this returns.
+                for p in 0..pages {
+                    arch::hyp::guest_unmap(v.root.root_pa(), va + p * 4096);
+                }
+                arch::hyp::flush_guest_tlbs();
+            } else {
+                for p in 0..pages {
+                    v.root.unmap(va + p * 4096);
+                }
+                smp::shootdown(v.root.root_pa(), false);
             }
-            smp::shootdown(v.root.root_pa(), false);
         }
     }
     if let Some((id, iova)) = io_mapped[s].take() {
@@ -2284,8 +2365,10 @@ fn map_into(k: &mut Kernel, cur: Tid, slot: u64, va: u64, flags: u64, id: u16) -
     };
     let pages = frame_pages(&cap.object);
     let (writable, executable) = (flags & MAP_WRITE != 0, flags & MAP_EXEC != 0);
-    // Writable or executable, never both.
-    if flags & !(MAP_WRITE | MAP_EXEC) != 0 || (writable && executable) {
+    let guest = k.vspaces[id as usize].is_some_and(|v| v.guest);
+    // Writable or executable, never both (but for a guest's RAM, which
+    // its own kernel writes code into).
+    if flags & !(MAP_WRITE | MAP_EXEC) != 0 || (writable && executable && !guest) {
         return Err(Error::InvalidArgument.code());
     }
     let needed = if writable {
@@ -2298,7 +2381,12 @@ fn map_into(k: &mut Kernel, cur: Tid, slot: u64, va: u64, flags: u64, id: u16) -
     }
     // A large (device) frame is mapped as a run of pages from `va`.
     let end = va.checked_add(pages * 4096);
-    if !va.is_multiple_of(4096) || !vm::is_user(va) || end.is_none_or(|e| !vm::is_user_range(va, e)) {
+    let in_space = if guest {
+        end.is_some_and(|e| e <= superior_objects::stage2::IPA_END)
+    } else {
+        vm::is_user(va) && end.is_some_and(|e| vm::is_user_range(va, e))
+    };
+    if !va.is_multiple_of(4096) || !in_space {
         return Err(Error::InvalidArgument.code());
     }
     if executable && pages > 1 {
@@ -2312,12 +2400,23 @@ fn map_into(k: &mut Kernel, cur: Tid, slot: u64, va: u64, flags: u64, id: u16) -
         .ok_or(Error::IllegalOperation.code())?;
     for p in 0..pages {
         let at = va + p * 4096;
-        if let Err(e) = v.root.map_frame(at, paddr + p * 4096, writable, executable, &mut v.pool) {
+        let mapped = if v.guest {
+            arch::hyp::guest_map(v.root.root_pa(), at, paddr + p * 4096, writable, executable, &mut v.pool)
+        } else {
+            v.root.map_frame(at, paddr + p * 4096, writable, executable, &mut v.pool)
+        };
+        if let Err(e) = mapped {
             // Undo the pages mapped so far.
             for q in 0..p {
-                v.root.unmap(va + q * 4096);
+                if v.guest {
+                    arch::hyp::guest_unmap(v.root.root_pa(), va + q * 4096);
+                } else {
+                    v.root.unmap(va + q * 4096);
+                }
             }
-            if p > 0 {
+            if p > 0 && v.guest {
+                arch::hyp::flush_guest_tlbs();
+            } else if p > 0 {
                 smp::shootdown(v.root.root_pa(), false);
             }
             return Err(match e {
@@ -2360,6 +2459,16 @@ fn thread_set_vspace(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
         .derive(src, hidden, Rights::ALL, None)
         .map_err(cap_error)?;
     k.spaces[t as usize] = Some(id);
+    // In a guest space it is a vCPU, from reset; out of one, a user
+    // thread again, whose frame never returns to anything but user mode.
+    let guest = k.vspaces[id as usize].is_some_and(|v| v.guest);
+    let i = t as usize;
+    if guest {
+        k.vcpu[i] = Some(arch::hyp::VcpuState::reset(0));
+        k.frames[i] = arch::hyp::entry_frame(k.frames[i].pc(), 0);
+    } else if k.vcpu[i].take().is_some() {
+        k.frames[i] = UserFrame::ZERO;
+    }
     reap(k);
     Ok(())
 }
@@ -2380,8 +2489,13 @@ fn destroy_vspace(k: &mut Kernel, id: u16) {
         }
     }
     // No CPU may keep its tables loaded once their memory can be reused.
+    // A CPU running one of a guest space's vCPUs counts it as loaded
+    // (see `resume`), and answers only once out of the guest.
     if let Some(v) = k.vspaces[id as usize].take() {
         smp::shootdown(v.root.root_pa(), true);
+        if v.guest {
+            arch::hyp::flush_guest_tlbs();
+        }
     }
 }
 
@@ -2561,6 +2675,7 @@ fn destroy_thread(k: &mut Kernel, t: Tid) {
     k.fault_ep[i] = None;
     k.in_fault[i] = false;
     k.foreign[i] = false;
+    k.vcpu[i] = None;
     k.tls[i] = 0;
     k.sleep_until[i] = None;
     let _ = k.ipc.clear_notification(sleep_ntfn(t));
@@ -2592,11 +2707,17 @@ fn thread_configure(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
         return Err(Error::IllegalOperation.code());
     }
     let (entry, stack_top, prio) = (f.a1, f.a2, f.a4);
+    let i = t as usize;
+    // A vCPU (put in a guest space first): its entry and stack are the
+    // guest's, any address.
+    let own_space = k.caps.get(VSPACE_SLOTS + i).is_some();
+    let guest = own_space && k.spaces[i].and_then(|id| k.vspaces[id as usize]).is_some_and(|v| v.guest);
     // Returning to a non-canonical address faults in the kernel: keep both
     // addresses inside a user window.
-    if !vm::is_user(entry)
-        || stack_top.checked_sub(16).is_none_or(|s| !vm::is_user_range(s, stack_top))
-        || !stack_top.is_multiple_of(16)
+    if !guest
+        && (!vm::is_user(entry)
+            || stack_top.checked_sub(16).is_none_or(|s| !vm::is_user_range(s, stack_top))
+            || !stack_top.is_multiple_of(16))
     {
         return Err(Error::InvalidArgument.code());
     }
@@ -2604,13 +2725,18 @@ fn thread_configure(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
     if prio > k.ipc.thread(cur).prio as u64 {
         return Err(Error::InsufficientRights.code());
     }
-    let i = t as usize;
     // Its own address space if it was given one, else its creator's.
-    if k.caps.get(VSPACE_SLOTS + i).is_none() {
+    if !own_space {
         k.spaces[i] = k.spaces[cur as usize];
     }
     disown(k, t);
-    k.frames[i] = UserFrame::new_thread(entry, stack_top, f.a3);
+    if guest {
+        k.frames[i] = arch::hyp::entry_frame(entry, f.a3);
+        k.vcpu[i] = Some(arch::hyp::VcpuState::reset(stack_top));
+    } else {
+        k.frames[i] = UserFrame::new_thread(entry, stack_top, f.a3);
+        k.vcpu[i] = None;
+    }
     k.fresh[i] = true;
     k.preempted[i] = false;
     k.fault_ep[i] = k.fault_ep[cur as usize];
@@ -2835,6 +2961,14 @@ fn retype(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
                 .position(Option::is_none)
                 .ok_or(Error::ObjectTableFull.code())?,
         ),
+        // Only where the kernel has EL2 (or VT-x, one day).
+        ObjectType::GuestSpace if !arch::hyp::available() => return Err(Error::IllegalOperation.code()),
+        ObjectType::GuestSpace => Some(
+            k.vspaces
+                .iter()
+                .position(Option::is_none)
+                .ok_or(Error::ObjectTableFull.code())?,
+        ),
         // Only with an IOMMU the kernel drives.
         ObjectType::IoSpace if !iommu::present() => return Err(Error::IllegalOperation.code()),
         ObjectType::IoSpace => Some(
@@ -2865,6 +2999,7 @@ fn retype(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
             let _ = k.ipc.bind_sc(t as Tid, None);
             k.thread_used[t] = true;
             k.thread_object[t] = true;
+            k.vcpu[t] = None;
             k.cspace[t] = window(t);
             k.configured[t] = None;
             k.reply_grant[t] = false;
@@ -2893,6 +3028,25 @@ fn retype(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
                     end: base + (1 << bits),
                 },
                 object: true,
+                guest: false,
+            });
+            Capability::new(
+                Object::AddressSpace { id: id as u32 },
+                Rights::READ | Rights::WRITE | Rights::GRANT,
+            )
+        }
+        (ObjectType::GuestSpace, Some(id)) => {
+            // Its top-level table first (zeroed: nothing mapped), its
+            // other tables from the rest.
+            let root = AddressSpace::new_in(base).map_err(|_| Error::IllegalOperation.code())?;
+            k.vspaces[id] = Some(VSpace {
+                root,
+                pool: TablePool::Own {
+                    next: base + 4096,
+                    end: base + (1 << bits),
+                },
+                object: true,
+                guest: true,
             });
             Capability::new(
                 Object::AddressSpace { id: id as u32 },

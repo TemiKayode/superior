@@ -30,6 +30,7 @@ pub mod pages;
 pub mod model;
 #[cfg(test)]
 pub mod sim;
+pub mod stage2;
 pub mod time;
 pub mod tls;
 pub mod untyped;

@@ -1625,6 +1625,7 @@ fn fault_name(kind: u64) -> &'static str {
         Some(FaultKind::DivideError) => "divide error",
         Some(FaultKind::ForeignSyscall) => "foreign system call",
         Some(FaultKind::Timeout) => "caller's budget ran out mid-request",
+        Some(FaultKind::GuestExit) => "guest exit (a vCPU with no VMM)",
         None => "unknown fault",
     }
 }

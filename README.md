@@ -2318,6 +2318,37 @@ holds the rest):
 - `exec` copies a program's arguments and environment to its stack a piece
   at a time. Before, one longer than 4 KiB (a long `sh -c` script) ran
   past the copy buffer and stopped the personality.
+- Virtual machines, first step (Phase 3, `kernel/src/arch/aarch64/hyp.rs`,
+  `user/vmm`): on AArch64 entered at EL2, the kernel keeps EL2 for guests
+  and runs them at EL1 under stage-2 translation. Each CPU leaves EL2's
+  vectors, a small stack and an identity map of the kernel's RAM (EL2's MMU
+  on) before stepping down; the kernel itself stays at EL1. A guest space
+  (`ObjectType::GuestSpace`) is stage-2 tables for 39-bit guest-physical
+  addresses, built from the space's own memory like an address space's
+  (`superior_objects::stage2`, tested on the host); frames mapped into it
+  are the guest's RAM, writable and executable at once, cleaned to the point
+  of coherency since the guest starts with its MMU off. A thread put in one
+  is a vCPU: `ThreadConfigure` starts it at EL1 from reset, its general
+  registers are its frame and its EL1 system registers are kept beside it.
+  The scheduler runs a vCPU from the common exception exit by `hvc` to EL2,
+  which swaps every EL1 register with the host's, turns stage 2 on with a
+  VMID of the space's own and enters the guest; `hvc`, `smc`, `wfi`, an
+  access to an unmapped address and any physical interrupt bring it back.
+  An interrupt only takes the CPU away; anything else is a
+  `FaultKind::GuestExit` call to the vCPU's fault handler, the VMM, with the
+  syndrome and the guest-physical address, and its reply resumes the guest
+  (`FaultReply::Emulate` steps past an emulated load with its value). The
+  guest has the virtual timer; the host's deadline moves to EL2's timer
+  while a guest runs, so a guest that never exits is still preempted. A
+  vCPU's floating-point registers are kept like a foreign thread's. The VMM
+  builds a machine with 16 KiB of RAM and runs a guest of a few instructions
+  that prints, through a polled PL011 the VMM emulates, which exception
+  level it runs at, asks PSCI's version and turns itself off over `hvc`.
+  `cargo xtask vmm-test aarch64` checks the guest says it is at EL1, in 56
+  exits (each UART access and each `hvc`), that PSCI's answer reached it,
+  and that, entered at EL1, the VMM is refused its guest space. Not yet: the
+  GIC's virtual interface (interrupts into a guest, its timer's included),
+  more than one vCPU, and a Linux guest; VT-x on x86-64.
 - Interrupt and exception entries clear the direction flag. User code may be
   interrupted mid-way through a backward copy, with the flag set; the kernel's own
   copies need it clear, and without the `cld` they ran backwards, wrecking saved
@@ -2498,6 +2529,7 @@ cargo xtask console-shell-test  # type on QEMU's PS/2 keyboard; the screen conso
 cargo xtask uefi-test      # x86-64 booted by UEFI firmware (OVMF): the shell session and the driver test
 cargo xtask uefi-test aarch64  # AArch64 booted by UEFI firmware (edk2) through loader/, from its device tree and from ACPI: the shell session and the driver test
 cargo xtask el2-test       # AArch64 entered at EL2, from -kernel and from UEFI firmware: the shell session (and the driver test)
+cargo xtask vmm-test aarch64  # a guest at EL1 under the kernel's EL2: the VMM emulates its PL011 and PSCI; at EL1 no guest space
 cargo xtask layout-test    # AArch64 with ECAM moved above 256 GiB (highmem=on): the driver test from the device tree and from ACPI
 cargo xtask idl    # generate Rust from the interface descriptions in interfaces/
 cargo xtask image  # just build target/superior.img

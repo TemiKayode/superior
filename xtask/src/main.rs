@@ -20,6 +20,9 @@
 //!                                  engine has (8), in release mode
 //!   cargo xtask shell-test [arch]  just the shell session
 //!   cargo xtask el2-test           AArch64 entered at EL2 (-kernel and UEFI)
+//!   cargo xtask vmm-test aarch64   the VMM (`boot/vmm.manifest`) runs a guest
+//!                                  at EL1 under the kernel's EL2 and emulates
+//!                                  its UART and PSCI; at EL1 it gets none
 //!   cargo xtask layout-test        AArch64 with ECAM moved (highmem=on): the
 //!                                  driver test from the device tree and ACPI
 //!   cargo xtask cm-test [arch]     the Component Manager's boot test: boot
@@ -268,6 +271,7 @@ fn main() -> ExitCode {
             .and_then(|_| uefi_test(Arch::X86_64))
             .and_then(|_| uefi_test(Arch::Aarch64))
             .and_then(|_| el2_test())
+            .and_then(|_| vmm_test(Arch::Aarch64))
             .and_then(|_| layout_test())
             .and_then(|_| console_test())
             .and_then(|_| console_shell_test())
@@ -288,6 +292,7 @@ fn main() -> ExitCode {
         ])),
         Some("shell-test") => image(false, arch).and_then(|img| shell_session(&img)),
         Some("el2-test") => el2_test(),
+        Some("vmm-test") => vmm_test(arch),
         Some("layout-test") => layout_test(),
         Some("uefi-test") => uefi_test(arch),
         Some("console-test") => console_test(),
@@ -336,7 +341,7 @@ fn main() -> ExitCode {
         }
         Some("bench") => image(false, Arch::X86_64).and_then(|img| bench(&img)),
         _ => Err(
-            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | bench | sel4-test> [x86_64 | aarch64]"
+            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
                 .into(),
         ),
     });
@@ -2178,6 +2183,8 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         ("panel", "superior-panel"),
         ("mixer", "superior-mixer"),
         ("linux", "superior-linux"),
+        // AArch64 only (its guest is AArch64 code): only where used.
+        ("vmm", "superior-vmm"),
         // Need Linux's source and the build container: only where used.
         ("lde-8139cp", "superior-lde-8139cp"),
         ("lde-e100", "superior-lde-e100"),
@@ -2189,6 +2196,9 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
                 continue;
             }
             lde_objects(arch, driver)?;
+        }
+        if name == "vmm" && manifest != "vmm" {
+            continue;
         }
         let path = user_program(package, arch)?;
         let bytes = std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
@@ -8849,6 +8859,53 @@ fn el2_test() -> Result<(), String> {
         println!("== UEFI shell session at EL2 passed ({how})");
     }
     println!("== EL2 test passed (aarch64)");
+    Ok(())
+}
+
+/// The VMM (`boot/vmm.manifest`, `user/vmm`), on AArch64 entered at EL2
+/// (QEMU's `virtualization=on`): the kernel keeps EL2 for guests, and the
+/// VMM makes a guest space with RAM, loads a guest of a few instructions
+/// and runs it on a vCPU at EL1. Each guest exit reaches the VMM as a
+/// fault call. The guest must say, through the PL011 the VMM emulates
+/// (its flag register read, its data register written, each an exit), that
+/// it runs at EL1, then ask PSCI's version and turn itself off over `hvc`,
+/// handing back the version it got: 26 bytes, 54 exits in all. Then the
+/// same image entered at EL1, where the kernel has no EL2 to give: the
+/// VMM must be refused its guest space.
+fn vmm_test(arch: Arch) -> Result<(), String> {
+    if arch != Arch::Aarch64 {
+        return Err("vmm-test is for aarch64 (VT-x guests are not done yet)".into());
+    }
+    let mut img = image_with(false, Arch::Aarch64, "vmm")?;
+    img.el2 = true;
+    println!("== VMM test at EL2 on {}", img.path.display());
+    let out = run_to_exit(&img, Duration::from_secs(90))?;
+    check_log(
+        "VMM test",
+        &out,
+        &[
+            "[ok] entered at EL2: set EL1 up, with nothing trapped, and stepped down to it",
+            "[ok] EL2 kept for guests: stage 2 for 39-bit guest-physical addresses, EL2's timer at interrupt 26",
+            "[cm] started vmm (boot)",
+            "vmm: guest space with 16 KiB of RAM at 0x40000000, the guest's ",
+            "vmm: vCPU started at EL1, pc 0x40000000; its exits come here",
+            "vmm: guest says: hello from a guest at EL1",
+            "vmm: guest turned itself off (PSCI SYSTEM_OFF) after 54 exits; 26 bytes printed in 1 line; PSCI_VERSION answered 0x10000",
+            "[pass] vmm: a guest ran at EL1, printed through an emulated PL011 and stopped by hvc",
+        ],
+    )?;
+    for bad in ["[fault]", "touched", "not supported"] {
+        if out.contains(bad) {
+            return Err(format!("VMM test: log contains {bad:?}"));
+        }
+    }
+    img.el2 = false;
+    println!("== VMM test at EL1 (no EL2: no guests) on {}", img.path.display());
+    let (_, out) = run_capture(&img, Duration::from_secs(60), |_| {})?;
+    if out.contains("[ok] EL2 kept for guests") || !out.contains("[fail] vmm: no guest space (is the kernel at EL2?)") {
+        return Err("VMM test: entered at EL1, the VMM was not refused its guest space".into());
+    }
+    println!("== VMM test passed (aarch64)");
     Ok(())
 }
 

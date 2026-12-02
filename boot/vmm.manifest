@@ -1,0 +1,12 @@
+# The VMM test (cargo xtask vmm-test aarch64), on a kernel entered at EL2.
+#
+# The VMM makes a guest space, loads a small guest into its RAM and runs
+# it on a vCPU: the guest prints through the PL011 the VMM emulates and
+# turns itself off by PSCI over hvc. Every guest exit is a call to the
+# VMM's endpoint. Then it shuts the machine down with pass or fail.
+
+component vmm
+  image vmm
+  priority 10
+  untyped 17 0
+  control 1
