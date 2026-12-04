@@ -1,6 +1,9 @@
 # Run inside Linux containers: keep LF on every checkout.
 *.sh text eol=lf
 sel4/Dockerfile text eol=lf
+# Compiled into the Linux personality byte for byte (the keymap clients
+# get, its size checked by linux-test): LF on every checkout.
+*.xkb text eol=lf
 # Images: never convert line endings.
 *.pam binary
 *.ppm binary

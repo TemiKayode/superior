@@ -41,8 +41,13 @@
 //! restarted) are retried.
 //!
 //! Disk layout, in 4 KiB blocks: 0 superblock, 1 journal header, 2-49
-//! journal blocks, 50-81 inodes (2048 of 64 bytes; 0 is never used), 82
-//! the block bitmap, then data. An unformatted disk is formatted at mount.
+//! journal blocks, 50-81 inodes (2048 of 64 bytes; 0 is never used),
+//! 82-89 the block bitmap, then data. An unformatted disk is formatted at
+//! mount. Each bitmap block covers a group of 32768 blocks (128 MiB), so
+//! a disk may be up to 1 GiB. A file's blocks are taken from the group
+//! its inode number picks (the number modulo the groups), the lowest free
+//! one first, and from the next group when that one is full: so a file's
+//! blocks lie together, and files are spread over the disk.
 //!
 //! Symbolic links (`fs::SYMLINK`) are inodes of their own kind whose one
 //! data block holds the target. A path is walked one component at a time
@@ -90,11 +95,12 @@ const LENT: u64 = 3;
 const BUF0: u64 = 8;
 const B_HDR: u64 = BUF0;
 const B_INODES: u64 = BUF0 + 1; // INODE_BLOCKS of them
-const B_BITMAP: u64 = B_INODES + INODE_BLOCKS;
-/// Replay, format and the mount check.
-const B_SCRATCH: u64 = B_BITMAP + 1;
+const B_BITMAP: u64 = B_INODES + INODE_BLOCKS; // BITMAP_BLOCKS of them
+/// Replay, format and the mount check (BITMAP_BLOCKS of them: the
+/// blocks the check has seen).
+const B_SCRATCH: u64 = B_BITMAP + BITMAP_BLOCKS;
 /// Directory blocks read while looking names up.
-const B_LOOK: u64 = B_SCRATCH + 1;
+const B_LOOK: u64 = B_SCRATCH + BITMAP_BLOCKS;
 /// Indirect blocks read to map a file block.
 const B_IND: u64 = B_LOOK + 1;
 /// File data on its way to a client, or from one.
@@ -112,7 +118,7 @@ const B_TX: u64 = B_LINK + 1;
 const NTX: u64 = 40;
 /// At most what one request changes: journal blocks, and buffers. A group
 /// closes before a request that might not fit.
-const PER_OP: usize = 12;
+const PER_OP: usize = 11 + BITMAP_BLOCKS as usize;
 const PER_OP_BUFS: u64 = 6;
 /// Requests in a group at most (calls set aside, ring submissions).
 const MAX_PEND: usize = 16;
@@ -144,13 +150,22 @@ const JHDR: u64 = 1;
 const JDATA: u64 = 2;
 const JMAX: usize = 48;
 const INODES: u64 = JDATA + JMAX as u64;
-const INODE_BLOCKS: u64 = 32;
+const INODE_BLOCKS: u64 = 128;
 const BITMAP: u64 = INODES + INODE_BLOCKS;
-const DATA: u64 = BITMAP + 1;
-/// Blocks one bitmap block covers.
-const MAX_DISK: u64 = 8 * fs::BLOCK;
+const BITMAP_BLOCKS: u64 = 8;
+const DATA: u64 = BITMAP + BITMAP_BLOCKS;
+/// Blocks one bitmap block covers: a group.
+const GROUP: u64 = 8 * fs::BLOCK;
+const MAX_DISK: u64 = BITMAP_BLOCKS * GROUP;
 const INODE_SIZE: u64 = 64;
 const NINODES: u64 = INODE_BLOCKS * fs::BLOCK / INODE_SIZE;
+/// Inodes in an inode block.
+const PER_INODE_BLOCK: u64 = fs::BLOCK / INODE_SIZE;
+/// The superblock's word saying how many inode blocks may hold inodes
+/// (the rest are all zero, as formatted): only those are read at mount
+/// and walked by lookups, so a disk with few files mounts as fast as
+/// when there were 32 inode blocks.
+const SUPER_INODE_BLOCKS: usize = 16;
 const DIRECT: u64 = 9;
 const PER_IND: u64 = fs::BLOCK / 4;
 const ENTRIES: u64 = fs::BLOCK / fs::ENTRY as u64;
@@ -160,7 +175,7 @@ const KIND_DIR: u8 = fs::KIND_DIR as u8;
 const KIND_LINK: u8 = fs::KIND_LINK as u8;
 const ROOT: u8 = 1;
 
-const SUPER_MAGIC: u64 = u64::from_le_bytes(*b"SUPFS004");
+const SUPER_MAGIC: u64 = u64::from_le_bytes(*b"SUPFS007");
 const JOURNAL_MAGIC: u64 = u64::from_le_bytes(*b"SUPJRNL2");
 const FNV: u64 = 0xcbf2_9ce4_8422_2325;
 
@@ -181,9 +196,19 @@ fn crash(why: &str) -> ! {
 }
 
 fn buf(slot: u64) -> &'static mut [u8] {
-    // SAFETY: every buffer frame is mapped at its address for good, and
-    // the server is single-threaded.
-    unsafe { core::slice::from_raw_parts_mut((BUF_VA + 4096 * (slot - BUF0)) as *mut u8, 4096) }
+    bufs(slot, 1)
+}
+
+/// `n` buffers from `slot`, as one: they are mapped one after another.
+fn bufs(slot: u64, n: u64) -> &'static mut [u8] {
+    // SAFETY: every buffer frame is mapped at its address for good, one
+    // after another, and the server is single-threaded.
+    unsafe { core::slice::from_raw_parts_mut((BUF_VA + 4096 * (slot - BUF0)) as *mut u8, 4096 * n as usize) }
+}
+
+/// The block bitmap, every block of it.
+fn bitmap() -> &'static mut [u8] {
+    bufs(B_BITMAP, BITMAP_BLOCKS)
 }
 
 fn word(b: &[u8], off: usize) -> u64 {
@@ -246,6 +271,15 @@ fn read_block(b: u64, slot: u64) {
 }
 
 /// Block `b` as on the disk (mount, recovery, undoing a failed request).
+/// Makes buffer `slot`'s frame and maps it, zeroed.
+fn make_buffer(slot: u64) {
+    let made = syscall(Syscall::Retype, UNTYPED, [ObjectType::Frame as u64, 0, slot, 0]);
+    let mapped = syscall(Syscall::FrameMap, slot, [BUF_VA + 4096 * (slot - BUF0), 1, 0, 0]);
+    if made.status != 0 || mapped.status != 0 {
+        crash("no memory for buffers");
+    }
+}
+
 fn disk_read(b: u64, slot: u64) {
     block_call(block::READ, b, Some(slot));
 }
@@ -467,8 +501,9 @@ impl Tx {
         self.add(n.home(), n.slot);
     }
 
-    fn bitmap(&mut self) {
-        self.add(BITMAP, B_BITMAP);
+    /// The bitmap block covering block `b`.
+    fn bitmap(&mut self, b: u64) {
+        self.add(BITMAP + b / GROUP, B_BITMAP + b / GROUP);
     }
 }
 
@@ -526,6 +561,8 @@ enum Pend {
 
 struct Fs {
     blocks: u64,
+    /// Inode blocks that may hold inodes ([`SUPER_INODE_BLOCKS`]).
+    ihigh: core::cell::Cell<u64>,
     seq: u64,
     /// The open group's requests and their answers.
     pend: [(Pend, [u64; 4]); MAX_PEND],
@@ -566,16 +603,12 @@ fn hdr(page: u64, off: usize) -> &'static AtomicU32 {
 impl Fs {
     fn mount() -> Fs {
         let start = ticks();
+        // The inode blocks' buffers are made as they are wanted
+        // (`make_inode_buffer`): a restart makes only those of the blocks
+        // in use.
         for i in 0..BUFS {
-            let slot = BUF0 + i;
-            let made = syscall(
-                Syscall::Retype,
-                UNTYPED,
-                [ObjectType::Frame as u64, 0, slot, 0],
-            );
-            let mapped = syscall(Syscall::FrameMap, slot, [BUF_VA + 4096 * i, 1, 0, 0]);
-            if made.status != 0 || mapped.status != 0 {
-                crash("no memory for buffers");
+            if !(B_INODES..B_INODES + INODE_BLOCKS).contains(&(BUF0 + i)) {
+                make_buffer(BUF0 + i);
             }
         }
         // The disk driver may itself be restarting (killed, say, as this
@@ -596,6 +629,7 @@ impl Fs {
         }
         let mut f = Fs {
             blocks,
+            ihigh: core::cell::Cell::new(0),
             seq: 0,
             pend: [(Pend::Call(0), [0; 4]); MAX_PEND],
             npend: 0,
@@ -627,6 +661,11 @@ impl Fs {
         if word(buf(B_SCRATCH), 0) != SUPER_MAGIC {
             f.format();
         }
+        disk_read(SUPER, B_SCRATCH);
+        f.ihigh.set(word(buf(B_SCRATCH), SUPER_INODE_BLOCKS).min(INODE_BLOCKS));
+        for k in 0..f.ihigh.get() {
+            make_buffer(B_INODES + k);
+        }
         let replayed = f.replay();
         f.reload();
         say!(
@@ -645,10 +684,12 @@ impl Fs {
     /// Reads the inodes and the bitmap from the disk, dropping changes
     /// not committed.
     fn reload(&self) {
-        for i in 0..INODE_BLOCKS {
+        for i in 0..self.ihigh.get() {
             disk_read(INODES + i, B_INODES + i);
         }
-        disk_read(BITMAP, B_BITMAP);
+        for k in 0..BITMAP_BLOCKS {
+            disk_read(BITMAP + k, B_BITMAP + k);
+        }
     }
 
     fn format(&mut self) {
@@ -659,7 +700,9 @@ impl Fs {
         for b in 0..INODE_BLOCKS {
             write_block(INODES + b, B_SCRATCH);
         }
-        write_block(BITMAP, B_SCRATCH);
+        for k in 0..BITMAP_BLOCKS {
+            write_block(BITMAP + k, B_SCRATCH);
+        }
         flush();
         set_word(buf(B_SCRATCH), 0, SUPER_MAGIC);
         set_word(buf(B_SCRATCH), 8, self.blocks);
@@ -755,22 +798,41 @@ impl Fs {
     // ---- blocks ----
 
     fn is_used(&self, b: u64) -> bool {
-        buf(B_BITMAP)[b as usize / 8] & 1 << (b % 8) != 0
+        bitmap()[b as usize / 8] & 1 << (b % 8) != 0
     }
 
-    fn alloc(&self, tx: &mut Tx) -> R<u64> {
-        let b = (DATA..self.blocks)
-            .find(|&b| !self.is_used(b))
-            .ok_or(Status::NoSpace)?;
-        buf(B_BITMAP)[b as usize / 8] |= 1 << (b % 8);
-        tx.bitmap();
-        Ok(b)
+    /// The disk's groups ([`GROUP`]).
+    fn groups(&self) -> u64 {
+        self.blocks.div_ceil(GROUP)
+    }
+
+    /// A free block for inode `ino`'s file: the lowest in the group its
+    /// number picks, or in the next with one.
+    fn alloc(&self, tx: &mut Tx, ino: u64) -> R<u64> {
+        let map = bitmap();
+        let groups = self.groups();
+        for k in 0..groups {
+            let g = (ino + k) % groups;
+            let (mut b, end) = ((g * GROUP).max(DATA), ((g + 1) * GROUP).min(self.blocks));
+            while b < end {
+                if b % 8 == 0 && b + 8 <= end && map[b as usize / 8] == 0xff {
+                    b += 8;
+                } else if map[b as usize / 8] & 1 << (b % 8) == 0 {
+                    map[b as usize / 8] |= 1 << (b % 8);
+                    tx.bitmap(b);
+                    return Ok(b);
+                } else {
+                    b += 1;
+                }
+            }
+        }
+        Err(Status::NoSpace)
     }
 
     fn free(&self, tx: &mut Tx, b: u64) {
         if (DATA..self.blocks).contains(&b) {
-            buf(B_BITMAP)[b as usize / 8] &= !(1 << (b % 8));
-            tx.bitmap();
+            bitmap()[b as usize / 8] &= !(1 << (b % 8));
+            tx.bitmap(b);
         }
     }
 
@@ -808,11 +870,11 @@ impl Fs {
 
     /// Entry `i` of indirect block `ind` (in the transaction), made if it
     /// is 0; with whether it was.
-    fn entry_write(&self, tx: &mut Tx, ind: u64, i: u64) -> R<(u64, bool)> {
+    fn entry_write(&self, tx: &mut Tx, ino: u64, ind: u64, i: u64) -> R<(u64, bool)> {
         let at = 4 * i as usize;
         Ok(match u32_at(tx.get(ind, false), at) {
             0 => {
-                let b = self.alloc(tx)?;
+                let b = self.alloc(tx, ino)?;
                 set_u32(tx.get(ind, false), at, b);
                 (b, true)
             }
@@ -829,7 +891,7 @@ impl Fs {
         let (b, fresh) = if bi < DIRECT {
             match n.ptr(bi) {
                 0 => {
-                    let b = self.alloc(tx)?;
+                    let b = self.alloc(tx, n.ino)?;
                     n.set_ptr(bi, b);
                     tx.inode(n);
                     (b, true)
@@ -839,7 +901,7 @@ impl Fs {
         } else if bi < DIRECT + PER_IND {
             let ind = match n.ptr(DIRECT) {
                 0 => {
-                    let b = self.alloc(tx)?;
+                    let b = self.alloc(tx, n.ino)?;
                     n.set_ptr(DIRECT, b);
                     tx.inode(n);
                     tx.get(b, true);
@@ -847,12 +909,12 @@ impl Fs {
                 }
                 b => b,
             };
-            self.entry_write(tx, ind, bi - DIRECT)?
+            self.entry_write(tx, n.ino, ind, bi - DIRECT)?
         } else {
             let j = bi - DIRECT - PER_IND;
             let dind = match n.dind() {
                 0 => {
-                    let b = self.alloc(tx)?;
+                    let b = self.alloc(tx, n.ino)?;
                     n.set_dind(b);
                     tx.inode(n);
                     tx.get(b, true);
@@ -860,11 +922,11 @@ impl Fs {
                 }
                 b => b,
             };
-            let (ind, fresh) = self.entry_write(tx, dind, j / PER_IND)?;
+            let (ind, fresh) = self.entry_write(tx, n.ino, dind, j / PER_IND)?;
             if fresh {
                 tx.get(ind, true);
             }
-            self.entry_write(tx, ind, j % PER_IND)?
+            self.entry_write(tx, n.ino, ind, j % PER_IND)?
         };
         Ok(tx.get(b, fresh))
     }
@@ -945,8 +1007,32 @@ impl Fs {
 
     // ---- inodes and directories ----
 
+    /// One past the last inode that may be in use.
+    fn inodes_end(&self) -> u64 {
+        self.ihigh.get() * PER_INODE_BLOCK
+    }
+
+    /// Lets inode block `k` hold inodes: the superblock says so, on the
+    /// disk, before anything is put there (a crash after this leaves a
+    /// block of zeros counted, which costs a read and nothing else).
+    fn grow_inodes(&self, k: u64) {
+        if k < self.ihigh.get() {
+            return;
+        }
+        // Its buffer: zeroed, as the block is on the disk.
+        make_buffer(B_INODES + k);
+        self.ihigh.set(k + 1);
+        let sb = buf(B_SCRATCH);
+        sb.fill(0);
+        set_word(sb, 0, SUPER_MAGIC);
+        set_word(sb, 8, self.blocks);
+        set_word(sb, SUPER_INODE_BLOCKS, k + 1);
+        write_block(SUPER, B_SCRATCH);
+        flush();
+    }
+
     fn root(&self, c: u64) -> Option<Inode> {
-        (1..NINODES)
+        (1..self.inodes_end())
             .map(Inode::of)
             .find(|n| n.container() == c && n.kind() == KIND_DIR && n.is_root())
     }
@@ -979,10 +1065,16 @@ impl Fs {
     }
 
     fn alloc_inode(&self, tx: &mut Tx, c: u64, kind: u8, parent: u64) -> R<Inode> {
-        let n = (1..NINODES)
-            .map(Inode::of)
-            .find(|n| n.is_free())
-            .ok_or(Status::NoSpace)?;
+        let n = match (1..self.inodes_end()).map(Inode::of).find(|n| n.is_free()) {
+            Some(n) => n,
+            // None free in the blocks in use: the first of the next.
+            None if self.ihigh.get() < INODE_BLOCKS => {
+                let k = self.ihigh.get();
+                self.grow_inodes(k);
+                Inode::of((k * PER_INODE_BLOCK).max(1))
+            }
+            None => return Err(Status::NoSpace),
+        };
         let generation = (n.generation() + 1) & 0xffff_ffff;
         let b = n.bytes();
         b.fill(0);
@@ -1007,7 +1099,7 @@ impl Fs {
     /// The caller's handle `h`.
     fn node(&self, c: u64, h: u64) -> R<Inode> {
         let ino = h & 0xffff_ffff;
-        if ino == 0 || ino >= NINODES {
+        if ino == 0 || ino >= self.inodes_end() {
             return Err(Status::NotFound);
         }
         let n = Inode::of(ino);
@@ -1500,7 +1592,13 @@ impl Fs {
             return Err(Status::NotDir);
         }
         let out = io.begin(true).ok_or(Status::Invalid)?;
-        let room = out.len().min(fs::BLOCK as usize) / fs::ENTRY;
+        // With each entry's position after the entries, if asked for.
+        let positions = m[3] & fs::READDIR_POSITIONS != 0;
+        if positions && out.len() < fs::POSITIONS_AT + 4 * fs::POSITIONS_MAX {
+            io.end();
+            return Err(Status::Invalid);
+        }
+        let room = if positions { fs::POSITIONS_MAX } else { out.len().min(fs::BLOCK as usize) / fs::ENTRY };
         let total = n.size() / fs::BLOCK * ENTRIES;
         let (mut i, mut count) = (m[2], 0usize);
         let mut loaded = u64::MAX;
@@ -1517,6 +1615,10 @@ impl Fs {
             let e = &buf(B_LOOK)[idx * fs::ENTRY..(idx + 1) * fs::ENTRY];
             if u32_at(e, 0) != 0 {
                 out[count * fs::ENTRY..(count + 1) * fs::ENTRY].copy_from_slice(e);
+                if positions {
+                    let at = fs::POSITIONS_AT + 4 * count;
+                    out[at..at + 4].copy_from_slice(&(i as u32).to_le_bytes());
+                }
                 count += 1;
             }
             i += 1;
@@ -1527,15 +1629,17 @@ impl Fs {
 
     fn statfs(&self) -> [u64; 3] {
         let blocks = (DATA..self.blocks).filter(|&b| !self.is_used(b)).count();
-        let inodes = (1..NINODES).filter(|&i| Inode::of(i).is_free()).count();
-        [blocks as u64, inodes as u64, 0]
+        let inodes = (1..self.inodes_end()).filter(|&i| Inode::of(i).is_free()).count() as u64
+            + (INODE_BLOCKS - self.ihigh.get()) * PER_INODE_BLOCK
+            - (self.ihigh.get() == 0) as u64;
+        [blocks as u64, inodes, 0]
     }
 
     /// The mount check: every block in use belongs to exactly one inode,
     /// every inode in use to exactly one directory entry (roots to none),
     /// and the bitmap says so.
     fn check(&self) {
-        let seen = buf(B_SCRATCH);
+        let seen = bufs(B_SCRATCH, BITMAP_BLOCKS);
         seen.fill(0);
         let mut refs = [0u8; NINODES as usize];
         let (mut used, mut files, mut dirs, mut links) = (0u64, 0u64, 0u64, 0u64);
@@ -1550,7 +1654,7 @@ impl Fs {
                 used += 1;
             }
         };
-        for ino in 1..NINODES {
+        for ino in 1..self.inodes_end() {
             let n = Inode::of(ino);
             if n.is_free() {
                 continue;
@@ -1615,8 +1719,8 @@ impl Fs {
                         if child == 0 {
                             continue;
                         }
-                        let k = Inode::of(child.min(NINODES - 1));
-                        if child >= NINODES
+                        let k = Inode::of(child.min(self.inodes_end().max(2) - 1));
+                        if child >= self.inodes_end()
                             || k.is_free()
                             || k.container() != n.container()
                             || k.kind() != e[4]
@@ -1630,7 +1734,7 @@ impl Fs {
                 }
             }
         }
-        for ino in 1..NINODES {
+        for ino in 1..self.inodes_end() {
             let n = Inode::of(ino);
             let want = match n.is_free() || n.is_root() {
                 true => 0,
@@ -1644,6 +1748,14 @@ impl Fs {
             if (seen[b as usize / 8] & 1 << (b % 8) != 0) != self.is_used(b) {
                 bad.get_or_insert(("the bitmap disagrees about a block", b));
             }
+        }
+        // On a disk of more than one group, which hold blocks in use.
+        if self.groups() > 1 {
+            let per = (GROUP / 8) as usize;
+            let groups = (0..self.groups() as usize)
+                .filter(|&g| seen[g * per..((g + 1) * per).min(seen.len())].iter().any(|&w| w != 0))
+                .count();
+            say!("check: blocks in use in {groups} of {} groups", self.groups());
         }
         match bad {
             None if links == 0 => say!(
@@ -1690,7 +1802,7 @@ impl Fs {
     /// Whether fewer blocks or inodes are free than one request may take.
     fn low(&self) -> bool {
         let blocks = (DATA..self.blocks).rev().filter(|&b| !self.is_used(b)).take(8).count();
-        let inodes = (1..NINODES).rev().filter(|&i| Inode::of(i).is_free()).take(2).count();
+        let inodes = (1..NINODES).rev().filter(|&i| i >= self.inodes_end() || Inode::of(i).is_free()).take(2).count();
         blocks < 8 || inodes < 2
     }
 

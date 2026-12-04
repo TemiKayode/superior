@@ -520,10 +520,11 @@ pub const DEVICE_FRAME_MAX_BITS: u64 = 30;
 pub const CNODE_MIN_BITS: u64 = 4;
 pub const CNODE_MAX_BITS: u64 = 20;
 pub const CNODE_SLOT_BITS: u8 = 5;
-/// An address space takes from 2^14 to 2^20 bytes: one page for its
-/// top-level table, the rest a pool for the page tables under it.
+/// An address space takes from 2^14 to 2^22 bytes: one page for its
+/// top-level table, the rest a pool for the page tables under it (up to
+/// 1023 of them, some 2 GiB of pages mapped).
 pub const VSPACE_MIN_BITS: u64 = 14;
-pub const VSPACE_MAX_BITS: u64 = 20;
+pub const VSPACE_MAX_BITS: u64 = 22;
 /// PCI buses whose functions an I/O address space can be bound to and
 /// whose MSIs can be routed: requester IDs below `PCI_BUSES << 8`. The
 /// kernel's IOMMU and interrupt tables reach these, and the bus server

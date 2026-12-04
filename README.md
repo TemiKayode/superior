@@ -646,7 +646,8 @@ holds the rest):
     zeroed once at first boot, is handed to each new manager, which gives components
     their state pages from it, so they outlive the reboot. At most five reboots in
     60 s, then the system stops.
-  - Components may have larger CSpaces (manifest `cspace`, up to 2^18 slots). The
+  - Components may have larger CSpaces (manifest `cspace`, up to 2^18 slots, or
+    in two levels up to 2^32 with CNodes made for 2^18 of them). The
     manager makes a component's CNode first from its block, so a large one, aligned
     to its size, wastes none of it. A component's address space may be larger too
     (manifest `vspace`, up to 2^20 bytes, page tables included), for a driver that
@@ -715,14 +716,14 @@ holds the rest):
     sleeps until half of what it has in flight is done, and the server signals it once
     then, so signals coalesce. A client resubmits what had no completion after a
     restart.
-  - Limits: 2,047 files and directories (32 blocks of inodes, all held in
-    memory), 58-byte names, 16 requests per commit, four rings, disks of up to
-    128 MiB (one bitmap block). The server is one thread: requests are not served
+  - Limits: 8,191 files and directories (128 blocks of inodes, those in use
+    held in memory), 250-byte names, 16 requests per commit, four rings, disks of up to
+    1 GiB (eight bitmap blocks, a group of 128 MiB each). The server is one thread: requests are not served
     in parallel, only committed together.
   - Fault injection: a manifest `fault-injector` component may ask the Component
     Manager to kill another (it is restarted as if it had crashed; such kills do
     not count towards the restart limit, which is there to stop crash loops).
-  `cargo xtask fs-test` boots a fresh 16 MiB disk twice. The injector kills the
+  `cargo xtask fs-test` boots a fresh 1 GiB disk twice. The injector kills the
   filesystem server and the disk driver every 3 to 14 ticks until the power cut
   (about 50 to 90 kills a run):
   - a client appends 400 records and every acknowledged one reads back; then
@@ -1637,7 +1638,7 @@ holds the rest):
   are listed from it 64 entries at a time. The server's tree changes only
   through this one client, so what the personality keeps of it stays true;
   such inodes nothing holds open (or as a working directory) are let go
-  when the table runs short. Names may now be 58 bytes, the server's
+  when the table runs short. Names may be 250 bytes, the server's
   longest. `linux-test` makes the disk empty, then has the shell make a
   directory under `/home`, copy pigz's output there, write and append a
   file, link to it, rename and list; a second boot of the same disk
@@ -2101,7 +2102,7 @@ holds the rest):
   linker looks there. This is the way big libraries (GTK, then the
   browsers) reach the personality, past the bundle's 64 MiB. The host
   serves the pinned packages byte for byte; the guest unpacks only `usr/lib`
-  (an apk's signature's name is longer than the filesystem's 58 bytes).
+  (the apk's signature files are left out).
   `linux-test` installs glib with the libintl and PCRE2 it links to, and a
   program tcc links against it uses a hash table, a regular expression and
   glib's main loop, on both ISAs; then the packages are removed.
@@ -2128,6 +2129,174 @@ holds the rest):
   The kernel's CNode pool has 16,384 slots past the RAM-sized part, up
   from 8,192, so the big CNode fits on a 1 GiB machine beside the others.
   `linux-test` has a program touch 48 MiB on both ISAs.
+- cairo and pango, the first of GTK 3's libraries: `linux-test` installs
+  them onto the disk beside glib with what they link to, 22 packages
+  (fontconfig, FreeType, HarfBuzz, FriBidi, pixman, libpng, the X libraries
+  cairo is built with, and util-linux's libmount and libblkid, which glib's
+  GIO links to), and one font, DejaVu Sans, with a fontconfig file naming
+  its directory. A program tcc links against them lays out a line in the
+  font fontconfig picks for "Sans", draws it into an image with cairo and
+  writes it as a PNG, on both ISAs. On the way:
+  - A directory's entries keep their positions while others are removed.
+    The personality counted a disk directory's entries from its first, so
+    `rm -r`, which lists a directory as it empties it, skipped entries and
+    left it full once it had more than a batch. `READDIR` can now return
+    each entry's slot (stable: a removed entry's slot stays empty), and
+    those are the positions `getdents` gives.
+  - A disk file's inode number is the server's. The personality gave its
+    own, from a slot let go of once nothing has the file open and then
+    reused, so musl's dynamic linker, which takes a library with the
+    number of one it has loaded for that one, linked GIO against the
+    wrong library.
+  - `statfs` and `fstatfs` (the disk's free blocks and inodes, from the
+    server), and `link` and `linkat`, refused with `EPERM`, as on FAT:
+    fontconfig then locks its cache with a directory.
+- GTK 3: `linux-test` installs it and the rest of what it links to, 31
+  more packages (gdk-pixbuf and its image libraries, ATK and its bridge,
+  D-Bus's, CUPS's with GnuTLS, epoxy, the X libraries GDK's X backend is
+  built with), and XKB's data, which GDK makes its first keymap from. A
+  program tcc links against it opens a window with a label through GDK's
+  Wayland backend, on the personality's Wayland server, and sees the
+  label drawn, on both ISAs (since typed into, below). On the way:
+  - The Wayland server offers `wl_data_device_manager`, whose sources and
+    devices are made and nothing more (GTK 3 binds a seat only once there
+    is one; without a seat it took a keymap from nowhere and crashed),
+    and `wl_output`, the 800x600 screen.
+  - `fallocate` (mode 0: a memory file or a file made at least that long;
+    GTK sets aside its buffers' memory so), and `getresuid` and
+    `getresgid` (every id 0).
+  - A process killed for a page it may have that could not be made says
+    it ran out of memory, and how many pages it had.
+  - gdk-pixbuf tells GTK's icons' type (PNG) by GIO's MIME database. The
+    test wrote one of PNG alone, in the text files GIO reads when there
+    is no cache (since the whole one, below).
+- Memory bounded by RAM, not slots: the Linux personality's CSpace is in
+  two levels (`cspace 20 10 16`: 2^20 slots, a root of 2^10 CNodes of
+  2^10), the manager making the CNodes for the 2^16 slots its manifest
+  names and leaving the rest empty. `cnode 65534` gives it a copy of its
+  root, and it makes the others as a process needs them, from that
+  process's memory, so they go with it. Each process has fixed slots, two
+  for every page of its 256 MiB window (its frame, or a file's page, and
+  the mirror's copy), and 4,096 for its address space and threads; a
+  frame `munmap` gave back stays in the mirror and is moved to the next
+  page made. The CNodes take some 2 MiB of the personality's memory, not
+  8. `linux-test` has a program touch 96 MiB on both ISAs; one asking for
+  128 MiB on the 1 GiB test machine now gets some 114 MiB before the
+  RAM lent to the personality runs out. The manifest's `cspace` takes a
+  third number, the bits of slots the manager makes CNodes for (up to
+  18), and a two-level CSpace may be up to 32 bits.
+- GTK on the screen and typed into: the GTK window now has a label, an
+  entry and a button. Once it is drawn, `linux-test` checks a screenshot:
+  the desktop around it, GTK's own shadow (black: the compositor copies,
+  it does not blend), Adwaita's background, text in the title bar, label
+  and button, and the entry white. Then the host clicks in the entry,
+  types "hi" and clicks the button, and the program sees both, on both
+  ISAs. On the way:
+  - The Wayland server configures a toplevel again as `activated` when
+    its window gets the keyboard focus, and without it when the focus
+    goes, so GTK draws it as the active window.
+  - GTK uses its own simple input method (`GTK_IM_MODULE`); left to pick
+    one, its entry took the keys and inserted nothing.
+- Longer file names on the disk: a directory entry is now 256 bytes (16 to
+  a block), so a name may be 250 bytes, near Linux's 255 (it was 58; the
+  superblock's magic is `SUPFS005`, and an older disk is formatted
+  afresh). The 600-file directory of `fs-test` now takes 38 blocks of
+  entries, through its indirect block. With it the GTK run builds
+  shared-mime-info's whole database with its own `update-mime-database`
+  in place of the PNG-only one: 851 types, a file each, names up to 65
+  bytes, and a 147,932-byte cache GIO maps. On the way the personality
+  answers `fsync` and `fdatasync` (nothing to do: a write to the disk is
+  durable when the server answers it), and the session's first prompt may
+  take 900 seconds, as unpacking, building and removing those files adds
+  some 1,700 disk operations.
+- A 1 GiB window per process, up from 256 MiB: room for a program to set
+  aside large spans of address space, as browsers do, what it touches
+  still costing a page and two slots each. The personality's CSpace is
+  2^22 slots (`cspace 22 10 16`: a root of 2^12 CNodes of 2^10), each
+  process's page slots 2^19; a process's address space has room for 127
+  page tables (some 250 MiB touched), up from 63; and the personality's
+  state, which holds every process's page bitmaps, is 2 MiB. `linux-test`
+  has its big program, once its 96 MiB are freed, set aside 768 MiB
+  with no access and touch the last 16 MiB of it, past 256 MiB, on both
+  ISAs.
+- Disks of up to 1 GiB, up from 128 MiB: the block bitmap is eight
+  blocks, each covering a group of 32,768 blocks (format `SUPFS006`; an
+  older disk is formatted afresh). A file's blocks come from the group its
+  inode number picks, the lowest free first, and from the next group when
+  that one is full, so a file's blocks lie together and files spread over
+  the disk; a request may change every bitmap block (a big file removed),
+  and the journal's room for one request grows to match. `fs-test` now
+  runs on a 1 GiB disk under the same fault injection, and after the
+  power cut blocks are in use in all eight groups, on both ISAs. This is
+  for the browsers: Firefox's libxul alone is some 140 MB.
+- A page cache for the disk's files: a library's code and read-only data,
+  and a read-only `mmap` of a file (fonts, GIO's MIME cache), are shared
+  pages read from the file once, on the first touch by any process, and
+  mapped into every process that touches them after, instead of each
+  process reading the whole library into pages of its own when it loads
+  it. The cache's frames come from spare blocks it takes (up to eight, 32
+  MiB); when it is full, or a process wants a spare block and none is
+  free, its oldest block is given back whole and the processes' copies go
+  with it, to be read again on their next touch. A write to a file, or
+  truncating it, drops its pages from the cache. A process may map 384
+  runs of shared pages, up from 48, and 96 libraries. In `linux-test` the
+  glib program runs twice, and the run reads 2,577 pages into the cache
+  and maps them 3,780 times on AArch64 (2,432 and 3,623 on x86-64).
+- Linux processes may hold more than 256 MiB between them: the
+  personality takes up to 192 spare blocks of 4 MiB (768 MiB, as far as
+  RAM goes; some 560 MiB on the 1 GiB test machine), up from 64, in slots
+  after the framebuffer's, and its address space has 4 MiB for page
+  tables (`vspace 22`; an address space may now take up to 2^22 bytes,
+  up from 2^20), enough to mirror them all. `linux-test`'s big program
+  gives its 768 MiB back, forks, and has each process touch 144 MiB of
+  its own while the other holds its 144: 288 MiB at once, on both ISAs.
+  Past some 330 MiB the kernel's capability table runs out: it has a
+  slot for each page of RAM, and each page of a Linux process takes two
+  (its frame and the personality's copy).
+- The kernel's capability table fills the block it is carved from: it is
+  sized as before (a slot for each page of RAM, and 16,384 more) to pick
+  the smallest power-of-two block that holds it, and then given as many
+  slots as that block has room for, at 88 bytes each. On the 1 GiB test
+  machine that is 380,208 slots in the same 32 MiB, up from 279,104 (and
+  190,096 in 16 MiB on the 512 MiB ones, up from 139,840), with no more
+  memory taken (self-test builds keep their small pool, which
+  the self-test fills). `linux-test`'s two processes now hold 200 MiB
+  each at once, 400 MiB in all, on both ISAs.
+- A Linux process may touch nearly all of its 1 GiB window: its address
+  space object, which pays up front for its page tables, is 2 MiB (511
+  tables, each mapping 2 MiB), up from 512 KiB (127 tables, some 250 MiB).
+  It comes from a spare block, as a process's own block is 1 MiB. In
+  `linux-test`, once the big program's second process has exited, the
+  first touches 200 MiB more and holds 400 MiB on its own, on both ISAs.
+- The page cache holds up to 128 MiB (32 spare blocks), up from 32 MiB:
+  room for what a browser's libraries are read for. It still gives its
+  oldest block back whenever a process wants memory and none is free. In
+  `linux-test` a program writes a 40 MiB file to the disk (in `/home`;
+  `/tmp` is in memory) and two processes in turn map it and read every
+  page; the second reads none from the file, so the run maps at least
+  10,240 pages more than it reads (12,817 read and 24,260 mapped on
+  AArch64, 12,671 and 24,102 on x86-64; with 32 MiB the second process
+  would read every page again).
+- Firefox runs: `linux-test` installs Firefox ESR 115 from Alpine's
+  packages, with the eight libraries it adds to GTK's (NSS, NSPR, ICU,
+  SQLite, libvpx, libstdc++, ALSA and dbus-glib), some 210 MB unpacked
+  onto the disk, and runs `firefox-esr --version`, which loads libxul and
+  prints `Mozilla Firefox 115.22.0esr`, on both ISAs. What it asked of the
+  personality: `clock_getres` (every clock moves a tick at a time),
+  `readahead` (a hint, taken as done) and `/proc/self/exe`, the program's
+  path from the root, which `exec` records and Firefox finds its files
+  by. Its libraries sit beside it, found through `LD_LIBRARY_PATH`.
+- The filesystem holds 8,191 files and directories, up from 2,047: 128
+  inode blocks, of which the superblock counts those that may hold inodes.
+  Only those are read at mount, given buffers and walked by lookups; a
+  new block is counted, on the disk, before the first inode goes into it.
+  A disk with few files mounts as fast as before (a tick or two), so
+  restarts under fault injection stay quick. Its memory is now 2 MiB
+  (`memory 21`) for the buffers. The Linux test's disk is 1 GiB, the most
+  the filesystem takes, made by setting the file's length. The test
+  client tries a call up to 200 times while the server restarts, up from
+  50, which a few of 600 creates ran out of in one x86-64 run of some
+  2,400 kills.
 - `exec` copies a program's arguments and environment to its stack a piece
   at a time. Before, one longer than 4 KiB (a long `sh -c` script) ran
   past the copy buffer and stopped the personality.
