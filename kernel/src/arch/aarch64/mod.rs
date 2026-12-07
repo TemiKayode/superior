@@ -59,6 +59,159 @@ pub(super) fn platform() -> &'static platform::Platform {
 /// machine boots with no framebuffer, so the log is on the PL011 alone.
 pub fn console_hand_over() {}
 
+/// The user thread pointer (`TPIDR_EL0`) as the thread left it: user code
+/// may set it itself.
+pub fn user_tls() -> Option<u64> {
+    let v: u64;
+    // SAFETY: reading TPIDR_EL0 has no side effect.
+    unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) v, options(nostack, nomem)) };
+    Some(v)
+}
+
+/// A thread's floating-point and SIMD registers (only foreign threads
+/// have any: Superior's own code is built without them).
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct FpState {
+    q: [u128; 32],
+    fpsr: u64,
+    fpcr: u64,
+}
+
+impl FpState {
+    /// Linux's initial state: all zero (round to nearest, no traps).
+    pub const INITIAL: FpState = FpState { q: [0; 32], fpsr: 0, fpcr: 0 };
+
+    /// Word `i` of Linux's `fpsimd_context` body: `fpsr` and `fpcr`, then
+    /// each `v` register's low and high halves.
+    pub fn word(&self, i: u64) -> Option<u64> {
+        match i {
+            0 => Some(self.fpsr & 0xffff_ffff | self.fpcr << 32),
+            1..=64 => {
+                let q = self.q[(i as usize - 1) / 2];
+                Some(if i % 2 == 1 { q as u64 } else { (q >> 64) as u64 })
+            }
+            _ => None,
+        }
+    }
+
+    /// Sets word `i`. An index past the last is ignored.
+    pub fn set_word(&mut self, i: u64, v: u64) {
+        match i {
+            0 => (self.fpsr, self.fpcr) = (v & 0xffff_ffff, v >> 32),
+            1..=64 => {
+                let q = &mut self.q[(i as usize - 1) / 2];
+                *q = if i % 2 == 1 {
+                    *q & !(u64::MAX as u128) | v as u128
+                } else {
+                    *q & u64::MAX as u128 | (v as u128) << 64
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether each CPU lets user code use the FP/SIMD registers.
+static FP_ON: [core::sync::atomic::AtomicBool; superior_objects::ipc::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; superior_objects::ipc::MAX_CPUS];
+
+/// FP/SIMD for the kernel's own saves (CPACR_EL1.FPEN = 0b01), trapped at
+/// EL0 until a foreign thread runs.
+pub fn fp_cpu_init() {
+    // SAFETY: FPEN only decides which levels trap FP/SIMD instructions.
+    unsafe { core::arch::asm!("msr cpacr_el1, {}", "isb", in(reg) 1u64 << 20, options(nostack)) };
+    FP_ON[cpu_id()].store(false, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Lets user code use the FP/SIMD registers (`on`, for a foreign thread),
+/// or makes them trap.
+pub fn fp_enable(on: bool) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if FP_ON[cpu_id()].swap(on, Relaxed) != on {
+        let fpen: u64 = if on { 3 << 20 } else { 1 << 20 };
+        // SAFETY: as in `fp_cpu_init`.
+        unsafe { core::arch::asm!("msr cpacr_el1, {}", "isb", in(reg) fpen, options(nostack)) };
+    }
+}
+
+/// Saves the FP/SIMD registers into `s`.
+pub fn fp_save(s: &mut FpState) {
+    // SAFETY: `s` is 528 writable bytes, 16-byte aligned; EL1 may use
+    // FP/SIMD (FPEN is never below 0b01).
+    unsafe {
+        core::arch::asm!(
+            ".arch_extension fp",
+            ".arch_extension simd",
+            "stp q0, q1, [{s}, #0]",
+            "stp q2, q3, [{s}, #32]",
+            "stp q4, q5, [{s}, #64]",
+            "stp q6, q7, [{s}, #96]",
+            "stp q8, q9, [{s}, #128]",
+            "stp q10, q11, [{s}, #160]",
+            "stp q12, q13, [{s}, #192]",
+            "stp q14, q15, [{s}, #224]",
+            "stp q16, q17, [{s}, #256]",
+            "stp q18, q19, [{s}, #288]",
+            "stp q20, q21, [{s}, #320]",
+            "stp q22, q23, [{s}, #352]",
+            "stp q24, q25, [{s}, #384]",
+            "stp q26, q27, [{s}, #416]",
+            "stp q28, q29, [{s}, #448]",
+            "stp q30, q31, [{s}, #480]",
+            "mrs {a}, fpsr",
+            "mrs {b}, fpcr",
+            "add {s}, {s}, #512",
+            "stp {a}, {b}, [{s}]",
+            s = inout(reg) s as *mut FpState => _,
+            a = out(reg) _,
+            b = out(reg) _,
+            options(nostack)
+        )
+    };
+}
+
+/// Loads the FP/SIMD registers from `s`.
+pub fn fp_restore(s: &FpState) {
+    // SAFETY: as in `fp_save`, reading.
+    unsafe {
+        core::arch::asm!(
+            ".arch_extension fp",
+            ".arch_extension simd",
+            "ldp q0, q1, [{s}, #0]",
+            "ldp q2, q3, [{s}, #32]",
+            "ldp q4, q5, [{s}, #64]",
+            "ldp q6, q7, [{s}, #96]",
+            "ldp q8, q9, [{s}, #128]",
+            "ldp q10, q11, [{s}, #160]",
+            "ldp q12, q13, [{s}, #192]",
+            "ldp q14, q15, [{s}, #224]",
+            "ldp q16, q17, [{s}, #256]",
+            "ldp q18, q19, [{s}, #288]",
+            "ldp q20, q21, [{s}, #320]",
+            "ldp q22, q23, [{s}, #352]",
+            "ldp q24, q25, [{s}, #384]",
+            "ldp q26, q27, [{s}, #416]",
+            "ldp q28, q29, [{s}, #448]",
+            "ldp q30, q31, [{s}, #480]",
+            "add {s}, {s}, #512",
+            "ldp {a}, {b}, [{s}]",
+            "msr fpsr, {a}",
+            "msr fpcr, {b}",
+            s = inout(reg) s as *const FpState => _,
+            a = out(reg) _,
+            b = out(reg) _,
+            options(nostack)
+        )
+    };
+}
+
+/// Loads a user thread pointer into `TPIDR_EL0`.
+pub fn set_user_tls(v: u64) {
+    // SAFETY: TPIDR_EL0 is a scratch register the kernel does not use.
+    unsafe { core::arch::asm!("msr tpidr_el0, {}", in(reg) v, options(nostack, nomem)) };
+}
+
 /// Finds and turns on the IOMMU, if the machine has one.
 pub fn iommu_init() -> Option<&'static str> {
     let (base, irq) = platform().smmu?;
@@ -112,7 +265,9 @@ pub fn send_ipi(cpu: usize, ipi: Ipi) {
 pub fn start_secondaries() -> usize {
     let limit = platform().cpus.unwrap_or(MAX_CPUS).min(MAX_CPUS);
     for cpu in 1..limit {
-        let r = psci(PSCI_CPU_ON, cpu as u64, ap_start as *const () as u64, cpu as u64);
+        // Started with the MMU off, at its physical address.
+        let entry = ap_start as *const () as u64 - vm::KERNEL_OFFSET;
+        let r = psci(PSCI_CPU_ON, cpu as u64, entry, cpu as u64);
         if r != 0 {
             break;
         }
@@ -189,13 +344,16 @@ extern "C" {
 }
 
 // Boot: park secondary CPUs, set up the stack, zero .bss, build the
-// kernel's identity map (devices below 1 GiB, RAM in the second GiB, both
-// EL1-only) and turn on the MMU and caches before any Rust code runs. With
-// the MMU off every access is Device memory, where unaligned accesses fault.
+// kernel's map (devices below 1 GiB, RAM in the second GiB, both EL1-only),
+// turn on the MMU and caches and jump to the high half, where the kernel is
+// linked, before any Rust code runs. With the MMU off every access is
+// Device memory, where unaligned accesses fault. Until the jump the code
+// runs at its physical address (adrp gives physical addresses), which the
+// same tables map through TTBR0.
 //
 // MAIR: attribute 0 = Device-nGnRE, 1 = Normal write-back.
-// TCR: 48-bit VAs through TTBR0 with 4 KiB pages, inner-shareable
-// write-back walks, TTBR1 walks disabled, 40-bit physical addresses.
+// TCR: 48-bit VAs through TTBR0 and TTBR1 with 4 KiB pages,
+// inner-shareable write-back walks, 40-bit physical addresses.
 // SCTLR: MMU, caches, stack alignment checks; user mode may read the
 // cache type and use `dc zva`, and `wfi` from user mode traps.
 core::arch::global_asm!(
@@ -238,6 +396,7 @@ core::arch::global_asm!(
     "    ldr x3, ={tcr}",
     "    msr tcr_el1, x3",
     "    msr ttbr0_el1, x1",
+    "    msr ttbr1_el1, x1",
     "    isb",
     "    tlbi vmalle1",
     "    dsb ish",
@@ -245,10 +404,12 @@ core::arch::global_asm!(
     "    ldr x3, ={sctlr}",
     "    msr sctlr_el1, x3",
     "    isb",
+    "    ldr x3, ={offset}",
+    "    add sp, sp, x3",
     "    mov x0, x19",
     "    mov x1, x20",
-    "    bl {main}",
-    "    b 1b",
+    "    ldr x3, ={main}",
+    "    br x3",
     // A CPU started by PSCI, with its number in x0: its own stack (below
     // a page kept free for the first entry to user mode), the kernel's
     // tables (already built), the MMU on.
@@ -271,6 +432,7 @@ core::arch::global_asm!(
     "    adrp x1, {l0}",
     "    add x1, x1, :lo12:{l0}",
     "    msr ttbr0_el1, x1",
+    "    msr ttbr1_el1, x1",
     "    isb",
     "    tlbi vmalle1",
     "    dsb ish",
@@ -278,8 +440,11 @@ core::arch::global_asm!(
     "    ldr x3, ={sctlr}",
     "    msr sctlr_el1, x3",
     "    isb",
-    "    bl {ap_main}",
-    "    b 1b",
+    "    ldr x3, ={offset}",
+    "    add sp, sp, x3",
+    "    mov x0, x19",
+    "    ldr x3, ={ap_main}",
+    "    br x3",
     // Entered at EL2: EL1 gets the machine as if there were no EL2 (EL1
     // in AArch64, nothing trapped, the counter and timers, the GIC's
     // system registers, FP and SIMD, the PMU's counters, its own MIDR
@@ -340,6 +505,7 @@ core::arch::global_asm!(
     mair = const vm::MAIR,
     tcr = const vm::TCR,
     sctlr = const vm::SCTLR,
+    offset = const vm::KERNEL_OFFSET,
     main = sym kernel_main,
     ap_main = sym ap_main,
 );
@@ -402,7 +568,7 @@ extern "C" fn kernel_main(dtb: u64, from_el2: u64) -> ! {
 
     let mut ram = [(0u64, 0u64); fdt::MAX_RANGES];
     let n = fdt::memory(boot, &mut ram).expect("no usable device tree");
-    let kernel_end = core::ptr::addr_of!(__kernel_end) as u64;
+    let kernel_end = core::ptr::addr_of!(__kernel_end) as u64 - vm::KERNEL_OFFSET;
     // The device trees stay where they are: kept out of the RAM handed
     // out, in address order.
     let mut holes = [(boot, boot + fdt::size(boot)), (0, 0)];
@@ -461,16 +627,16 @@ extern "C" fn kernel_main(dtb: u64, from_el2: u64) -> ! {
 
 /// The log over USB, if an xHCI has a Debug Capability: found through
 /// ECAM (its first 16 buses), its registers mapped as device memory, its
-/// rings in pages of RAM (identity-mapped).
+/// rings in pages of RAM.
 fn dbc_init(p: &platform::Platform) {
     let Some(ecam) = p.ecam.filter(|&e| vm::map_device(e)) else { return };
-    let at = move |bus: u8, devfn: u8, off: u16| (ecam + ((bus as u64) << 20 | (devfn as u64) << 12 | (off as u64 & 0xffc))) as *mut u32;
+    let at = move |bus: u8, devfn: u8, off: u16| vm::phys_ptr(ecam + ((bus as u64) << 20 | (devfn as u64) << 12 | (off as u64 & 0xffc))) as *mut u32;
     // SAFETY: ECAM, mapped as device memory.
     let read = |bus, devfn, off| unsafe { core::ptr::read_volatile(at(bus, devfn, off)) };
     // SAFETY: as above.
     let write = |bus, devfn, off, v| unsafe { core::ptr::write_volatile(at(bus, devfn, off), v) };
-    let map = |pa: u64| vm::map_device(pa).then_some(pa);
-    let page = || crate::memory::user_page().map(|pa| (pa, pa as *mut u8));
+    let map = |pa: u64| vm::map_device(pa).then(|| vm::phys_ptr(pa) as u64);
+    let page = || crate::memory::user_page().map(|pa| (pa, vm::phys_ptr(pa)));
     crate::dbc::init(&crate::dbc::Pci { read: &read, write: &write, buses: 16, map: &map, page: &page }, "the PL011");
 }
 
@@ -638,7 +804,26 @@ pub fn rtc_seconds() -> Option<u64> {
     }
     // SAFETY: the PL031's data register (offset 0), read-only, at the
     // address the device tree gives.
-    Some(unsafe { core::ptr::read_volatile(base as *const u32) } as u64)
+    Some(unsafe { core::ptr::read_volatile(vm::phys_ptr(base) as *const u32) } as u64)
+}
+
+/// The TPM's TIS registers, if the device tree has one (QEMU's
+/// `tpm-tis-device`, on its platform bus: the node's address is then an
+/// offset into the bus's window).
+pub fn tpm_base() -> Option<u64> {
+    let dtb = DTB.load(core::sync::atomic::Ordering::Relaxed);
+    let (mut base, _) = fdt::find_device(dtb, b"tcg,tpm-tis-mmio")?;
+    // The bus's `ranges`: (its address, the parent's, size), one cell,
+    // then the parent's address cells, then its own size cells.
+    if let Some(r) = fdt::prop(dtb, b"qemu,platform", b"ranges") {
+        let (child, size) = r.own_cells;
+        let parent = r.parent_cells.0;
+        let window = r.cells(child as u64 + parent as u64, size).unwrap_or(0);
+        if let Some(bus) = r.cells(child as u64, parent).filter(|_| base < window) {
+            base += bus;
+        }
+    }
+    vm::map_device(base).then(|| vm::phys_ptr(base) as u64)
 }
 
 /// RNDR, if the CPU has it (FEAT_RNG: ID_AA64ISAR0_EL1 bits 63:60).

@@ -48,7 +48,7 @@
 //! CPU kicks any other that now has something better to run (see
 //! `crate::smp`).
 
-use crate::arch::vm::{self, AddressSpace, USER_BASE, USER_END};
+use crate::arch::vm::{self, AddressSpace};
 use crate::arch::{self, Args, Exit, UserFrame, iommu};
 use crate::iommu::IoFault;
 use crate::memory::{MapError, TablePool};
@@ -225,6 +225,18 @@ struct Kernel {
     fault_ep: [Option<(u16, u64)>; MAX_THREADS],
     /// Blocked in a fault call: the reply says how to resume.
     in_fault: [bool; MAX_THREADS],
+    /// That fault call is a foreign system call: its pc is past the
+    /// instruction that made it.
+    syscall_fault: [bool; MAX_THREADS],
+    /// Runs a foreign ABI: its system calls are faults (`REGS_FOREIGN`).
+    foreign: [bool; MAX_THREADS],
+    /// Its thread pointer (`REGS_SET_TLS`; on AArch64 also whatever it
+    /// put in `TPIDR_EL0` itself).
+    tls: [u64; MAX_THREADS],
+    /// A foreign thread's FPU and SIMD registers while it is not running.
+    fp: [arch::FpState; MAX_THREADS],
+    /// The thread whose FPU registers each CPU holds, if any.
+    fp_owner: [Option<Tid>; MAX_CPUS],
     /// Thread table entries in use, by a boot thread or a Thread object.
     thread_used: [bool; MAX_THREADS],
     /// Made by retype (so destroyed with its last capability).
@@ -387,6 +399,11 @@ static KERNEL: Mutex<Kernel> = Mutex::new(Kernel {
     io_mapped: no_slice(),
     fault_ep: [None; MAX_THREADS],
     in_fault: [false; MAX_THREADS],
+    syscall_fault: [false; MAX_THREADS],
+    foreign: [false; MAX_THREADS],
+    tls: [0; MAX_THREADS],
+    fp: [arch::FpState::INITIAL; MAX_THREADS],
+    fp_owner: [None; MAX_CPUS],
     thread_used: [false; MAX_THREADS],
     thread_object: [false; MAX_THREADS],
     configured: [None; MAX_THREADS],
@@ -633,6 +650,12 @@ fn save_running(k: &mut Kernel, frame: &UserFrame, syscall: bool) -> Option<Tid>
     if let Some(t) = t {
         k.frames[t as usize] = *frame;
         k.preempted[t as usize] = !syscall;
+        if let Some(tls) = arch::user_tls() {
+            k.tls[t as usize] = tls;
+        }
+        if k.fp_owner[me] == Some(t) {
+            arch::fp_save(&mut k.fp[t as usize]);
+        }
     }
     if let Some(gone) = k.ipc.settle() {
         if Some(gone) == t && syscall {
@@ -661,6 +684,15 @@ pub fn handle_syscall(frame: &mut UserFrame) -> Exit {
         return resume(guard, frame);
     };
 
+    if k.foreign[cur as usize] {
+        // Not a Superior system call: its handler (a personality server)
+        // answers it, and every register comes back as it was but for the
+        // result.
+        k.preempted[cur as usize] = true;
+        let nr = frame.foreign_syscall()[0];
+        raise_fault(k, cur, FaultKind::ForeignSyscall, nr, frame.pc(), 0);
+        return resume(guard, frame);
+    }
     let a = frame.args();
     let msg = [a.a1, a.a2, a.a3, a.a4];
     let mut reboot = false;
@@ -678,7 +710,7 @@ pub fn handle_syscall(frame: &mut UserFrame) -> Exit {
         Some(Syscall::FrameMapInto) => frame_map_into(k, cur, &a),
         Some(Syscall::Ticks) => {
             let ticks = k.stats.ticks;
-            k.ipc.set_msg_of(cur, [ticks, 0, 0, 0]);
+            k.ipc.set_msg_of(cur, [ticks, smp::online() as u64, 0, 0]);
             Ok(())
         }
         Some(Syscall::Random) => {
@@ -699,6 +731,7 @@ pub fn handle_syscall(frame: &mut UserFrame) -> Exit {
             k.ipc.set_msg_of(cur, crate::klog::read(a.a0));
             Ok(())
         }
+        Some(Syscall::ThreadRegisters) => thread_registers(k, cur, &a),
         Some(Syscall::IrqMsiMessage) => irq_msi_message(k, cur, &a),
         Some(Syscall::FrameDmaAddress) => frame_dma_address(k, cur, a.a0),
         Some(Syscall::DeviceFrame) => device_frame(k, cur, &a),
@@ -850,16 +883,6 @@ pub fn handle_fault(frame: &mut UserFrame, kind: FaultKind, code: u64, addr: u64
         return resume(guard, frame);
     };
     match k.fault_ep[cur as usize] {
-        Some((ep, badge)) => {
-            k.stats.faults_handled += 1;
-            k.in_fault[cur as usize] = true;
-            k.ipc.set_transfer(CapTransfer::NONE);
-            let msg = [kind as u64, addr, frame.pc(), code];
-            if k.ipc.call(ep, badge, msg).is_err() {
-                k.in_fault[cur as usize] = false;
-                stop_thread(k, cur, kind, addr, frame.pc());
-            }
-        }
         None if cur == ROOT_TID && rebootable() => {
             kprintln!(
                 "[fault] the Component Manager: {kind:?} at pc {:#x}, address {addr:#x}",
@@ -868,9 +891,123 @@ pub fn handle_fault(frame: &mut UserFrame, kind: FaultKind, code: u64, addr: u64
             k.stats.faults_unhandled += 1;
             guard = fast_reboot(guard, "the Component Manager failed");
         }
-        None => stop_thread(k, cur, kind, addr, frame.pc()),
+        _ => raise_fault(k, cur, kind, addr, frame.pc(), code),
     }
     resume(guard, frame)
+}
+
+/// Makes thread `cur`'s fault a `Call` to its fault handler, or stops it
+/// if it has none (or the call fails).
+fn raise_fault(k: &mut Kernel, cur: Tid, kind: FaultKind, addr: u64, pc: u64, code: u64) {
+    let Some((ep, badge)) = k.fault_ep[cur as usize] else {
+        return stop_thread(k, cur, kind, addr, pc);
+    };
+    k.stats.faults_handled += 1;
+    k.in_fault[cur as usize] = true;
+    k.syscall_fault[cur as usize] = matches!(kind, FaultKind::ForeignSyscall);
+    k.ipc.set_transfer(CapTransfer::NONE);
+    if k.ipc.call(ep, badge, [kind as u64, addr, pc, code]).is_err() {
+        k.in_fault[cur as usize] = false;
+        stop_thread(k, cur, kind, addr, pc);
+    }
+}
+
+/// `ThreadRegisters`: rdi = thread (Write right), rsi = operation, rdx =
+/// its value. See the `REGS_*` constants.
+fn thread_registers(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
+    use superior_objects::abi::{
+        REGS_BARRIER, REGS_FOREIGN, REGS_FORK_FROM, REGS_FP_GET, REGS_FP_SET, REGS_GET, REGS_SET, REGS_SET_TLS,
+        REGS_SYSCALL, REGS_SYSCALL_MORE, REGS_TLS,
+    };
+    let t = thread_cap(k, cur, f.a0)? as usize;
+    let r = k.frames[t].foreign_syscall();
+    let msg = match f.a1 {
+        REGS_SYSCALL => [r[0], r[1], r[2], r[3]],
+        REGS_SYSCALL_MORE => [r[4], r[5], r[6], r[7]],
+        REGS_SET_TLS => {
+            // A non-canonical FS base would fault in the kernel.
+            if f.a2 != 0 && !vm::is_user(f.a2) {
+                return Err(Error::InvalidArgument.code());
+            }
+            k.tls[t] = f.a2;
+            [0; 4]
+        }
+        REGS_TLS => [k.tls[t], 0, 0, 0],
+        REGS_GET => {
+            let fr = &k.frames[t];
+            let at = |n: u64| f.a2.checked_add(n).and_then(|i| fr.linux_reg(i)).unwrap_or(0);
+            [at(0), at(1), at(2), at(3)]
+        }
+        REGS_SET => {
+            // Only a thread that is not running: its frame is what it
+            // resumes with.
+            if !k.in_fault[t] && !thread_inactive(k, t as Tid) {
+                return Err(Error::IllegalOperation.code());
+            }
+            let mut frame = k.frames[t];
+            for (n, v) in [(0, f.a3), (1, f.a4)] {
+                if let Some(i) = f.a2.checked_add(n) {
+                    if !frame.set_linux_reg(i, v, vm::is_user) {
+                        return Err(Error::InvalidArgument.code());
+                    }
+                }
+            }
+            k.frames[t] = frame;
+            k.preempted[t] = true;
+            [0; 4]
+        }
+        // Its state as saved when it entered the kernel, which is what it
+        // resumes with.
+        REGS_FP_GET => {
+            let fp = &k.fp[t];
+            let at = |n: u64| f.a2.checked_add(n).and_then(|i| fp.word(i)).unwrap_or(0);
+            [at(0), at(1), at(2), at(3)]
+        }
+        REGS_FP_SET => {
+            if !k.in_fault[t] && !thread_inactive(k, t as Tid) {
+                return Err(Error::IllegalOperation.code());
+            }
+            for (n, v) in [(0, f.a3), (1, f.a4)] {
+                if let Some(i) = f.a2.checked_add(n) {
+                    k.fp[t].set_word(i, v);
+                }
+            }
+            [0; 4]
+        }
+        // Every other CPU with the address space loaded answers a
+        // shootdown (from an interrupt, after the user code it ran: a
+        // barrier), and this one is in the kernel.
+        REGS_BARRIER => {
+            if let Some(space) = space_of(k, t as Tid) {
+                smp::shootdown(space.root_pa(), false);
+            }
+            [0; 4]
+        }
+        REGS_FORK_FROM => {
+            let from = thread_cap(k, cur, f.a2)? as usize;
+            if !thread_inactive(k, t as Tid) || k.configured[t].is_none() || from == t {
+                return Err(Error::IllegalOperation.code());
+            }
+            disown(k, t as Tid);
+            let mut frame = k.frames[from];
+            frame.resume_at(frame.pc(), 0);
+            k.frames[t] = frame;
+            k.tls[t] = k.tls[from];
+            k.fp[t] = k.fp[from];
+            // Every register exactly as given, not a fresh thread's.
+            k.fresh[t] = false;
+            k.preempted[t] = true;
+            [0; 4]
+        }
+        REGS_FOREIGN if f.a2 <= 1 => {
+            k.foreign[t] = f.a2 == 1;
+            k.fp[t] = arch::FpState::INITIAL;
+            [0; 4]
+        }
+        _ => return Err(Error::InvalidArgument.code()),
+    };
+    k.ipc.set_msg_of(cur, msg);
+    Ok(())
 }
 
 /// Rebuilds the root task for a fast reboot (set by `main` once it has
@@ -1505,7 +1642,7 @@ fn apply_fault_reply(k: &mut Kernel, t: Tid) -> bool {
         x if x == FaultReply::ResumeAt as u64 => {
             // Returning to an address outside the user window could fault
             // in the kernel (a non-canonical rip on x86-64).
-            if !(USER_BASE..USER_END).contains(&msg[1]) {
+            if !vm::is_user(msg[1]) {
                 return false;
             }
             k.frames[t as usize].resume_at(msg[1], msg[2]);
@@ -1632,6 +1769,16 @@ fn resume(mut guard: KernelGuard, frame: &mut UserFrame) -> Exit {
     smp::note_loaded(space.root_pa());
     k.running[arch::cpu_id()] = Some(next);
     k.stats.resumes[arch::cpu_id()] += 1;
+    arch::set_user_tls(k.tls[n]);
+    let cpu = arch::cpu_id();
+    if k.foreign[n] {
+        arch::fp_enable(true);
+        arch::fp_restore(&k.fp[n]);
+        k.fp_owner[cpu] = Some(next);
+    } else {
+        arch::fp_enable(false);
+        k.fp_owner[cpu] = None;
+    }
     *frame = out;
     exit
 }
@@ -1957,7 +2104,7 @@ fn map_into(k: &mut Kernel, cur: Tid, slot: u64, va: u64, flags: u64, id: u16) -
     }
     // A large (device) frame is mapped as a run of pages from `va`.
     let end = va.checked_add(pages * 4096);
-    if !va.is_multiple_of(4096) || !(USER_BASE..USER_END).contains(&va) || end.is_none_or(|e| e > USER_END) {
+    if !va.is_multiple_of(4096) || !vm::is_user(va) || end.is_none_or(|e| !vm::is_user_range(va, e)) {
         return Err(Error::InvalidArgument.code());
     }
     if executable && pages > 1 {
@@ -2205,6 +2352,8 @@ fn destroy_thread(k: &mut Kernel, t: Tid) {
     k.spaces[i] = None;
     k.fault_ep[i] = None;
     k.in_fault[i] = false;
+    k.foreign[i] = false;
+    k.tls[i] = 0;
     k.sleep_until[i] = None;
     let _ = k.ipc.clear_notification(sleep_ntfn(t));
     let _ = k.ipc.reset_thread(t);
@@ -2236,9 +2385,9 @@ fn thread_configure(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
     }
     let (entry, stack_top, prio) = (f.a1, f.a2, f.a4);
     // Returning to a non-canonical address faults in the kernel: keep both
-    // addresses inside the user window.
-    if !(USER_BASE..USER_END).contains(&entry)
-        || !(USER_BASE + 16..=USER_END).contains(&stack_top)
+    // addresses inside a user window.
+    if !vm::is_user(entry)
+        || stack_top.checked_sub(16).is_none_or(|s| !vm::is_user_range(s, stack_top))
         || !stack_top.is_multiple_of(16)
     {
         return Err(Error::InvalidArgument.code());
@@ -2257,6 +2406,8 @@ fn thread_configure(k: &mut Kernel, cur: Tid, f: &Args) -> Result<(), u64> {
     k.fresh[i] = true;
     k.preempted[i] = false;
     k.fault_ep[i] = k.fault_ep[cur as usize];
+    k.foreign[i] = false;
+    k.tls[i] = 0;
     // Nor escape its budget: the new thread gets the same parameters.
     let sc = *k.ipc.sched_context(cur);
     if let Some(budget) = sc.budget {
@@ -2283,9 +2434,13 @@ fn thread_resume(k: &mut Kernel, cur: Tid, slot: u64) -> Result<(), u64> {
 fn thread_suspend(k: &mut Kernel, cur: Tid, slot: u64) -> Result<(), u64> {
     let t = thread_cap(k, cur, slot)?;
     // A cancelled fault call is simply retried on resume: the faulting
-    // instruction runs again and faults again.
-    k.in_fault[t as usize] = false;
-    k.ipc.suspend(t).map_err(|e| e.status())
+    // instruction runs again and faults again. A foreign system call's
+    // pc is past its instruction, so it is pointed back at it.
+    k.ipc.suspend(t).map_err(|e| e.status())?;
+    if core::mem::take(&mut k.in_fault[t as usize]) && k.syscall_fault[t as usize] {
+        k.frames[t as usize].rewind_syscall();
+    }
+    Ok(())
 }
 
 /// `ThreadCopyCap`: rdi = thread, rsi = caller's slot, rdx = the thread's

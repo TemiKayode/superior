@@ -58,14 +58,16 @@
 //! a service apps may use (nothing else is offered to them).
 //!
 //! Slots are in the component's own CSpace, a CNode of [`CSPACE_SLOTS`]
-//! (more, up to 256 nameable here, after a `cspace` directive).
+//! (more after a `cspace` directive, up to 2^16 nameable here).
 //! Parsing checks everything that can be checked without the bundle:
 //! unique names, slots in range and not reused, every `uses` matching
 //! some `provides`, and every lazy component providing something (or it
 //! could never start).
 
 pub const MAX_COMPONENTS: usize = 16;
-pub const MAX_CAPS: usize = 12;
+/// Capabilities a component is given (the Linux personality, with its ten
+/// files, has 17).
+pub const MAX_CAPS: usize = 24;
 /// Every component's CSpace size, in bits and slots.
 pub const CSPACE_BITS: u8 = 6;
 pub const CSPACE_SLOTS: usize = 1 << CSPACE_BITS;
@@ -137,6 +139,11 @@ pub enum CapKind<'a> {
     /// slots from this one on, as many as there are. For the Memory
     /// Server.
     Spare,
+    /// A file of the bundle, copied into pages of the component's own
+    /// memory, in consecutive slots from this one (the last page padded
+    /// with zeros): data a component reads, like the Linux personality's
+    /// programs.
+    File(&'a str),
 }
 
 /// Most `app-service` lines.
@@ -148,7 +155,7 @@ pub const MAX_SHARED_PAGES: u8 = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CapSpec<'a> {
     pub kind: CapKind<'a>,
-    pub slot: u8,
+    pub slot: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,7 +189,8 @@ pub struct Component<'a> {
     pub install_control: bool,
     /// May start `start launch` components.
     pub launch_control: bool,
-    /// The icon a launcher shows for it (the toolkit's names), if any.
+    /// The icon a launcher shows for it (one of the toolkit's names, or an
+    /// image file in its bundle, `superior_objects::image`), if any.
     pub icon: &'a str,
     pub caps: [Option<CapSpec<'a>>; MAX_CAPS],
 }
@@ -355,10 +363,10 @@ impl<'a> Manifest<'a> {
             };
             // Slots past the usual CSpace are for a component whose
             // `cspace` directive, earlier, made it larger.
-            let slots = (1usize << c.cspace_bits).min(256);
-            let slot = |w: &'a str| -> Result<u8, ParseError<'a>> {
+            let slots = (1usize << c.cspace_bits).min(1 << 16);
+            let slot = |w: &'a str| -> Result<u16, ParseError<'a>> {
                 match w.parse::<usize>() {
-                    Ok(s) if s < slots => Ok(s as u8),
+                    Ok(s) if s < slots => Ok(s as u16),
                     _ => Err(err("slot out of range", w)),
                 }
             };
@@ -488,6 +496,10 @@ impl<'a> Manifest<'a> {
                 }
                 "notification" => Some((CapKind::Notification, arg("notification needs a slot")?)),
                 "control" => Some((CapKind::Control, arg("control needs a slot")?)),
+                "file" => {
+                    let f = arg("file needs a bundle entry")?;
+                    Some((CapKind::File(f), arg("file needs a slot")?))
+                }
                 "state" => {
                     if c.caps().any(|x| x.kind == CapKind::State) {
                         return Err(err("only one state page per component", key));

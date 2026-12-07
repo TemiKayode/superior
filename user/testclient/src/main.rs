@@ -5139,7 +5139,9 @@ fn translucence(x: u64, y: u64) -> u64 {
 }
 
 /// Window A of the window style test: decorated, opaque; the host drags
-/// it by its title bar.
+/// it by its title bar. Once window B is closed (and its picture taken),
+/// A moves under the pointer, which stays where B's close box was: A must
+/// be told where the pointer is in it; then away, and told it left.
 fn styled_first() -> ! {
     let mut t = Checks(0, "windows");
     let mut w = TestWindow { id: 0, size: (300, 200), at: (100, 120), phase: 0, window: None };
@@ -5148,15 +5150,22 @@ fn styled_first() -> ! {
     let r = open_styled(&mut w, window::DECORATED);
     t.check(r[0] == 0 && listen(&w), format_args!("window A shown, decorated"));
     let mut pointed = 0;
+    // 0 until dragged; 1 waiting for B to go; 2 moved under the pointer;
+    // 3 moved away from it; 4 done.
+    let mut stage = 0;
+    let move_to = |w: &TestWindow, x: u64, y: u64| {
+        let n = w.window.unwrap_or(u64::MAX);
+        window_call(window::move_to(n, x | y << 16), None).map(|m| m[0])
+    };
     loop {
         wait_events(5);
         while let Some(e) = next_event(&w) {
-            match e {
+            match (stage, e) {
                 // The pointer may cross it on its way to the title bar; from
                 // the press there (which gives it the focus) it gets none.
-                WindowEvent::Focus(true) => pointed = 0,
-                WindowEvent::Pointer(..) => pointed += 1,
-                WindowEvent::Moved(x, y) => {
+                (0, WindowEvent::Focus(true)) => pointed = 0,
+                (0, WindowEvent::Pointer(..)) => pointed += 1,
+                (0, WindowEvent::Moved(x, y)) => {
                     settled();
                     t.check(
                         (x, y) == (300, 270) && pointed == 0,
@@ -5165,9 +5174,32 @@ fn styled_first() -> ! {
                              and no pointer events of its own ({pointed}): picture 2 on the screen"
                         ),
                     );
+                    stage = 1;
+                }
+                (2, WindowEvent::Pointer(x, y, b)) => {
+                    t.check(
+                        (x, y, b) == (130, 60, 0),
+                        format_args!("window A moved under the still pointer and was told it is at ({x}, {y}) in it"),
+                    );
+                    let r = move_to(&w, 300, 270);
+                    t.check(r == Ok(OK), format_args!("window A moved away from the pointer"));
+                    stage = 3;
+                }
+                (3, WindowEvent::Leave) => {
+                    t.check(true, format_args!("window A was told the still pointer left it"));
+                    stage = 4;
                 }
                 _ => {}
             }
+        }
+        if stage == 1 && window_info()[3] == 1 {
+            // B is gone: once its picture is taken, A moves under the
+            // pointer, still at (610, 210) where B's close box was.
+            superior_sys::sleep(SCREENSHOT_TICKS);
+            while next_event(&w).is_some() {}
+            let r = move_to(&w, 480, 150);
+            t.check(r == Ok(OK), format_args!("window A moved to (480, 150), under the pointer"));
+            stage = 2;
         }
     }
 }
@@ -5217,7 +5249,9 @@ fn styled_second() -> ! {
                     r == Ok([0; 4]) && window_info()[3] == 1,
                     format_args!("window B closed from its close box: picture 3 on the screen"),
                 );
-                superior_sys::sleep(SCREENSHOT_TICKS);
+                // Time for the picture, then for window A to move under the
+                // pointer and away.
+                superior_sys::sleep(3 * SCREENSHOT_TICKS);
                 say!("windows: done ({} failed)", t.0);
                 syscall(Syscall::Call, DESKTOP_CONTROL, [OP_SHUTDOWN, t.0, 0, 0]);
                 superior_sys::park()
@@ -5252,8 +5286,8 @@ fn window_watcher(test: &str, what: &str) -> ! {
 /// The desktop shell test's watcher (`arg 40`, boot/panel.manifest), a
 /// window manager too, to see what the panel does: both apps minimised,
 /// then the greeter closed (Hello still minimised), then the greeter
-/// launched again with the focus; then it shuts the system down (after
-/// the host's last screenshot).
+/// launched again with the focus; then, once the panel has chosen French,
+/// it shuts the system down (after the host's last screenshot).
 fn panel_watcher() -> ! {
     // The greeter's and Hello's windows: whether each is shown, minimised
     // and has the focus, as the compositor lists them to a manager.
@@ -5290,17 +5324,20 @@ fn panel_watcher() -> ! {
         if apps() == steps[at].1 {
             say!("panel test: {} (step {})", steps[at].0, at + 1);
             at += 1;
-            if at == 3 {
-                // Keys type as on a Dvorak keyboard from now on (a
-                // manager's call).
-                let r = window_call(window::set_layout(window::LAYOUT_DVORAK), None).map_or(u64::MAX, |m| m[0]);
+            if at == 5 {
+                // The layout the panel's keyboard menu chose.
                 let l = window_call(window::layout(), None).map_or(u64::MAX, |m| m[1]);
-                say!("panel test: keyboard layout {l} (status {r})");
+                say!("panel test: keyboard layout {l}");
             }
         }
         superior_sys::sleep(5);
     }
-    superior_sys::sleep(SCREENSHOT_TICKS);
+    // Accented letters are typed on French (layout 3) at the end.
+    while window_call(window::layout(), None).map_or(u64::MAX, |m| m[1]) != 3 {
+        superior_sys::sleep(5);
+    }
+    say!("panel test: keyboard layout 3");
+    superior_sys::sleep(2 * SCREENSHOT_TICKS);
     syscall(Syscall::Call, DESKTOP_CONTROL, [OP_SHUTDOWN, 0, 0, 0]);
     superior_sys::park()
 }
@@ -5771,7 +5808,7 @@ fn ab_client(role: u64) -> ! {
 /// package store, each laid out as a store slot: 0 the app signed by
 /// another key, 1 the app changed after signing, 2 an app that uses the
 /// disk, 3 one that asks for a device, 4 one that asks to install
-/// packages itself, 5 the app.
+/// packages itself, 5 the app (version 1), 6 and 7 its versions 2 and 3.
 const PACKAGE_DOWNLOADS: u64 =
     superior_objects::package::FIRST + superior_objects::package::COUNT as u64 * superior_objects::package::SECTORS;
 /// The installer's `report` service, which the app calls.
@@ -5783,58 +5820,74 @@ const APP_HELLO: u64 = 0xa99;
 /// it had downloaded it, and asks the manager to install it: the
 /// manager's answer.
 fn install_download(k: u64) -> u64 {
-    store_download(k, None)
+    match write_download(k) {
+        Ok(slot) => manager([install::OP_INSTALL, slot, 0, 0])[0],
+        Err(e) => e,
+    }
 }
 
-/// Writes download `k` into a free store slot and asks the manager to
-/// install it there or, with `upgrade`, to have it replace the package in
-/// that store slot.
-fn store_download(k: u64, upgrade: Option<u64>) -> u64 {
+/// Copies download `k` into a free store slot, and asks the manager to
+/// put it in place of the version installed: the manager's answer.
+fn upgrade_download(k: u64) -> [u64; 4] {
+    match write_download(k) {
+        Ok(slot) => manager([install::OP_UPGRADE, slot, 0, 0]),
+        Err(e) => [e, 0, 0, 0],
+    }
+}
+
+/// Copies download `k` into a free store slot: the slot, or the status
+/// that stopped it.
+fn write_download(k: u64) -> Result<u64, u64> {
     use superior_objects::package;
     let r = manager([install::OP_PACKAGE_SLOT, 0, 0, 0]);
     if r[0] != Status::Ok as u64 {
-        return r[0];
+        return Err(r[0]);
     }
     let (from, to) = (PACKAGE_DOWNLOADS + k * package::SECTORS, r[2]);
     if !disk(block::READ, from, 1) {
-        return Status::DeviceError as u64;
+        return Err(Status::DeviceError as u64);
     }
     // SAFETY: the buffer is mapped; its first sector is the header.
     let header: [u8; 512] = unsafe { *(BUFFER_VA as *const [u8; 512]) };
     let Some(len) = package::length(&header) else {
-        return Status::NotFound as u64;
+        return Err(Status::NotFound as u64);
     };
     let sectors = 1 + len.div_ceil(512) as u64;
     let mut done = 0;
     while done < sectors {
         let n = (sectors - done).min(8);
         if !disk(block::READ, from + done, n) || !disk(block::WRITE, to + done, n) {
-            return Status::DeviceError as u64;
+            return Err(Status::DeviceError as u64);
         }
         done += n;
     }
     if syscall(Syscall::Call, BLOCK, [block::FLUSH, 0, 0, 0]).msg[0] != Status::Ok as u64 {
-        return Status::DeviceError as u64;
+        return Err(Status::DeviceError as u64);
     }
-    match upgrade {
-        Some(old) => manager([install::OP_UPGRADE, r[1], old, 0])[0],
-        None => manager([install::OP_INSTALL, r[1], 0, 0])[0],
-    }
+    Ok(r[1])
 }
 
 /// Waits for the app to call `report`, and answers it: whether it said
 /// hello.
 fn app_calls() -> bool {
+    app_version() == Some(1)
+}
+
+/// Waits for the app to call `report`, and answers it: the version it
+/// says it is, if it said hello.
+fn app_version() -> Option<u64> {
     let call = syscall(Syscall::Recv, REPORT, [0; 4]);
     syscall(Syscall::Reply, 0, [0; 4]);
-    call.status == 0 && call.msg[0] == APP_HELLO
+    (call.status == 0 && call.msg[0] == APP_HELLO).then_some(call.msg[1])
 }
 
 /// The package test's installer (role 35): it counts its boots in sector
-/// 1 of the disk. Boot 1 has five bad packages refused and installs the
-/// app; boot 2 finds it installed from the store, upgrades it to version
-/// 2, is refused going back to version 1, and uninstalls it; boot 3 finds
-/// nothing installed.
+/// 1 of the disk. Boot 1 has five bad packages refused, installs the app,
+/// upgrades it to version 2, has version 1 refused in its place, and
+/// leaves version 3 written to the store but not installed, as an
+/// upgrade cut short would; boot 2 finds version 3 installed from the
+/// store in place of version 2, and uninstalls it; boot 3 finds nothing
+/// installed.
 fn install_client() -> ! {
     let mut t = Checks(0, "packages");
     let ok = Status::Ok as u64;
@@ -5873,25 +5926,32 @@ fn install_client() -> ! {
             t.check(r == Status::InUse as u64, format_args!("installing it twice is refused (status {r})"));
             let now = manager([install::OP_PACKAGES, 0, 0, 0])[1];
             t.check(now == 1, format_args!("the store holds the app alone"));
+            // Version 2 in place of version 1.
+            let r = upgrade_download(6);
+            t.check(
+                r[0] == ok && r[2] == 0,
+                format_args!("version 2 replaces version 1 (status {}, slot {} replaced)", r[0], r[2] as i64),
+            );
+            let v = app_version();
+            t.check(v == Some(2), format_args!("the app runs as version 2 ({})", v.unwrap_or(0)));
+            let now = manager([install::OP_PACKAGES, 0, 0, 0])[1];
+            t.check(now == 0b10, format_args!("the store holds version 2 alone ({now:#b})"));
+            // Back to version 1: refused.
+            let r = upgrade_download(5)[0];
+            let now = manager([install::OP_PACKAGES, 0, 0, 0])[1];
+            t.check(
+                r == Status::Denied as u64 && now == 0b10,
+                format_args!("an older version is refused in its place (status {r})"),
+            );
+            // Version 3 written, the machine stopped before asking.
+            let w = write_download(7);
+            t.check(w == Ok(0), format_args!("version 3 is written to the store and left there"));
         }
         1 => {
             t.check(installed[1] == 1, format_args!("the app was installed at boot from the store"));
-            t.check(app_calls(), format_args!("it runs, and calls the installer"));
-            // Version 2 goes into the free slot 1 and replaces slot 0's.
-            let r = store_download(6, Some(0));
-            let now = manager([install::OP_PACKAGES, 0, 0, 0])[1];
-            t.check(r == ok && now == 0b10, format_args!("the app is upgraded to version 2 (status {r}, slots {now:#b})"));
-            t.check(app_calls(), format_args!("the upgraded app runs, and calls the installer"));
-            // Version 1 again, into slot 0: older, so refused; version 2
-            // is installed again.
-            let r = store_download(7, Some(1));
-            let now = manager([install::OP_PACKAGES, 0, 0, 0])[1];
-            t.check(
-                r == Status::Invalid as u64 && now == 0b10,
-                format_args!("going back to version 1 is refused (status {r}, slots {now:#b})"),
-            );
-            t.check(app_calls(), format_args!("version 2 runs again, and calls the installer"));
-            let r = manager([install::OP_UNINSTALL, 1, 0, 0])[0];
+            let v = app_version();
+            t.check(v == Some(3), format_args!("it runs as version 3, the newer left in the store ({})", v.unwrap_or(0)));
+            let r = manager([install::OP_UNINSTALL, 0, 0, 0])[0];
             let now = manager([install::OP_PACKAGES, 0, 0, 0])[1];
             t.check(r == ok && now == 0, format_args!("the app is uninstalled (status {r})"));
         }
@@ -5903,11 +5963,11 @@ fn install_client() -> ! {
     superior_sys::park()
 }
 
-/// The package test's app (role 36), installed from a package: it calls
-/// the installer's `report` service (slot 0), then waits to be
-/// uninstalled.
-fn app_client() -> ! {
-    syscall(Syscall::Call, 0, [APP_HELLO, 0, 0, 0]);
+/// The package test's app (version 1 as role 36, 2 and 3 as roles 44
+/// and 45), installed from a package: it calls the installer's `report`
+/// service (slot 0) with its version, then waits to be uninstalled.
+fn app_client(version: u64) -> ! {
+    syscall(Syscall::Call, 0, [APP_HELLO, version, 0, 0]);
     superior_sys::park()
 }
 
@@ -5950,13 +6010,16 @@ pub extern "C" fn _start(role: u64) -> ! {
         31 => suspend_client(),
         32..=34 => ab_client(role),
         35 => install_client(),
-        36 => app_client(),
+        36 => app_client(1),
+        44 => app_client(2),
+        45 => app_client(3),
         37 => styled_first(),
         38 => styled_second(),
         39 => window_watcher("toolkit", "the greeter's window"),
         40 => panel_watcher(),
         41 => wifi_client(),
         42 => window_watcher("widgets", "the List window"),
+        43 => window_watcher("notes", "the Notes window"),
         _ => probe(),
     }
 }

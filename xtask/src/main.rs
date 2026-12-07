@@ -105,6 +105,7 @@ impl Arch {
 }
 
 /// A bootable kernel for one architecture.
+#[derive(Clone)]
 struct Image {
     path: PathBuf,
     arch: Arch,
@@ -126,6 +127,9 @@ struct Image {
     /// A virtio network device standing in for a Wi-Fi radio: its frames
     /// go over UDP to the test's access point (the Wi-Fi test).
     radio: bool,
+    /// x86-64: a CPU with AVX (QEMU's "max"), whose state the Linux
+    /// personality's signal frames carry (the Linux tests).
+    avx: bool,
     /// A USB keyboard on an xHCI controller, typed on through QEMU's
     /// monitor (the keyboard test).
     keyboard: bool,
@@ -144,6 +148,9 @@ struct Image {
     /// QEMU's bochs-display as the only display, and its monitor to take
     /// screenshots through (the display test).
     display: bool,
+    /// With `display`: a virtio GPU in its place (virtio-vga on x86, for
+    /// the bootloader's BIOS), which has a cursor plane (the cursor test).
+    gpu: bool,
     /// QEMU's ENSONIQ AudioPCI, recording what it plays to this WAV file
     /// (the audio test).
     audio: Option<PathBuf>,
@@ -160,6 +167,12 @@ struct Image {
     highmem: bool,
     /// QEMU's `-smp` in place of the usual CPU count (a CPU topology).
     smp: Option<&'static str>,
+    /// UEFI: the firmware's variable store (a writable copy), for Secure
+    /// Boot's enrolled keys.
+    vars: Option<PathBuf>,
+    /// AArch64 UEFI: firmware in place of QEMU's edk2 (one built with
+    /// Secure Boot).
+    firmware: Option<PathBuf>,
 }
 
 /// The disk drivers, each with the PCI function its test disk appears as
@@ -216,10 +229,12 @@ fn main() -> ExitCode {
                         .and_then(|_| display_test(a))
                         .and_then(|_| desktop_test(a))
                         .and_then(|_| windows_test(a))
+                        .and_then(|_| cursor_test(a))
                         .and_then(|_| toolkit_test(a))
                         .and_then(|_| panel_test(a))
                         .and_then(|_| resize_test(a))
                         .and_then(|_| widgets_test(a))
+                        .and_then(|_| notes_test(a))
                         .and_then(|_| input_test(a))
                         .and_then(|_| audio_test(a))
                         .and_then(|_| tcp_test(a))
@@ -227,8 +242,13 @@ fn main() -> ExitCode {
                         .and_then(|_| hotplug_test(a))
                         .and_then(|_| suspend_test(a))
                         .and_then(|_| verified_boot_test(a))
+                        .and_then(|_| tpm_test(a))
+                        .and_then(|_| secure_boot_test(a))
                         .and_then(|_| ab_test(a))
+                        .and_then(|_| update_test(a))
                         .and_then(|_| packages_test(a))
+                        .and_then(|_| image_with(false, a, "linux"))
+                        .and_then(|img| linux_test(&img))
                         .and_then(|_| image(false, a))
                         .and_then(|img| shell_session(&img))
                 })
@@ -265,10 +285,12 @@ fn main() -> ExitCode {
         Some("display-test") => display_test(arch),
         Some("desktop-test") => desktop_test(arch),
         Some("windows-test") => windows_test(arch),
+        Some("cursor-test") => cursor_test(arch),
         Some("toolkit-test") => toolkit_test(arch),
         Some("panel-test") => panel_test(arch),
         Some("resize-test") => resize_test(arch),
         Some("widgets-test") => widgets_test(arch),
+        Some("notes-test") => notes_test(arch),
         Some("input-test") => input_test(arch),
         Some("audio-test") => audio_test(arch),
         Some("tcp-test") => tcp_test(arch),
@@ -276,17 +298,21 @@ fn main() -> ExitCode {
         Some("hotplug-test") => hotplug_test(arch),
         Some("suspend-test") => suspend_test(arch),
         Some("verified-boot-test") => verified_boot_test(arch),
+        Some("tpm-test") => tpm_test(arch),
+        Some("secure-boot-test") => secure_boot_test(arch),
         Some("ab-test") => ab_test(arch),
+        Some("update-test") => update_test(arch),
         Some("packages-test") => packages_test(arch),
         Some("memory-test") => {
             image_with(false, arch, "memory").and_then(|img| memory_test(&img))
         }
+        Some("linux-test") => image_with(false, arch, "linux").and_then(|img| linux_test(&img)),
         Some("reboot-test") => {
             image_with(false, arch, "reboot").and_then(|img| reboot_test(&img))
         }
         Some("bench") => image(false, Arch::X86_64).and_then(|img| bench(&img)),
         _ => Err(
-            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | toolkit-test | panel-test | resize-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | ab-test | packages-test | bench | sel4-test> [x86_64 | aarch64]"
+            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | bench | sel4-test> [x86_64 | aarch64]"
                 .into(),
         ),
     });
@@ -376,6 +402,8 @@ fn host_tests() -> Result<(), String> {
         "-p",
         "superior-toolkit",
         "-p",
+        "superior-console",
+        "-p",
         "superior-wifi",
     ]))?;
     println!("== model check and long simulation (release)");
@@ -428,7 +456,7 @@ const LINUX_SOURCES: [(&str, &str, &str); 5] = [
 /// a network test's, the display tests', or the audio test's.
 fn linux_driver(manifest: &str) -> Option<&'static str> {
     match manifest {
-        "display" | "desktop" | "input" | "windows" | "toolkit" | "panel" | "resize" | "widgets" => Some("bochs"),
+        "display" | "desktop" | "input" | "windows" | "toolkit" | "panel" | "resize" | "widgets" | "notes" => Some("bochs"),
         "audio" => Some("es1370"),
         _ => linux_nic(manifest).map(|l| l.0),
     }
@@ -458,6 +486,653 @@ fn linux_nic(manifest: &str) -> Option<(&'static str, &'static str)> {
         "lde-e100" => Some(("e100", "i82557b,netdev=n0")),
         _ => None,
     }
+}
+
+/// Where the Linux personality's programs come from: Alpine Linux 3.18 (no
+/// longer updated, so its packages stay as they are).
+const ALPINE: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.18/main";
+
+/// The packages, for each ISA: (Alpine's name for the ISA, package, its
+/// SHA-256, the file taken from it, its name in the bundle).
+const ALPINE_PACKAGES: [(&str, &str, &str, &str, &str); 8] = [
+    ("x86_64", "busybox-1.36.1-r7", "d2cdd10ad7dce8e8ed48e100679b182646344dab8e07c1ea972d9eb6f9d809d7", "bin/busybox", "busybox"),
+    ("x86_64", "musl-1.2.4-r3", "466e1e985756113655b65f49a4c5fb0013fd4da682fbef3dac91ec44ae986f0a", "lib/ld-musl-x86_64.so.1", "ld-musl"),
+    ("x86_64", "pigz-2.7-r3", "d7cdca4f05916018a242a7bfaffb13318bcc079d92a6076f50083250052f3731", "usr/bin/pigz", "pigz"),
+    ("x86_64", "zlib-1.2.13-r1", "5a25eef56ef21fca1749a3a298062821d5b4e465aa7815192a076adc54f8e778", "lib/libz.so.1.2.13", "libz"),
+    ("aarch64", "busybox-1.36.1-r7", "9ecc170cae8289a86597a057670bbdc8cc4b3db327b4006f04000890711edf1d", "bin/busybox", "busybox"),
+    ("aarch64", "musl-1.2.4-r3", "d9674ebd60a55330fcca142a02e7e3e5a9ee889d65dc929311f53f735c5c8ac5", "lib/ld-musl-aarch64.so.1", "ld-musl"),
+    ("aarch64", "pigz-2.7-r3", "3baf210c43ab8c8e38af17557ea0016bcf8e71527728217fbcab3aa58167b531", "usr/bin/pigz", "pigz"),
+    ("aarch64", "zlib-1.2.13-r1", "4e8cbd2d87633f9b1d469b8f8f0edb3a0371b99f7cae7adeb86cecea52fe3466", "lib/libz.so.1.2.13", "libz"),
+];
+
+/// BusyBox, musl's dynamic linker (which is also its C library), pigz and
+/// zlib, as Alpine builds them for `arch`, unmodified, with their names
+/// in the bundle: each package downloaded once and checked against its
+/// pinned hash every time.
+fn alpine_files(arch: Arch) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let isa = if arch == Arch::X86_64 { "x86_64" } else { "aarch64" };
+    let dir = root().join("target/linux/alpine");
+    let mut out = Vec::new();
+    for &(_, package, sha256, file, name) in ALPINE_PACKAGES.iter().filter(|p| p.0 == isa) {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let apk = dir.join(format!("{package}-{isa}.apk"));
+        if !apk.exists() {
+            println!("== fetching Alpine's {package} ({isa})");
+            let url = format!("{ALPINE}/{isa}/{package}.apk");
+            run(Command::new("curl").args(["-sSfL", "-o"]).arg(&apk).arg(&url))?;
+        }
+        let bytes = std::fs::read(&apk).map_err(|e| format!("reading {}: {e}", apk.display()))?;
+        let hash: String = superior_objects::crypto::sha2::sha256(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        if hash != sha256 {
+            return Err(format!("{} is not Alpine's {package}: delete it to fetch it again", apk.display()));
+        }
+        // An apk is gzipped tar segments one after another.
+        let to = dir.join(isa);
+        std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
+        run(Command::new("tar").arg("-xzf").arg(&apk).arg("-C").arg(&to).arg(file))?;
+        let path = to.join(file);
+        out.push((name.to_string(), std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?));
+    }
+    Ok(out)
+}
+
+/// The toolchain the Linux personality runs: tcc (Alpine 3.22's, the first
+/// with it, in community), which compiles, assembles and links C, and
+/// make, with musl's headers and start files (Alpine 3.18's, as its musl).
+/// (Alpine's repository, package, its SHA-256, and the files taken: to a
+/// bundle file of the name given, or, for a name starting with `/`, into
+/// the toolchain's archive at that path.)
+type ToolPackage = (&'static str, &'static str, &'static str, &'static [(&'static str, &'static str)]);
+const TOOLCHAIN_X86_64: [ToolPackage; 6] = [
+    ("v3.22/community", "tcc-0.9.27_git20250106-r0", "db4720f2f9c6c5cf46812d52af151cbeaa95c0e4676aa956b3e57b2c3ad9802a", &[("usr/bin/tcc", "tcc")]),
+    ("v3.22/community", "tcc-libs-0.9.27_git20250106-r0", "f0d06346af0ffd0d4bca073d56b51e6baaa2825b82996a58ddf6a31dba5df2d0", &[("usr/lib/libtcc.so", "libtcc")]),
+    ("v3.22/community", "tcc-libs-static-0.9.27_git20250106-r0", "2aab7f70b8f8918ebe431f9b77193a6f43b72c9206b0e5c7b35fe3975e64f3a9", TCC_RUNTIME),
+    ("v3.22/community", "tcc-dev-0.9.27_git20250106-r0", "5bd123d6b22a9e39c5e26a79759573c47243dd1d04bcdc26ce8275ca35fd91f7", TCC_HEADERS),
+    ("v3.18/main", "make-4.4.1-r1", "139e1d308ed231bd6c3b35db9c8bee88f732609817524663dfeb7ecc3d7445c8", &[("usr/bin/make", "make")]),
+    ("v3.18/main", "musl-dev-1.2.4-r3", "d288f1cae4a503826df1ecff8d4c3818b8c765d3e4c63d397fddd3b52de3c17b", MUSL_DEV),
+];
+const TOOLCHAIN_AARCH64: [ToolPackage; 6] = [
+    ("v3.22/community", "tcc-0.9.27_git20250106-r0", "556e5a32cb2b7270c0007039143a905160b7dbadd3deca7e3710c760623a50dc", &[("usr/bin/tcc", "tcc")]),
+    ("v3.22/community", "tcc-libs-0.9.27_git20250106-r0", "93e9707704d398f88c2292d115db22f5a10a98d87e0fbf466940e06ca4a386fb", &[("usr/lib/libtcc.so", "libtcc")]),
+    ("v3.22/community", "tcc-libs-static-0.9.27_git20250106-r0", "5dc97008751c0770cad9ad94c29cc5bf2a19e555fd37313b3eb256aabe973245", TCC_RUNTIME),
+    ("v3.22/community", "tcc-dev-0.9.27_git20250106-r0", "b51ebbadc4f91f1c102f183bad9b60aac3d26bf22f22e66ce2b3e68f72c516de", TCC_HEADERS),
+    ("v3.18/main", "make-4.4.1-r1", "e38ee3a4189d098a3b35b937670fb2e5a2e0e1712c5c74924cc474aaeaf44977", &[("usr/bin/make", "make")]),
+    ("v3.18/main", "musl-dev-1.2.4-r3", "2965901b73567405ce95f396884b8e01558dc0ab4232b6d68e5a87f2c84e046c", MUSL_DEV),
+];
+const TCC_RUNTIME: &[(&str, &str)] = &[("usr/lib/tcc/libtcc1.a", "/usr/lib/tcc/libtcc1.a")];
+const TCC_HEADERS: &[(&str, &str)] = &[
+    ("usr/lib/tcc/include/stdarg.h", "/usr/lib/tcc/include/stdarg.h"),
+    ("usr/lib/tcc/include/stddef.h", "/usr/lib/tcc/include/stddef.h"),
+    ("usr/lib/tcc/include/stdbool.h", "/usr/lib/tcc/include/stdbool.h"),
+    ("usr/lib/tcc/include/float.h", "/usr/lib/tcc/include/float.h"),
+    ("usr/lib/tcc/include/tccdefs.h", "/usr/lib/tcc/include/tccdefs.h"),
+];
+/// Enough of musl's headers for `stdio.h`, and its start files.
+const MUSL_DEV: &[(&str, &str)] = &[
+    ("usr/include/stdio.h", "/usr/include/stdio.h"),
+    ("usr/include/features.h", "/usr/include/features.h"),
+    ("usr/include/bits/alltypes.h", "/usr/include/bits/alltypes.h"),
+    ("usr/lib/crt1.o", "/usr/lib/crt1.o"),
+    ("usr/lib/crti.o", "/usr/lib/crti.o"),
+    ("usr/lib/crtn.o", "/usr/lib/crtn.o"),
+];
+
+/// The toolchain's bundle files: tcc, its library, make, and `tools`, an
+/// archive (ustar) of the rest, with `/usr/lib/libc.so` linked to musl's
+/// dynamic linker (its C library) as Alpine has it. Each package
+/// downloaded once and checked against its pinned hash every time.
+fn toolchain_files(arch: Arch) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let (isa, packages) = match arch {
+        Arch::X86_64 => ("x86_64", &TOOLCHAIN_X86_64),
+        Arch::Aarch64 => ("aarch64", &TOOLCHAIN_AARCH64),
+    };
+    let dir = root().join("target/linux/alpine");
+    let mut out = Vec::new();
+    let mut archive = Vec::new();
+    for &(repo, package, sha256, files) in packages {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let apk = dir.join(format!("{package}-{isa}.apk"));
+        if !apk.exists() {
+            println!("== fetching Alpine's {package} ({isa})");
+            let url = format!("https://dl-cdn.alpinelinux.org/alpine/{repo}/{isa}/{package}.apk");
+            run(Command::new("curl").args(["-sSfL", "-o"]).arg(&apk).arg(&url))?;
+        }
+        let bytes = std::fs::read(&apk).map_err(|e| format!("reading {}: {e}", apk.display()))?;
+        let hash: String = superior_objects::crypto::sha2::sha256(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        if hash != sha256 {
+            return Err(format!("{} is not Alpine's {package}: delete it to fetch it again", apk.display()));
+        }
+        let to = dir.join(isa).join(package);
+        std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
+        let mut tar = Command::new("tar");
+        tar.arg("-xzf").arg(&apk).arg("-C").arg(&to);
+        files.iter().for_each(|(file, _)| _ = tar.arg(file));
+        run(&mut tar)?;
+        for (file, name) in files {
+            let path = to.join(file);
+            let data = std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+            match name.strip_prefix('/') {
+                Some(at) => ustar_entry(&mut archive, at, &data, None)?,
+                None => out.push((name.to_string(), data)),
+            }
+        }
+    }
+    ustar_entry(&mut archive, "usr/lib/libc.so", &[], Some(&format!("/lib/ld-musl-{isa}.so.1")))?;
+    archive.extend([0u8; 1024]);
+    out.push(("tools".to_string(), archive));
+    Ok(out)
+}
+
+/// Appends a ustar entry to `archive`: a file holding `data`, or a
+/// symbolic link to `link`.
+fn ustar_entry(archive: &mut Vec<u8>, name: &str, data: &[u8], link: Option<&str>) -> Result<(), String> {
+    let mut h = [0u8; 512];
+    let mut put = |at: usize, s: &[u8]| h[at..at + s.len()].copy_from_slice(s);
+    if name.len() >= 100 || link.is_some_and(|l| l.len() >= 100) {
+        return Err(format!("{name}: too long a name for the toolchain's archive"));
+    }
+    put(0, name.as_bytes());
+    put(100, b"0000755\0");
+    put(108, b"0000000\0");
+    put(116, b"0000000\0");
+    put(124, format!("{:011o}\0", data.len()).as_bytes());
+    put(136, b"00000000000\0");
+    put(148, b"        ");
+    put(156, if link.is_some() { b"2" } else { b"0" });
+    put(157, link.unwrap_or("").as_bytes());
+    put(257, b"ustar\x0000");
+    let sum: u32 = h.iter().map(|&b| b as u32).sum();
+    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    archive.extend(h);
+    archive.extend(data);
+    archive.resize(archive.len().next_multiple_of(512), 0);
+    Ok(())
+}
+
+/// Where the Linux personality's glibc programs come from: Debian 12
+/// (bookworm), from the snapshot archive, so the URLs stay.
+const DEBIAN: &str = "https://snapshot.debian.org/archive/debian/20261115T000000Z/pool/main";
+
+/// Debian's packages, for each ISA: (Debian's name for the ISA, package's
+/// path in the pool, its SHA-256, and the files taken from it with their
+/// names in the bundle). glibc 2.36's dynamic linker and C library, and
+/// GNU hello, linked against them alone.
+type DebianPackage = (&'static str, &'static str, &'static str, &'static [(&'static str, &'static str)]);
+const DEBIAN_PACKAGES: [DebianPackage; 4] = [
+    (
+        "amd64",
+        "g/glibc/libc6_2.36-9+deb12u14",
+        "ba4f88f73dbc3ae9055f3c20f4523bfdbaf1ad13ff95e258924f77d20b4fbedf",
+        &[("./lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", "ld-glibc"), ("./lib/x86_64-linux-gnu/libc.so.6", "libc")],
+    ),
+    ("amd64", "h/hello/hello_2.10-3", "2e6e2f1a0007dc43bc91c273fd36e91e40a4f1c2765a03eca68b70a42103878a", &[("./usr/bin/hello", "hello")]),
+    (
+        "arm64",
+        "g/glibc/libc6_2.36-9+deb12u14",
+        "01f4330719fd4f65580e16ea5a0527f372fca750e8f588d26deaf09f2d3b1cf4",
+        &[("./lib/aarch64-linux-gnu/ld-linux-aarch64.so.1", "ld-glibc"), ("./lib/aarch64-linux-gnu/libc.so.6", "libc")],
+    ),
+    ("arm64", "h/hello/hello_2.10-3", "f7b20d304db0f3a18da28eb2000de2b0205eaa340c1d0fecec3b7c50acc932dc", &[("./usr/bin/hello", "hello")]),
+];
+
+/// glibc's dynamic linker and C library and GNU hello, as Debian builds
+/// them for `arch`, unmodified, with their names in the bundle: each
+/// package downloaded once and checked against its pinned hash every time.
+fn debian_files(arch: Arch) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let isa = if arch == Arch::X86_64 { "amd64" } else { "arm64" };
+    let dir = root().join("target/linux/debian");
+    let mut out = Vec::new();
+    for &(_, path, sha256, files) in DEBIAN_PACKAGES.iter().filter(|p| p.0 == isa) {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let package = path.rsplit('/').next().unwrap();
+        let deb = dir.join(format!("{package}_{isa}.deb"));
+        if !deb.exists() {
+            println!("== fetching Debian's {package} ({isa})");
+            let url = format!("{DEBIAN}/{path}_{isa}.deb");
+            run(Command::new("curl").args(["-sSfL", "-o"]).arg(&deb).arg(&url))?;
+        }
+        let bytes = std::fs::read(&deb).map_err(|e| format!("reading {}: {e}", deb.display()))?;
+        let hash: String = superior_objects::crypto::sha2::sha256(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        if hash != sha256 {
+            return Err(format!("{} is not Debian's {package}: delete it to fetch it again", deb.display()));
+        }
+        // A .deb is an ar archive; the files are in its data.tar.xz.
+        let data = ar_member(&bytes, "data.tar.xz").ok_or_else(|| format!("{} has no data.tar.xz", deb.display()))?;
+        let to = dir.join(isa).join(package);
+        std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
+        let tar = to.join("data.tar.xz");
+        std::fs::write(&tar, data).map_err(|e| format!("writing {}: {e}", tar.display()))?;
+        let mut cmd = Command::new("tar");
+        cmd.arg("-xJf").arg(&tar).arg("-C").arg(&to);
+        for (file, _) in files {
+            cmd.arg(file);
+        }
+        run(&mut cmd)?;
+        for (file, name) in files {
+            let path = to.join(file);
+            out.push((name.to_string(), std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?));
+        }
+    }
+    Ok(out)
+}
+
+/// The member of a Unix ar archive named `name`.
+fn ar_member<'a>(ar: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    let mut at = ar.strip_prefix(b"!<arch>\n".as_slice()).map(|_| 8)?;
+    while at + 60 <= ar.len() {
+        let header = &ar[at..at + 60];
+        let size: usize = std::str::from_utf8(&header[48..58]).ok()?.trim().parse().ok()?;
+        let member = std::str::from_utf8(&header[..16]).ok()?.trim_end().trim_end_matches('/');
+        let body = ar.get(at + 60..at + 60 + size)?;
+        if member == name {
+            return Some(body);
+        }
+        at += 60 + size + size % 2;
+    }
+    None
+}
+
+/// What the Linux test types into the shell on the terminal, after the
+/// batch runs: each step's bytes, what must then appear, and whether the
+/// prompt must come back after it.
+const LINUX_SESSION: &[(&str, &str, bool)] = &[
+    ("", "", true),
+    ("echo $((6 * 7))\n", "\n42", true),
+    ("[ -t 0 ] && echo stdin is a terminal\n", "\nstdin is a terminal", true),
+    ("stty size\n", "\n24 80", true),
+    ("trap 'echo caught USR1' USR1; kill -USR1 $$\n", "\ncaught USR1", true),
+    // A foreground job interrupted from the keyboard: ^C sends SIGINT to
+    // its process group, and the shell reports 128 + 2.
+    ("sh -c 'echo started; sleep 100'\n", "\nstarted", false),
+    ("\x03", "", true),
+    ("echo status $?\n", "\nstatus 130", true),
+    // Job control. ^Z stops the foreground job (SIGTSTP to its group:
+    // the shell and the sleep it waits for); fg continues it.
+    ("sh -c 'echo one; sleep 2; echo two'\n", "\none", false),
+    ("\x1a", "Stopped", true),
+    ("jobs\n", "Stopped", true),
+    ("fg\n", "\ntwo", true),
+    // bg continues it in the background, and wait waits for it.
+    ("sh -c 'echo started; sleep 2; echo in the background'\n", "\nstarted", false),
+    ("\x1a", "Stopped", true),
+    ("bg; wait; echo waited\n", "\nwaited", true),
+    // A background job reading the terminal is stopped (SIGTTIN), and
+    // reads once brought to the foreground. (A moment first: the job may
+    // still be starting on the other CPU.)
+    ("sh -c 'read x; echo read $x' &\n", "", true),
+    ("sleep 1; jobs\n", "Stopped", true),
+    ("fg\n", "read x;", false),
+    ("hello\n", "\nread hello", true),
+    // A job stopped while running in user space (suspended where it
+    // was), then ended by SIGKILL while stopped: the shell reports the
+    // job so ended.
+    ("sh -c 'echo spinning; while :; do :; done'\n", "\nspinning", false),
+    ("\x1a", "Stopped", true),
+    ("kill -9 %1\n", "", true),
+    ("jobs\n", "Killed", true),
+    ("exit\n", "", false),
+];
+const LINUX_PROMPT: &str = "linux$ ";
+
+/// Boots `img` and types `script` into the Linux personality's terminal
+/// (see [`LINUX_SESSION`]); all the output once QEMU exits with the pass
+/// code.
+fn drive_linux(img: &Image, script: &[(&str, &str, bool)]) -> Result<String, String> {
+    let mut child = qemu_command(img)
+        .args(["-display", "none"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not start QEMU ({}): {e}", qemu(img.arch).display()))?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let _ = std::io::stdout().write_all(&buf[..n]);
+            let _ = std::io::stdout().flush();
+            sink.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    });
+    // The batch runs come first: the first prompt may take a while.
+    let expect = |want: &str, from: usize| -> Result<usize, String> {
+        let deadline = Instant::now() + scaled(Duration::from_secs(120));
+        loop {
+            {
+                let out = seen.lock().unwrap();
+                let text = String::from_utf8_lossy(&out[from.min(out.len())..]).into_owned();
+                if let Some(i) = text.find(want) {
+                    return Ok(from + text[..i].len() + want.len());
+                }
+            }
+            if Instant::now() > deadline {
+                return Err(format!("Linux session: timed out waiting for {want:?}"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut at = 0;
+    let mut result = Ok(());
+    for (typed, want, prompt) in script {
+        // A byte at a time, as from a keyboard.
+        for b in typed.bytes() {
+            stdin.write_all(&[b]).map_err(|e| e.to_string())?;
+            stdin.flush().map_err(|e| e.to_string())?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let step = expect(want, at).and_then(|p| if *prompt { expect(LINUX_PROMPT, p) } else { Ok(p) });
+        match step {
+            Ok(p) => at = p,
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    let deadline = Instant::now() + scaled(Duration::from_secs(60));
+    let status = loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            break Some(s);
+        }
+        if Instant::now() > deadline || result.is_err() {
+            let _ = child.kill();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    println!();
+    result?;
+    let out = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+    match status.and_then(|s| s.code()) {
+        Some(QEMU_PASS) => Ok(out),
+        code => Err(format!("QEMU did not exit with the pass code (exit {code:?})")),
+    }
+}
+
+/// Boots `boot/linux.manifest`: the Linux personality runs Alpine's
+/// programs, unmodified and dynamically linked against musl. BusyBox
+/// first, a run at a time: commands, shell scripts with processes, pipes
+/// and files, signals; pigz, compressing with threads; files under `/`
+/// and `/home`, on the filesystem server; then the shell on the terminal,
+/// typed into ([`LINUX_SESSION`]). Then `boot/linux-verify.manifest` on
+/// the same disk reads back what the first boot left under `/home`.
+fn linux_test(img: &Image) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    println!("== Linux personality test on {}", img.path.display());
+    let disk = linux_disk();
+    std::fs::write(&disk, vec![0u8; 16 << 20]).map_err(|e| format!("writing {}: {e}", disk.display()))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (servers, served) = linux_net_servers(stop.clone())?;
+    let out = drive_linux(img, LINUX_SESSION);
+    stop.store(true, Ordering::Relaxed);
+    servers.into_iter().for_each(|s| _ = s.join());
+    let out = out?;
+    if !served.lock().unwrap().contains("served from Linux") {
+        return Err("Linux personality test: the connection to the guest's nc was not served".into());
+    }
+    let isa = if img.arch == Arch::X86_64 { "x86_64" } else { "aarch64" };
+    let interp = format!("interpreter /lib/ld-musl-{isa}.so.1)");
+    let machine = format!("linux: > Linux {isa}");
+    let steps = [
+        "linux: the root is on the filesystem server, /bin, /usr, /lib, /dev and /tmp in memory over it",
+        "linux: running busybox echo hello from Linux (",
+        &interp,
+        "linux: > hello from Linux",
+        "linux: busybox echo hello from Linux exited with status 0",
+        "linux: running busybox uname -sm (",
+        &machine,
+        "linux: busybox uname -sm exited with status 0",
+        "linux: > 42 from the shell",
+        "linux: busybox sh -c echo $((6 * 7)) from the shell; exit 3 exited with status 3",
+        "linux: > pi is 3.141593",
+        "linux: busybox awk BEGIN { printf \"pi is %.6f\\n\", atan2(0, -1) } exited with status 0",
+        // Processes: fork, execve, wait4 and the status passed on.
+        "linux: > false said 1",
+        "linux: > true said 0",
+        // Pipelines: children joined by pipes.
+        "linux: > 1000",
+        "linux: sh -c seq 1 1000 | wc -l exited with status 0",
+        "linux: > 5 4 3 2 1",
+        // Files: redirections, directories, copies, renames, removal.
+        "linux: > first line",
+        "linux: > second line",
+        "linux: sh -c mkdir -p /tmp/notes && echo first line > /tmp/notes/a && echo second line >> /tmp/notes/a && cat /tmp/notes/a exited with status 0",
+        "linux: > a",
+        "linux: > c",
+        "linux: > 23",
+        "linux: > c",
+        "linux: sh -c cd /tmp/notes && cp a b && mv b c && ls && wc -c < c && rm a && ls exited with status 0",
+        // A later run sees what the earlier ones left.
+        "linux: running cat /tmp/notes/c (pid ",
+        "linux: > first line",
+        "linux: > second line",
+        "linux: cat /tmp/notes/c exited with status 0",
+        "linux: > cat said 1",
+        // Signals.
+        "linux: > trapped USR1",
+        "linux: > after the trap",
+        "linux: > status after kill 143",
+        "linux: sh -c yes | head -n 3 | wc -l exited with status 0",
+        "linux: > slept",
+        "linux: > fp registers kept across a handler",
+        "linux: > fptest said 0",
+        "linux: > two threads ran at once",
+        "linux: > smptest said 0",
+        "linux: > mapped and unmapped 25 MiB",
+        "linux: > mmaptest said 0",
+        // glibc's dynamic linker and C library, Debian's, in GNU hello.
+        "linux: > Hello, world!",
+        "linux: > hello said 0",
+        // tcc, driven by make, compiling, assembling and linking a C
+        // program against musl, and the program it made running.
+        "linux: > tcc -o hi hi.c",
+        "linux: > built by tcc: 42",
+        // Threads (clone, futexes) in pigz, and zlib loaded by musl: what
+        // two threads compressed BusyBox's gzip takes back unchanged.
+        " started thread ",
+        " started thread ",
+        "linux: > n.gz",
+        "linux: > 72d4ff27a28afbc066d5804999d5a504  -",
+        "linux: > 72d4ff27a28afbc066d5804999d5a504  -",
+        "gzip -dc /tmp/n.gz | md5sum && md5sum < /tmp/n exited with status 0",
+        // Files under /home, on the filesystem server.
+        "linux: > link",
+        "linux: > n.gz",
+        "linux: > new",
+        "linux: > note",
+        "linux: > /home/docs",
+        "linux: > first",
+        "linux: > second",
+        "&& mv old new && ls && pwd && cat link exited with status 0",
+        "linux: > 1",
+        "echo boot >> /home/boots; wc -l < /home/boots exited with status 0",
+        // The root: the server's, with this tree's own laid over it.
+        "linux: > bin",
+        "linux: > data",
+        "linux: > dev",
+        "linux: > etc",
+        "linux: > home",
+        "linux: > lib",
+        "linux: > tmp",
+        "linux: > usr",
+        "&& echo 42 > /data/answer && ls / exited with status 0",
+        // Sockets over the network server: a page fetched from the host,
+        // TCP and UDP echoed by it, and its connection in served.
+        "linux: > hello over HTTP",
+        "wget -q -O - http://10.0.3.2:47081/hello exited with status 0",
+        "linux: > echoed over TCP",
+        "nc 10.0.3.2 47002 exited with status 0",
+        "linux: > echoed over UDP",
+        "nc -u -w 2 10.0.3.2 47001 exited with status 0",
+        "linux: nc -l -p 8080 -e echo served from Linux exited with status 0",
+        // Ping sockets, and IPv6.
+        "linux: > 1 packets transmitted, 1 packets received, 0% packet loss",
+        "linux: ping -c 1 10.0.3.2 exited with status 0",
+        "linux: > 64 bytes from fd00:3::2: seq=0",
+        "linux: > 1 packets transmitted, 1 packets received, 0% packet loss",
+        "linux: ping6 -c 1 fd00:3::2 exited with status 0",
+        "linux: > hello over HTTP and IPv6",
+        "wget -q -O - http://[fd00:3::2]:47081/hello6 exited with status 0",
+        "linux: > echoed over TCP and IPv6",
+        "nc fd00:3::2 47002 exited with status 0",
+        "linux: > echoed over UDP and IPv6",
+        "nc -u -w 2 fd00:3::2 47001 exited with status 0",
+        // The terminal session (its steps were checked as it ran).
+        "linux: running sh (pid ",
+        "linux: sh exited with status 0",
+        "[cm] linux asked to shut down (pass)",
+    ];
+    if let Err(step) = find_in_order(&out, &steps) {
+        return Err(format!("Linux personality test: missing (in order) {step:?}"));
+    }
+    let cpus = format!("linux: > cpus {}", cpus());
+    if !out.contains(&cpus) {
+        return Err(format!("Linux personality test: missing {cpus:?}"));
+    }
+    // On x86-64 the CPU has AVX: its state is in the frame too.
+    let ymm = "linux: > ymm registers kept across a handler";
+    if img.arch == Arch::X86_64 && !out.contains(ymm) {
+        return Err(format!("Linux personality test: missing {ymm:?}"));
+    }
+    for bad in ["[fail]", "could not", "panic", "[fault]", "not implemented", "killed"] {
+        if out.contains(bad) {
+            return Err(format!("Linux personality test: log contains {bad:?}"));
+        }
+    }
+    // The second boot, on the same disk: what the first left on it.
+    let verify = image_with(false, img.arch, "linux-verify")?;
+    println!("== Linux personality test, second boot: {}", verify.path.display());
+    let out = run_to_exit(&verify, Duration::from_secs(300))?;
+    let steps = [
+        "linux: the root is on the filesystem server, /bin, /usr, /lib, /dev and /tmp in memory over it",
+        "linux: > 2",
+        "echo boot >> /home/boots; wc -l < /home/boots exited with status 0",
+        "linux: > link",
+        "linux: > n.gz",
+        "linux: > new",
+        "linux: > note",
+        "linux: > first",
+        "linux: > second",
+        "linux: > note",
+        "linux: > 72d4ff27a28afbc066d5804999d5a504  -",
+        "linux: > boots",
+        "&& rm -r /home/docs && ls /home exited with status 0",
+        "linux: > hello from the disk",
+        "linux: > 42",
+        "linux: > bin",
+        "linux: > data",
+        "linux: > dev",
+        "linux: > etc",
+        "linux: > home",
+        "linux: > lib",
+        "linux: > tmp",
+        "linux: > usr",
+        "linux: > bin",
+        "linux: > dev",
+        "linux: > home",
+        "linux: > lib",
+        "linux: > tmp",
+        "linux: > usr",
+        "cat /etc/motd /data/answer && ls / && rm -r /data /etc && ls / exited with status 0",
+        "[cm] linux asked to shut down (pass)",
+    ];
+    check_log("Linux personality test (second boot)", &out, &steps)?;
+    for bad in ["[fault]", "not implemented", "killed"] {
+        if out.contains(bad) {
+            return Err(format!("Linux personality test (second boot): log contains {bad:?}"));
+        }
+    }
+    println!("== Linux personality test passed ({})", img.arch.name());
+    Ok(())
+}
+
+/// The port the Linux personality test's guest fetches a page over HTTP
+/// from (on the gateway, which QEMU passes to the host's loopback).
+const LINUX_HTTP_PORT: u16 = 47081;
+
+/// The host's side of the Linux personality's sockets, until `stop`: a
+/// page over HTTP, the TCP and UDP echoes, and a client that connects in
+/// (through QEMU's forwarding to the guest's port 8080) until it is
+/// answered; what it was answered with.
+fn linux_net_servers(
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(Vec<std::thread::JoinHandle<()>>, Arc<Mutex<String>>), String> {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let mut threads = vec![tcp_echo_server(stop.clone(), Arc::new(AtomicU64::new(0)))?];
+    // IPv4 and IPv6 (QEMU passes the guest's to fd00:3::2 to ::1).
+    let mut https = Vec::new();
+    for host in ["127.0.0.1", "::1"] {
+        let udp = UdpSocket::bind((host, ECHO_PORT)).map_err(|e| format!("binding the echo port {ECHO_PORT} on {host}: {e}"))?;
+        udp.set_read_timeout(Some(Duration::from_millis(200))).map_err(|e| e.to_string())?;
+        let s = stop.clone();
+        threads.push(std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !s.load(Ordering::Relaxed) {
+                if let Ok((n, from)) = udp.recv_from(&mut buf) {
+                    let _ = udp.send_to(&buf[..n], from);
+                }
+            }
+        }));
+        let http = TcpListener::bind((host, LINUX_HTTP_PORT))
+            .map_err(|e| format!("binding the HTTP port {LINUX_HTTP_PORT} on {host}: {e}"))?;
+        http.set_nonblocking(true).map_err(|e| e.to_string())?;
+        https.push(http);
+    }
+    let s = stop.clone();
+    threads.push(std::thread::spawn(move || {
+        while !s.load(Ordering::Relaxed) {
+            let Some((mut c, _)) = https.iter().find_map(|h| h.accept().ok()) else {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            let _ = c.set_nonblocking(false);
+            let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match c.read(&mut buf) {
+                    Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let body = if req.starts_with(b"GET /hello ") {
+                "hello over HTTP\n"
+            } else if req.starts_with(b"GET /hello6 ") {
+                "hello over HTTP and IPv6\n"
+            } else {
+                ""
+            };
+            let status = if body.is_empty() { "404 Not Found" } else { "200 OK" };
+            let _ = write!(
+                c,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    }));
+    let served = Arc::new(Mutex::new(String::new()));
+    let (s, got) = (stop.clone(), served.clone());
+    threads.push(std::thread::spawn(move || {
+        while !s.load(Ordering::Relaxed) && got.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(500));
+            let Ok(mut c) = TcpStream::connect(("127.0.0.1", 47004)) else { continue };
+            let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut text = String::new();
+            let _ = c.read_to_string(&mut text);
+            if !text.is_empty() {
+                println!("\n== the guest's nc answered: {text:?}");
+                *got.lock().unwrap() = text;
+            }
+        }
+    }));
+    Ok((threads, served))
 }
 
 /// Linux's `driver` source, unmodified: downloaded once, and checked
@@ -555,13 +1230,29 @@ fn lde_objects(arch: Arch, driver: &str) -> Result<(), String> {
 /// kernel loads it into its user window and relocates it. User programs
 /// build in their own target directory, since on AArch64 they need flags
 /// the kernel must not get.
+/// Linux programs of our own built as fixed-address executables.
+const FIXED_ADDRESS: &[&str] = &["superior-linux-mmaptest"];
+
 fn user_program(package: &str, arch: Arch) -> Result<PathBuf, String> {
     println!("== building {package} ({})", arch.name());
     let mut build = cargo();
+    // The updater pins the update server's TLS key.
+    build.env("SUPERIOR_UPDATE_KEY", update_key()?.1);
     // Loaders read only program headers: leave debug information out, so
     // the boot bundle stays small.
     build.env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo");
-    if arch == Arch::Aarch64 {
+    if FIXED_ADDRESS.contains(&package) {
+        // Not position-independent: linked at 4 MiB, as Linux's linkers
+        // place an executable.
+        let var = match arch {
+            Arch::X86_64 => "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
+            Arch::Aarch64 => "CARGO_TARGET_AARCH64_UNKNOWN_NONE_SOFTFLOAT_RUSTFLAGS",
+        };
+        build.env(
+            var,
+            "-C relocation-model=static -C link-arg=--no-pie -C link-arg=--image-base=0x400000 -C link-arg=-zmax-page-size=4096",
+        );
+    } else if arch == Arch::Aarch64 {
         // x86_64-unknown-none is static-pie by default; this target is not.
         // Segments aligned to 4 KiB pages, not 64 KiB: the loader counts the
         // gaps against a component's image pages.
@@ -620,6 +1311,7 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         ("counter", "superior-counter"),
         ("pcibus", "superior-pcibus"),
         ("virtio-blk", "superior-virtio-blk"),
+        ("virtio-gpu", "superior-virtio-gpu"),
         ("nvme", "superior-nvme"),
         ("ahci", "superior-ahci"),
         ("virtio-net", "superior-virtio-net"),
@@ -633,8 +1325,10 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         ("compositor", "superior-compositor"),
         ("greeter", "superior-greeter"),
         ("list", "superior-list"),
+        ("notes", "superior-notes"),
         ("panel", "superior-panel"),
         ("mixer", "superior-mixer"),
+        ("linux", "superior-linux"),
         // Need Linux's source and the build container: only where used.
         ("lde-8139cp", "superior-lde-8139cp"),
         ("lde-e100", "superior-lde-e100"),
@@ -650,6 +1344,34 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         let path = user_program(package, arch)?;
         let bytes = std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
         files.push((name.to_string(), bytes));
+    }
+    // The Linux programs the personality runs (`file` in its manifest).
+    if manifest.starts_with("linux") {
+        files.extend(alpine_files(arch)?);
+        files.extend(debian_files(arch)?);
+        files.extend(toolchain_files(arch)?);
+        // Linux programs of our own (the first boot's runs use them).
+        for name in ["fptest", "smptest", "mmaptest"] {
+            let package = format!("superior-linux-{name}");
+            let path = user_program(&package, arch)?;
+            let bytes = std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+            // ET_EXEC (2), not ET_DYN, if it is to be fixed-address.
+            let fixed = bytes.get(16..18) == Some(&[2, 0][..]);
+            if fixed != FIXED_ADDRESS.contains(&package.as_str()) {
+                return Err(format!("{package} is {}a fixed-address executable", if fixed { "" } else { "not " }));
+            }
+            files.push((name.to_string(), bytes));
+        }
+    }
+    // Icon images (`icon NAME.pam` in a manifest), by their file names.
+    let mut icons: Vec<_> = std::fs::read_dir(root().join("boot/icons"))
+        .map_err(|e| format!("reading boot/icons: {e}"))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    icons.sort();
+    for path in icons {
+        let bytes = std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        files.push((path.file_name().unwrap().to_string_lossy().into_owned(), bytes));
     }
     // The key a system in the A/B slots must be signed with (the kernel
     // verifies this bundle; the Component Manager trusts what it holds).
@@ -738,6 +1460,9 @@ enum Seal {
     Unsigned,
     /// Properly signed, but an older version than the kernel accepts.
     Old,
+    /// Properly signed, one version newer than the kernel's oldest (the
+    /// TPM test's update).
+    Newer,
 }
 
 /// The development signing key: made from the OS's random source the
@@ -786,7 +1511,11 @@ fn seal_bundle(path: &Path, seal: Seal) -> Result<(PathBuf, PathBuf), String> {
         } else {
             key
         };
-        let version = if seal == Seal::Old { BUNDLE_VERSION - 1 } else { BUNDLE_VERSION };
+        let version = match seal {
+            Seal::Old => BUNDLE_VERSION - 1,
+            Seal::Newer => BUNDLE_VERSION + 1,
+            _ => BUNDLE_VERSION,
+        };
         out = sign(out, version, &signer);
     }
     if seal == Seal::Tampered {
@@ -869,8 +1598,12 @@ fn image_sealed(
         Some(test_disk()?)
     } else if fs {
         Some(fs_disk())
+    } else if manifest.starts_with("linux") {
+        Some(linux_disk())
     } else if manifest == "ab" {
         Some(ab_disk(arch))
+    } else if manifest == "update" {
+        Some(update_disk(arch))
     } else if manifest == "packages" {
         Some(packages_disk(arch))
     } else {
@@ -881,23 +1614,30 @@ fn image_sealed(
         arch,
         sel4: false,
         disk,
-        writable: fs || manifest == "ab" || manifest == "packages",
+        writable: fs || matches!(manifest, "ab" | "update" | "packages" | "linux" | "linux-verify"),
         driver,
-        net: matches!(manifest, "net" | "tcp") || linux_nic(manifest).is_some(),
+        net: matches!(manifest, "net" | "tcp" | "update" | "suspend" | "linux" | "linux-verify") || linux_nic(manifest).is_some(),
         linux_nic: linux_nic(manifest).map(|l| l.1),
         radio: manifest == "wifi",
-        keyboard: matches!(manifest, "keyboard" | "input" | "windows" | "toolkit" | "panel" | "resize" | "widgets"),
+        avx: manifest.starts_with("linux"),
+        keyboard: matches!(manifest, "keyboard" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes"),
         xhci: false,
-        mouse: matches!(manifest, "input" | "windows" | "toolkit" | "panel" | "resize" | "widgets"),
+        mouse: matches!(manifest, "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes"),
         hotplug: manifest == "hotplug",
         monitor: manifest == "suspend",
-        display: matches!(manifest, "display" | "desktop" | "input" | "windows" | "toolkit" | "panel" | "resize" | "widgets"),
+        display: matches!(
+            manifest,
+            "display" | "desktop" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes"
+        ),
+        gpu: manifest == "cursor",
         audio: (manifest == "audio").then(|| audio_wav(arch)),
         uefi: false,
         acpi: false,
         el2: false,
         highmem: false,
         smp: None,
+        vars: None,
+        firmware: None,
     })
 }
 
@@ -992,18 +1732,22 @@ fn sel4_image() -> Result<Image, String> {
         net: false,
         linux_nic: None,
         radio: false,
+        avx: false,
         keyboard: false,
         xhci: false,
         mouse: false,
         hotplug: false,
         monitor: false,
         display: false,
+        gpu: false,
         audio: None,
         uefi: false,
         acpi: false,
         el2: false,
         highmem: false,
         smp: None,
+        vars: None,
+        firmware: None,
     })
 }
 
@@ -1356,6 +2100,8 @@ fn qemu_command(img: &Image) -> Command {
             if img.radio {
                 // A CPU with random instructions, for the entropy pool.
                 q.args(["-cpu", "qemu64,+rdrand,+rdseed"]);
+            } else if img.avx {
+                q.args(["-cpu", "max"]);
             }
         }
         Arch::Aarch64 => {
@@ -1385,8 +2131,14 @@ fn qemu_command(img: &Image) -> Command {
                 let acpi = if img.acpi { "on" } else { "off" };
                 q.args(["-machine", &format!("{machine},acpi={acpi}"), "-cpu", cpu])
                     .arg("-drive")
-                    .arg(format!("if=pflash,format=raw,readonly=on,file={}", aavmf().display()))
-                    .arg("-drive")
+                    .arg(format!(
+                        "if=pflash,format=raw,readonly=on,file={}",
+                        img.firmware.clone().unwrap_or_else(aavmf).display()
+                    ));
+                if let Some(vars) = &img.vars {
+                    q.arg("-drive").arg(format!("if=pflash,format=raw,file={}", vars.display()));
+                }
+                q.arg("-drive")
                     .arg(format!("if=none,id=boot,format=raw,file={}", img.path.display()))
                     // On NVMe, so a virtio disk image's driver finds only
                     // its test disk.
@@ -1594,15 +2346,20 @@ fn qemu_command(img: &Image) -> Command {
         // VGA in place of the default one (the bootloader needs its BIOS),
         // on AArch64 bochs-display (no BIOS there; the same registers in
         // MMIO).
-        let card = match img.arch {
-            Arch::X86_64 => "VGA",
-            Arch::Aarch64 => "bochs-display",
+        let card = match (img.arch, img.gpu) {
+            (Arch::X86_64, false) => "VGA",
+            (Arch::Aarch64, false) => "bochs-display",
+            // The virtio GPU, modern only, its DMA through the IOMMU; on
+            // x86 with the VGA registers and BIOS too.
+            (Arch::X86_64, true) => "virtio-vga,disable-legacy=on,iommu_platform=on",
+            (Arch::Aarch64, true) => "virtio-gpu-pci,disable-legacy=on,iommu_platform=on",
         };
         if img.arch == Arch::X86_64 {
             q.args(["-vga", "none"]);
         }
+        let edid = if img.gpu { "off" } else { "on" };
         q.arg("-device")
-            .arg(format!("{card},xres={},yres={},edid=on", SCREEN.0, SCREEN.1));
+            .arg(format!("{card},xres={},yres={},edid={edid}", SCREEN.0, SCREEN.1));
     }
     if let Some(wav) = &img.audio {
         // The card Linux's ES1370 driver is for, its DMA through the
@@ -2016,6 +2773,12 @@ fn drivers_test_log(img: &Image) -> Result<String, String> {
 /// The filesystem tests' disk (4 MiB), shared by both boots.
 fn fs_disk() -> PathBuf {
     root().join("target").join("fs-test-disk.img")
+}
+
+/// The Linux personality test's disk, under its `/home`: made empty
+/// before the first boot, read back by the second.
+fn linux_disk() -> PathBuf {
+    root().join("target").join("linux-test-disk.img")
 }
 
 /// The filesystem server, in two boots of one fresh disk:
@@ -3371,6 +4134,7 @@ fn input_act(act: &Act, arch: Arch) -> Result<Option<String>, String> {
         }
         Act::Type(keys) => {
             for k in keys.chars() {
+                let k = if k == ' ' { "spc".to_string() } else { k.to_string() };
                 for down in [true, false] {
                     qmp(&[send(format!(
                         "{{\"type\":\"key\",\"data\":{{\"down\":{down},\"key\":{{\"type\":\"qcode\",\"data\":\"{k}\"}}}}}}"
@@ -3538,11 +4302,15 @@ impl StyledWindow {
         // The characters wholly before the boxes, less the gap.
         let room = w.saturating_sub(TITLE_LEFT + TITLE_GAP + boxes * (m + c));
         let fits = (room / TITLE_SCALE + 1) / superior_toolkit::font::ADVANCE as usize;
-        let title = &self.title[..self.title.len().min(fits)];
+        let title = &self.title[..superior_toolkit::font::ahead(self.title, 0, fits)];
         if x >= tx && y >= ty {
+            // A character at a time, as the toolkit's font reads UTF-8.
             let (cx, cy) = ((x - tx) / TITLE_SCALE, (y - ty) / TITLE_SCALE);
             let adv = superior_toolkit::font::ADVANCE as usize;
-            if cx / adv < title.len() && superior_toolkit::font::lit(title[cx / adv], (cx % adv) as u32, cy as u32) {
+            let at = superior_toolkit::font::ahead(title, 0, cx / adv);
+            if superior_toolkit::font::first(&title[at..])
+                .is_some_and(|c| superior_toolkit::font::lit(c, (cx % adv) as u32, cy as u32))
+            {
                 return Some(TITLE_TEXT);
             }
         }
@@ -3583,7 +4351,15 @@ fn windows_pictures() -> Vec<(Vec<StyledWindow>, Option<(usize, usize)>)> {
 
 /// Checks the window style test's screenshot `k` (from 1) pixel by pixel.
 fn check_styled(path: &Path, k: usize) -> Result<String, String> {
+    check_styled_on(path, k, false)
+}
+
+/// Checks the window style test's screenshot `k` (from 1) pixel by pixel,
+/// the pointer left out if the display has a cursor plane (`plane`: the
+/// host draws it over the scanout, and a screenshot is the scanout alone).
+fn check_styled_on(path: &Path, k: usize, plane: bool) -> Result<String, String> {
     let (windows, pointer) = &windows_pictures()[k - 1];
+    let pointer = if plane { &None } else { pointer };
     let pixels = read_screenshot(path)?;
     let mut wrong = 0;
     let mut first = None;
@@ -3632,6 +4408,69 @@ fn check_styled(path: &Path, k: usize) -> Result<String, String> {
             "screenshot {k}: {wrong} pixels wrong, the first at ({x}, {y}): {have:?}, not {want:?}"
         )),
     }
+}
+
+/// Does one act of the cursor test's script: screenshots are checked as
+/// the window style test's pictures without the pointer.
+fn cursor_act(act: &Act, arch: Arch) -> Result<Option<String>, String> {
+    let Act::Shot(k) = act else { return input_act(act, arch) };
+    let path = root().join("target").join(format!("cursor-{}-{k}.ppm", arch.name()));
+    let _ = std::fs::remove_file(&path);
+    screendump(&path)?;
+    check_styled_on(&path, *k, true).map(|s| Some(format!("{s} (the pointer on the cursor plane)")))
+}
+
+/// Boots `boot/cursor.manifest`: the window style test's desktop on QEMU's
+/// virtio GPU (`user/virtio-gpu`), whose cursor plane draws the pointer.
+/// The compositor finds the plane and gives it the pointer's picture,
+/// then moves the cursor there at each move instead of drawing the
+/// pointer and flushing. The host does the window style test's drag and
+/// close; its three screenshots must have every pixel right with no
+/// pointer in them, and the driver must have moved the cursor where the
+/// pointer went.
+fn cursor_test(arch: Arch) -> Result<(), String> {
+    use Act::*;
+    let img = image_with(false, arch, "cursor")?;
+    println!("== cursor plane test on {}", img.path.display());
+    let script = vec![
+        (
+            vec![
+                "relative X and Y",
+                "absolute X and Y",
+                "compositor: input subscribed",
+                "picture 1 on the screen",
+            ],
+            vec![Shot(1), Move(-250, -190), Button(true), Move(200, 150), Button(false)],
+        ),
+        (vec!["picture 2 on the screen"], vec![Shot(2), Move(260, -50), Button(true), Button(false)]),
+        (vec!["picture 3 on the screen"], vec![Shot(3)]),
+    ];
+    let (out, shots) = run_script(&img, arch, "cursor plane test", script, cursor_act)?;
+    let log = [
+        "virtio-gpu: ready: ",
+        ", scanout 0 is 800x600, a 64x64 cursor plane",
+        "virtio-gpu: 800x600 shown on scanout 0 from the caller's 469 pages, pitch 3200",
+        "virtio-gpu: cursor picture set: 32x32, its point at (0, 0)",
+        "compositor: the display has a cursor plane: the pointer is drawn there",
+        "compositor: ready: the desktop on a 800x600 screen",
+        "compositor: input subscribed: keys and the pointer",
+        "[pass] windows: picture 1 on the screen: window B shown over window A, translucent and decorated",
+        "virtio-gpu: cursor at (150, 110)",
+        "compositor: window 0 dragged to (300, 270)",
+        "virtio-gpu: cursor at (350, 260)",
+        "[pass] windows: window A dragged by its title bar to (300, 270), in front, with the focus, and no pointer events of its own (0): picture 2 on the screen",
+        "virtio-gpu: cursor at (610, 210)",
+        "compositor: window 1: its close box was pressed",
+        "[pass] windows: window B closed from its close box: picture 3 on the screen",
+        "windows: done (0 failed)",
+        "[cm] second asked to shut down (pass)",
+    ];
+    check_log("cursor plane test", &out, &log)?;
+    if shots != windows_pictures().len() {
+        return Err(format!("cursor plane test: {shots} screenshots taken, want {}", windows_pictures().len()));
+    }
+    println!("== cursor plane test passed ({})", arch.name());
+    Ok(())
 }
 
 /// Does one act of the window style test's script: screenshots are
@@ -3684,6 +4523,10 @@ fn windows_test(arch: Arch) -> Result<(), String> {
         "[pass] windows: window A dragged by its title bar to (300, 270), in front, with the focus, and no pointer events of its own (0): picture 2 on the screen",
         "compositor: window 1: its close box was pressed",
         "[pass] windows: window B closed from its close box: picture 3 on the screen",
+        "[pass] windows: window A moved to (480, 150), under the pointer",
+        "[pass] windows: window A moved under the still pointer and was told it is at (130, 60) in it",
+        "[pass] windows: window A moved away from the pointer",
+        "[pass] windows: window A was told the still pointer left it",
         "windows: done (0 failed)",
         "[cm] second asked to shut down (pass)",
     ];
@@ -3947,6 +4790,12 @@ const RTC_SECONDS: u64 = 1_794_649_260;
 /// test's screenshots.
 const PANEL_MINUTES: u64 = 5;
 
+/// The zone the panel test chooses: half an hour off the hour, and in its
+/// summer time in November.
+fn adelaide_zone() -> usize {
+    superior_objects::time::zone_named("Adelaide").unwrap()
+}
+
 /// The clock's text `minute` minutes past `RTC_SECONDS` in time zone
 /// `zone` (of `ZONES`), as the panel shows it.
 fn panel_clock(minute: u64, zone: usize) -> String {
@@ -3965,9 +4814,11 @@ enum ShellMenu {
     Closed,
     Apps,
     Zones,
+    Layouts,
 }
 
-/// The icon each test app's window has (its client's `SET_ICON`).
+/// The icon each test app's window has (its client's `SET_ICON`), where
+/// its launcher's manifest names no image file.
 fn task_icon(title: &str) -> u8 {
     superior_toolkit::icon_by_name(match title {
         "Greeter" => b"person",
@@ -3976,17 +4827,29 @@ fn task_icon(title: &str) -> u8 {
     })
 }
 
-fn panel_ui(tasks: &[(&str, bool, bool)], menu: ShellMenu, clock: &str) -> superior_toolkit::Ui {
+fn panel_ui(tasks: &[(&str, bool, bool)], menu: ShellMenu, clock: &str, kb: u64) -> superior_toolkit::Ui {
+    use superior_toolkit::keymap;
     let mut ui = superior_toolkit::Ui::row(SCREEN.0 as u32, PANEL_H as u32);
+    // A launcher's icon from an image file goes on its windows' task
+    // buttons (each window's title is its launcher's name, capitalised).
+    let pictures: Vec<(String, u8)> = PANEL_LAUNCHERS
+        .iter()
+        .filter(|(_, icon)| superior_toolkit::icon_by_name(icon.as_bytes()) == 0)
+        .map(|(l, icon)| (l.to_string(), ui.picture(&icon_file_pixels(icon))))
+        .collect();
     let apps = ui.button("Apps");
     ui.select(apps, menu == ShellMenu::Apps);
     for (title, focused, _) in tasks {
-        let id = ui.icon_button(task_icon(title), title);
+        let picture = pictures.iter().find(|(l, _)| l.eq_ignore_ascii_case(title)).map(|p| p.1);
+        let id = ui.icon_button(picture.unwrap_or_else(|| task_icon(title)), title);
         ui.select(id, *focused);
     }
+    let k = ui.icon_button(superior_toolkit::icon_by_name(b"keyboard"), keymap::NAMES[kb as usize]);
+    ui.select(k, menu == ShellMenu::Layouts);
     let c = ui.icon_button(superior_toolkit::icon_by_name(b"clock"), clock);
     ui.select(c, menu == ShellMenu::Zones);
     ui.push_right(c);
+    ui.push_left_of(k, c);
     ui
 }
 
@@ -4000,9 +4863,26 @@ const MENU_AT: (usize, usize) = (0, SCREEN.1 - PANEL_H - MENU_H);
 fn menu_ui() -> superior_toolkit::Ui {
     let mut ui = superior_toolkit::Ui::new(MENU_W as u32, MENU_H as u32);
     for (l, icon) in PANEL_LAUNCHERS {
-        ui.icon_button(superior_toolkit::icon_by_name(icon.as_bytes()), l);
+        let mut k = superior_toolkit::icon_by_name(icon.as_bytes());
+        if k == 0 {
+            k = ui.picture(&icon_file_pixels(icon));
+        }
+        ui.icon_button(k, l);
     }
     ui
+}
+
+/// The pixels of `boot/icons/<name>`, as the Component Manager hands them
+/// to the panel (`launch::OP_ICON_PIXELS`).
+fn icon_file_pixels(name: &str) -> [u32; superior_toolkit::PICTURE_PIXELS] {
+    use superior_objects::interfaces::launch;
+    let bytes = std::fs::read(root().join("boot/icons").join(name)).expect("an icon file");
+    let image = superior_objects::image::Image::parse(&bytes).expect("an icon image");
+    let mut px = [0; superior_toolkit::PICTURE_PIXELS];
+    for from in (0..launch::ICON_PIXELS).step_by(launch::ICON_PIXELS_PER_CALL) {
+        launch::take_icon_words(launch::icon_words(&image, from).expect("16 pixels square"), from, &mut px);
+    }
+    px
 }
 
 /// The time zones' menu (user/panel's `zone_layout`): a button for each
@@ -4015,6 +4895,26 @@ fn zones_ui() -> superior_toolkit::Ui {
     for (k, z) in superior_objects::time::ZONES.iter().enumerate() {
         let id = ui.button(z.name);
         ui.select(id, k == 0);
+    }
+    ui
+}
+
+/// The keyboard layouts' menu (user/panel's `keyboard_layout`): a button
+/// for each layout, `kb` chosen, above the panel's keyboard button (which
+/// names layout `kb`, and so is as wide as its name).
+const LAYOUTS_H: usize = 8 + superior_toolkit::keymap::NAMES.len() * 34;
+
+fn layouts_at(kb: u64) -> (usize, usize) {
+    let ui = panel_ui(&[], ShellMenu::Closed, &panel_clock(0, 0), kb);
+    let x = ui.widget(ui.len() - 2).rect.x as usize;
+    (x.min(SCREEN.0 - MENU_W), SCREEN.1 - PANEL_H - LAYOUTS_H)
+}
+
+fn layouts_ui(kb: u64) -> superior_toolkit::Ui {
+    let mut ui = superior_toolkit::Ui::new(MENU_W as u32, LAYOUTS_H as u32);
+    for (k, name) in superior_toolkit::keymap::NAMES.iter().enumerate() {
+        let id = ui.button(name);
+        ui.select(id, k as u64 == kb);
     }
     ui
 }
@@ -4079,11 +4979,11 @@ fn greeter_layer(hello: bool, focused: bool) -> Layer {
 }
 
 /// The panel, laid out for `tasks` (the menu open or not, the clock at
-/// `clock`) with the pointer at `pointer` (on the screen) if it is on the
-/// panel.
-fn panel_layer(tasks: &[(&str, bool, bool)], menu: ShellMenu, clock: &str, pointer: Option<(usize, usize)>) -> Layer {
+/// `clock`, keyboard layout `kb`) with the pointer at `pointer` (on the
+/// screen) if it is on the panel.
+fn panel_layer(tasks: &[(&str, bool, bool)], menu: ShellMenu, clock: &str, kb: u64, pointer: Option<(usize, usize)>) -> Layer {
     use superior_toolkit::Event;
-    let mut ui = panel_ui(tasks, menu, clock);
+    let mut ui = panel_ui(tasks, menu, clock, kb);
     if let Some((x, y)) = pointer.filter(|&(_, y)| y >= SCREEN.1 - PANEL_H) {
         ui.event(Event::Pointer { x: x as i32, y: (y - (SCREEN.1 - PANEL_H)) as i32, buttons: 0 });
     }
@@ -4094,16 +4994,20 @@ fn panel_layer(tasks: &[(&str, bool, bool)], menu: ShellMenu, clock: &str, point
 
 /// The apps boot/panel.manifest may launch, in manifest order, and their
 /// icons.
-const PANEL_LAUNCHERS: &[(&str, &str)] = &[("greeter", "person"), ("hello", "wave")];
+const PANEL_LAUNCHERS: &[(&str, &str)] = &[("greeter", "person"), ("hello", "hello.pam")];
 
 /// Where the desktop shell test's pointer goes: "Apps", the menu's two
 /// launchers, the greeter's and Hello's task buttons (with both apps'
 /// windows on the panel), the greeter's minimise and close boxes, the
-/// clock and the time zones' menu's Lagos.
+/// clock and the time zones' menu's Adelaide, the keyboard button and the
+/// layouts' menu's Dvorak and French (opened on Dvorak).
 struct PanelSpots {
     apps: (usize, usize),
     clock: (usize, usize),
-    lagos: (usize, usize),
+    adelaide: (usize, usize),
+    keyboard: (usize, usize),
+    dvorak: (usize, usize),
+    french: (usize, usize),
     run: [(usize, usize); 2],
     greeter_task: (usize, usize),
     hello_task: (usize, usize),
@@ -4112,11 +5016,15 @@ struct PanelSpots {
 }
 
 fn panel_spots() -> PanelSpots {
-    let ui = panel_ui(&[("Greeter", false, false), ("Hello", true, false)], ShellMenu::Closed, &panel_clock(0, 0));
+    use superior_toolkit::keymap;
+    let ui = panel_ui(&[("Greeter", false, false), ("Hello", true, false)], ShellMenu::Closed, &panel_clock(0, 0), keymap::US);
     PanelSpots {
         apps: panel_spot(&ui, 0),
-        clock: panel_spot(&ui, 3),
-        lagos: menu_spot_of(&zones_ui(), ZONES_AT, 2),
+        clock: panel_spot(&ui, 4),
+        adelaide: menu_spot_of(&zones_ui(), ZONES_AT, adelaide_zone()),
+        keyboard: panel_spot(&ui, 3),
+        dvorak: menu_spot_of(&layouts_ui(keymap::US), layouts_at(keymap::US), keymap::DVORAK as usize),
+        french: menu_spot_of(&layouts_ui(keymap::DVORAK), layouts_at(keymap::DVORAK), keymap::FRENCH as usize),
         run: [menu_spot(0), menu_spot(1)],
         greeter_task: panel_spot(&ui, 1),
         hello_task: panel_spot(&ui, 2),
@@ -4129,22 +5037,24 @@ fn panel_spots() -> PanelSpots {
 }
 
 /// What each of the desktop shell test's screenshots must show, the
-/// clock `minute` minutes past 09:41 UTC (shown in UTC, then in Lagos):
+/// clock `minute` minutes past 09:41 UTC (shown in UTC, then in Adelaide):
 /// the windows back to front, and where the pointer is.
 fn panel_pictures(minute: u64) -> Vec<(Vec<Layer>, Option<(usize, usize)>)> {
     use ShellMenu::*;
+    use superior_toolkit::keymap::{DVORAK, FRENCH, US};
     let s = panel_spots();
-    let (utc, lagos) = (panel_clock(minute, 0), panel_clock(minute, 2));
+    let (utc, adelaide) = (panel_clock(minute, 0), panel_clock(minute, adelaide_zone()));
     let panel = |tasks: &[(&str, bool, bool)], menu: ShellMenu, pointer: (usize, usize)| {
-        panel_layer(tasks, menu, &lagos, Some(pointer))
+        panel_layer(tasks, menu, &adelaide, US, Some(pointer))
     };
+    let both = [("Greeter", false, false), ("Hello", true, false)];
     vec![
-        (vec![panel_layer(&[], Closed, &utc, None)], None),
+        (vec![panel_layer(&[], Closed, &utc, US, None)], None),
         (
-            vec![panel_layer(&[], Zones, &utc, Some(s.clock)), menu_layer_of(zones_ui(), ZONES_AT, Some(s.clock))],
+            vec![panel_layer(&[], Zones, &utc, US, Some(s.clock)), menu_layer_of(zones_ui(), ZONES_AT, Some(s.clock))],
             Some(s.clock),
         ),
-        (vec![panel_layer(&[], Closed, &lagos, Some(s.lagos))], Some(s.lagos)),
+        (vec![panel_layer(&[], Closed, &adelaide, US, Some(s.adelaide))], Some(s.adelaide)),
         (vec![panel(&[], Apps, s.apps), menu_layer(Some(s.apps))], Some(s.apps)),
         (
             vec![
@@ -4163,7 +5073,76 @@ fn panel_pictures(minute: u64) -> Vec<(Vec<Layer>, Option<(usize, usize)>)> {
             vec![greeter_layer(false, true), panel(&[("Greeter", true, false), ("Hello", false, true)], Closed, s.run[0])],
             Some(s.run[0]),
         ),
+        (
+            vec![
+                greeter_layer(false, false),
+                greeter_layer(true, true),
+                panel(&both, Layouts, s.keyboard),
+                menu_layer_of(layouts_ui(US), layouts_at(US), Some(s.keyboard)),
+            ],
+            Some(s.keyboard),
+        ),
+        (
+            vec![greeter_layer(false, false), hello_dvorak(), panel_layer(&both, Closed, &adelaide, DVORAK, None)],
+            Some(PANEL_HELLO_FIELD),
+        ),
+        (
+            {
+                let [hello, greeter] = greeter_french();
+                let tasks = [("Greeter", true, false), ("Hello", false, false)];
+                vec![hello, greeter, panel_layer(&tasks, Closed, &adelaide, FRENCH, None)]
+            },
+            Some(PANEL_GREETER_FIELD),
+        ),
     ]
+}
+
+/// Hello's window behind, "pear" in its field, and the greeter's in front
+/// with the focus: "pear" pasted in its field, then "éèçà" typed on the
+/// French layout by the keys under "2790" on a US keyboard.
+fn greeter_french() -> [Layer; 2] {
+    use superior_toolkit::{Event, keymap};
+    let mut hello = greeter_layer(true, false);
+    let (mut ui, field, ..) = greeter_ui();
+    ui.set_text(field, "pear");
+    ui.draw(&mut superior_toolkit::Surface { px: &mut hello.pixels, w: hello.size.0 as u32, h: hello.size.1 as u32 });
+    let mut greeter = greeter_layer(false, true);
+    let (mut ui, field, ..) = greeter_ui();
+    ui.event(Event::Focus(true));
+    let (x, y) = ((PANEL_GREETER_FIELD.0 - greeter.at.0) as i32, (PANEL_GREETER_FIELD.1 - greeter.at.1) as i32);
+    for buttons in [0, 1, 0] {
+        ui.event(Event::Pointer { x, y, buttons });
+    }
+    ui.set_text(field, "pear");
+    for usage in [31, 36, 38, 39] {
+        for down in [true, false] {
+            ui.event(Event::Key { usage, down, modifiers: 0, ch: keymap::character(keymap::FRENCH, usage, 0) });
+        }
+    }
+    assert_eq!(ui.text(field), "pear\u{e9}\u{e8}\u{e7}\u{e0}");
+    ui.draw(&mut superior_toolkit::Surface { px: &mut greeter.pixels, w: greeter.size.0 as u32, h: greeter.size.1 as u32 });
+    [hello, greeter]
+}
+
+/// Hello's window with the focus, its field pressed and "pear" typed on
+/// the Dvorak layout by the keys under "rdao" on a US keyboard.
+fn hello_dvorak() -> Layer {
+    use superior_toolkit::{Event, keymap};
+    let mut layer = greeter_layer(true, true);
+    let (mut ui, field, ..) = greeter_ui();
+    ui.event(Event::Focus(true));
+    let (x, y) = ((PANEL_HELLO_FIELD.0 - layer.at.0) as i32, (PANEL_HELLO_FIELD.1 - layer.at.1) as i32);
+    for buttons in [0, 1, 0] {
+        ui.event(Event::Pointer { x, y, buttons });
+    }
+    for usage in [21, 7, 4, 18] {
+        for down in [true, false] {
+            ui.event(Event::Key { usage, down, modifiers: 0, ch: keymap::character(keymap::DVORAK, usage, 0) });
+        }
+    }
+    assert_eq!(ui.text(field), "pear");
+    ui.draw(&mut superior_toolkit::Surface { px: &mut layer.pixels, w: layer.size.0 as u32, h: layer.size.1 as u32 });
+    layer
 }
 
 /// Checks the desktop shell test's screenshot `k` (from 1) pixel by pixel,
@@ -4736,6 +5715,324 @@ fn widgets_test(arch: Arch) -> Result<(), String> {
     Ok(())
 }
 
+/// The Notes app's window: its size and place, and its widgets as
+/// `user/notes` lays them out (`layout` there): the text area of six
+/// lines and the label under it.
+const NOTES_SIZE: (usize, usize) = (320, 200);
+const NOTES_AT: (usize, usize) = (240, 150);
+
+struct NotesUi {
+    ui: superior_toolkit::Ui,
+    status: usize,
+}
+
+fn notes_ui() -> NotesUi {
+    let mut ui = superior_toolkit::Ui::new(NOTES_SIZE.0 as u32, NOTES_SIZE.1 as u32);
+    ui.area(6);
+    ui.set_area_wrap(true);
+    let status = ui.label("");
+    let mut n = NotesUi { ui, status };
+    n.status();
+    n
+}
+
+impl NotesUi {
+    /// The label as the app sets it: where the cursor is, from 1.
+    fn status(&mut self) {
+        let (l, c) = self.ui.area_cursor();
+        self.ui.set_text(self.status, &format!("Line {}, column {}", l + 1, c + 1));
+    }
+
+    fn event(&mut self, e: superior_toolkit::Event) {
+        self.ui.event(e);
+        self.status();
+    }
+
+    /// The pointer at `at` on the screen, the button held or not.
+    fn pointer(&mut self, at: (usize, usize), held: bool) {
+        let (x, y) = ((at.0 - NOTES_AT.0) as i32, (at.1 - NOTES_AT.1) as i32);
+        self.event(superior_toolkit::Event::Pointer { x, y, buttons: held as u64 });
+    }
+
+    fn click(&mut self, at: (usize, usize)) {
+        self.pointer(at, false);
+        self.pointer(at, true);
+        self.pointer(at, false);
+    }
+
+    fn key(&mut self, usage: u64) {
+        use superior_toolkit::Event;
+        self.event(Event::us_key(usage, true, 0));
+        self.event(Event::us_key(usage, false, 0));
+    }
+
+    /// Lower-case letters typed.
+    fn type_letters(&mut self, s: &str) {
+        for c in s.bytes() {
+            self.key(4 + (c - b'a') as u64);
+        }
+    }
+
+    fn layer(&self) -> Layer {
+        let size = NOTES_SIZE;
+        let mut pixels = vec![0u32; size.0 * size.1];
+        self.ui.draw(&mut superior_toolkit::Surface { px: &mut pixels, w: size.0 as u32, h: size.1 as u32 });
+        let at = NOTES_AT;
+        Layer {
+            at,
+            size,
+            frame: Some(StyledWindow { id: 0, at, size, alpha: false, decorated: true, resizable: false, focused: true, title: b"Notes" }),
+            pixels,
+        }
+    }
+}
+
+/// Where the notes test's pointer goes: into the area's first line, far
+/// past its end on that line; the first and third lines' starts (left of
+/// their first characters); the close box.
+const NOTES_LINE: (usize, usize) = (300, 171);
+const NOTES_LINE_END: (usize, usize) = (500, 171);
+const NOTES_START: (usize, usize) = (252, 171);
+const NOTES_THIRD: (usize, usize) = (252, 171 + 2 * superior_toolkit::LINE_H as usize);
+const NOTES_CLOSE: (usize, usize) = (550, 140);
+
+/// The usages the notes test presses.
+const RET: u64 = 40;
+const UP_KEY: u64 = 82;
+const DOWN_KEY: u64 = 81;
+const HOME_KEY: u64 = 74;
+const END_KEY: u64 = 77;
+const BACKSPACE_KEY: u64 = 42;
+
+/// What each of the notes test's screenshots must show: the Notes window
+/// after the same events, and the pointer.
+fn notes_pictures() -> Vec<(Layer, Option<(usize, usize)>)> {
+    notes_session().0
+}
+
+/// The words the notes test types on a line of their own, wider than the
+/// area: they wrap.
+const NOTES_WORDS: &str = "the quick brown fox jumps over the lazy dog";
+
+/// The notes test's screenshots as the toolkit draws them after the same
+/// events, and the window's state at the end.
+fn notes_session() -> (Vec<(Layer, Option<(usize, usize)>)>, NotesUi) {
+    use superior_toolkit::Event;
+    let mut n = notes_ui();
+    let mut shots = Vec::new();
+    n.event(Event::Focus(true));
+    shots.push((n.layer(), None));
+    // The area pressed; three lines typed.
+    n.click(NOTES_LINE);
+    for (k, w) in ["milk", "eggs", "bread"].into_iter().enumerate() {
+        if k > 0 {
+            n.key(RET);
+        }
+        n.type_letters(w);
+    }
+    assert_eq!((n.ui.area_text(), n.ui.area_cursor()), ("milk\neggs\nbread", (2, 5)));
+    shots.push((n.layer(), Some(NOTES_LINE)));
+    // Up, Home, Backspace (the first two lines joined), Enter (split
+    // again), Down, End; four more lines: seven, scrolled by one.
+    for u in [UP_KEY, HOME_KEY, BACKSPACE_KEY, RET, DOWN_KEY, END_KEY] {
+        n.key(u);
+    }
+    for w in ["jam", "tea", "rice", "salt"] {
+        n.key(RET);
+        n.type_letters(w);
+    }
+    assert_eq!(n.ui.area_text(), "milk\neggs\nbread\njam\ntea\nrice\nsalt");
+    assert_eq!((n.ui.area_cursor(), n.ui.widget(0).scroll), ((6, 4), 1));
+    shots.push((n.layer(), Some(NOTES_LINE)));
+    // The wheel up a step: the first line shown again; a press past its
+    // end puts the cursor there.
+    let (x, y) = ((NOTES_LINE.0 - NOTES_AT.0) as i32, (NOTES_LINE.1 - NOTES_AT.1) as i32);
+    n.event(Event::Wheel { x, y, up: 1 });
+    n.click(NOTES_LINE_END);
+    assert_eq!((n.ui.area_cursor(), n.ui.widget(0).scroll), ((0, 4), 0));
+    shots.push((n.layer(), Some(NOTES_LINE_END)));
+    // Dragged from the first line's start to the third's: two lines
+    // selected.
+    n.pointer(NOTES_START, false);
+    n.pointer(NOTES_START, true);
+    n.pointer(NOTES_THIRD, true);
+    n.pointer(NOTES_THIRD, false);
+    assert_eq!((n.ui.area_selection(), n.ui.area_cursor()), (Some((0, 10)), (2, 0)));
+    shots.push((n.layer(), Some(NOTES_THIRD)));
+    // Control-X cuts them; down to the last line's end, Enter and
+    // Control-V paste them there (scrolled to show the cursor).
+    let control = |n: &mut NotesUi, usage: u64| {
+        n.event(Event::us_key(224, true, 0x01));
+        n.event(Event::us_key(usage, true, 0x01));
+        n.event(Event::us_key(usage, false, 0x01));
+        n.event(Event::us_key(224, false, 0));
+    };
+    control(&mut n, 27);
+    assert_eq!((n.ui.area_text(), n.ui.clipboard()), ("bread\njam\ntea\nrice\nsalt", "milk\neggs\n"));
+    for u in [DOWN_KEY, DOWN_KEY, DOWN_KEY, DOWN_KEY, END_KEY, RET] {
+        n.key(u);
+    }
+    control(&mut n, 25);
+    assert_eq!(n.ui.area_text(), "bread\njam\ntea\nrice\nsalt\nmilk\neggs\n");
+    assert_eq!((n.ui.area_cursor(), n.ui.widget(0).scroll), ((7, 0), 2));
+    shots.push((n.layer(), Some(NOTES_THIRD)));
+    // A line of words wider than the area: it wraps; Up goes to the row
+    // above within it.
+    for c in NOTES_WORDS.bytes() {
+        n.key(if c == b' ' { 44 } else { 4 + (c - b'a') as u64 });
+    }
+    assert_eq!((n.ui.area_lines(), n.ui.area_rows()), (8, 9));
+    n.key(UP_KEY);
+    assert_eq!(n.ui.area_cursor().0, 7, "still on the last line");
+    shots.push((n.layer(), Some(NOTES_THIRD)));
+    (shots, n)
+}
+
+/// The Notes app's log line for `n`'s text area as it stands.
+fn notes_state(n: &NotesUi) -> &'static str {
+    let ui = &n.ui;
+    notes_line(ui.area_lines(), ui.area_cursor(), ui.widget(0).scroll, ui.area_text())
+}
+
+fn notes_act(act: &Act, arch: Arch) -> Result<Option<String>, String> {
+    let Act::Shot(k) = act else { return input_act(act, arch) };
+    let path = root().join("target").join(format!("notes-{}-{k}.ppm", arch.name()));
+    let _ = std::fs::remove_file(&path);
+    screendump(&path)?;
+    let (layer, pointer) = &notes_pictures()[*k - 1];
+    check_layers(&path, *k, std::slice::from_ref(layer), None, *pointer)
+        .map(|()| Some(format!("screenshot {k}: all {} pixels right: the Notes window, the pointer at {pointer:?}", SCREEN.0 * SCREEN.1)))
+}
+
+/// The notes test's log lines for the text area's state: lines, cursor,
+/// first line shown, text (with `\n` for newlines, as the app's `{:?}`).
+fn notes_line(lines: usize, cursor: (usize, usize), top: usize, text: &str) -> &'static str {
+    let t = format!("{text:?}");
+    format!("notes: {lines} lines, the cursor at line {}, column {}, line {top} at the top: {t}", cursor.0, cursor.1).leak()
+}
+
+/// The same, with `selected` bytes selected.
+fn notes_line_selected(lines: usize, cursor: (usize, usize), top: usize, text: &str, selected: usize) -> &'static str {
+    format!("{} ({selected} bytes selected)", notes_line(lines, cursor, top, text)).leak()
+}
+
+/// Boots `boot/notes.manifest`: the Notes app, on the toolkit's text area.
+/// Through QEMU's monitor the host presses the area and types three lines;
+/// goes up, to the line's start, joins it to the line above with Backspace
+/// and splits them again with Enter; goes down to the last line's end and
+/// types four more, past the lines shown (the area scrolls); turns the
+/// wheel up a step, presses past the first line's end (the cursor goes
+/// there); drags from the first line's start to the third's (two lines
+/// selected), cuts them with Control-X and pastes them after the last line
+/// with Control-V; types a line of words wider than the area (it wraps)
+/// and goes up a row within it; and closes the window. Seven screenshots
+/// must have every pixel as the toolkit draws the window after the same
+/// events.
+fn notes_test(arch: Arch) -> Result<(), String> {
+    use Act::*;
+    let img = image_with(false, arch, "notes")?;
+    println!("== notes test on {}", img.path.display());
+    let to = |from: (usize, usize), to: (usize, usize)| Move(to.0 as i64 - from.0 as i64, to.1 as i64 - from.1 as i64);
+    let all = "milk\neggs\nbread\njam\ntea\nrice\nsalt";
+    let three = notes_line(3, (2, 5), 0, "milk\neggs\nbread");
+    let seven = notes_line(7, (6, 4), 1, all);
+    let back = notes_line(7, (0, 4), 0, all);
+    let selected = notes_line_selected(7, (2, 0), 0, all, 10);
+    let cut = notes_line(5, (0, 0), 0, "bread\njam\ntea\nrice\nsalt");
+    let pasted = notes_line(8, (7, 0), 2, "bread\njam\ntea\nrice\nsalt\nmilk\neggs\n");
+    let up = notes_state(&notes_session().1);
+    // Nine rows, six shown: scrolled by three.
+    let with_words = format!("bread
+jam
+tea
+rice
+salt
+milk
+eggs
+{NOTES_WORDS}");
+    let typed = notes_line(8, (7, NOTES_WORDS.len()), 3, &with_words);
+    let script = vec![
+        (
+            vec!["relative X and Y", "absolute X and Y", "compositor: input subscribed", "notes: ready", "notes: the Notes window is on the screen"],
+            vec![
+                Shot(1),
+                to((400, 300), NOTES_LINE),
+                Button(true),
+                Button(false),
+                Type("milk"),
+                Key("ret"),
+                Type("eggs"),
+                Key("ret"),
+                Type("bread"),
+            ],
+        ),
+        (
+            vec![three],
+            vec![
+                Shot(2),
+                Key("up"),
+                Key("home"),
+                Key("backspace"),
+                Key("ret"),
+                Key("down"),
+                Key("end"),
+                Key("ret"),
+                Type("jam"),
+                Key("ret"),
+                Type("tea"),
+                Key("ret"),
+                Type("rice"),
+                Key("ret"),
+                Type("salt"),
+            ],
+        ),
+        (vec![seven], vec![Shot(3), Wheel(1), to(NOTES_LINE, NOTES_LINE_END), Button(true), Button(false)]),
+        (
+            vec![back],
+            vec![Shot(4), to(NOTES_LINE_END, NOTES_START), Button(true), to(NOTES_START, NOTES_THIRD), Button(false)],
+        ),
+        (vec![selected], vec![Shot(5), Key("ctrl+x")]),
+        (
+            vec![cut, "notes: copied 10 bytes to the clipboard"],
+            vec![Key("down"), Key("down"), Key("down"), Key("down"), Key("end"), Key("ret"), Key("ctrl+v")],
+        ),
+        (vec![pasted], vec![Shot(6), Type(NOTES_WORDS)]),
+        (vec![typed], vec![Key("up")]),
+        (vec![up], vec![Shot(7), to(NOTES_THIRD, NOTES_CLOSE), Button(true), Button(false)]),
+        (vec!["notes: the Notes window is gone"], vec![]),
+    ];
+    let (out, shots) = run_script(&img, arch, "notes test", script, notes_act)?;
+    let log = [
+        "notes: ready: window 0, decorated, titled \"Notes\"",
+        notes_line(1, (0, 1), 0, "m"),
+        three,
+        notes_line(3, (1, 4), 0, "milk\neggs\nbread"),
+        notes_line(2, (0, 4), 0, "milkeggs\nbread"),
+        notes_line(3, (1, 0), 0, "milk\neggs\nbread"),
+        notes_line(7, (6, 1), 1, "milk\neggs\nbread\njam\ntea\nrice\ns"),
+        seven,
+        notes_line(7, (6, 4), 0, all),
+        back,
+        selected,
+        "compositor: window 0 copied 10 bytes to the clipboard",
+        "notes: copied 10 bytes to the clipboard",
+        cut,
+        pasted,
+        typed,
+        up,
+        "compositor: window 0: its close box was pressed",
+        "notes: closed",
+        "notes: the Notes window is gone",
+        "[cm] watcher asked to shut down (pass)",
+    ];
+    check_log("notes test", &out, &log)?;
+    if shots != notes_pictures().len() {
+        return Err(format!("notes test: {shots} screenshots taken, want {}", notes_pictures().len()));
+    }
+    println!("== notes test passed ({})", arch.name());
+    Ok(())
+}
+
 fn panel_act(act: &Act, arch: Arch) -> Result<Option<String>, String> {
     let Act::Shot(k) = act else { return input_act(act, arch) };
     let path = root().join("target").join(format!("panel-{}-{k}.ppm", arch.name()));
@@ -4753,9 +6050,12 @@ const PANEL_GREETER_FIELD: (usize, usize) = (360, 220);
 /// the compositor and may launch the greeter and "Hello". Through QEMU's
 /// monitor the host launches both from the panel, puts the greeter back
 /// in front from its task button, closes it from its close box (it exits)
-/// and launches it again; then, the watcher having set the Dvorak layout,
-/// types "pear" in Hello by the keys that type it there, copies it and
-/// pastes it in the greeter. Eight screenshots must have every pixel right:
+/// and launches it again; then chooses the Dvorak layout from the panel's
+/// keyboard menu, types "pear" in Hello by the keys that type it there,
+/// copies it and pastes it in the greeter; then chooses French and types
+/// "éèçà" in the greeter by the keys under "2790". Eleven screenshots must
+/// have every
+/// pixel right:
 /// the panel as the toolkit lays it out on the host, the apps' windows in
 /// their titled frames, the focus and the stacking.
 fn panel_test(arch: Arch) -> Result<(), String> {
@@ -4777,14 +6077,15 @@ fn panel_test(arch: Arch) -> Result<(), String> {
                 "relative X and Y",
                 "absolute X and Y",
                 "compositor: input subscribed",
+                "panel: hello: its icon from hello.pam",
                 "panel: ready",
                 "panel: the clock shows Sat 14 Nov 09:4",
                 "panel: windows: none",
             ],
             with(Some(1), click(s.clock)),
         ),
-        (vec!["panel: time zones open: UTC chosen"], with(Some(2), click(s.lagos))),
-        (vec!["panel: the clock shows Sat 14 Nov 10:4"], with(Some(3), click(s.apps))),
+        (vec!["panel: time zones open: UTC chosen"], with(Some(2), click(s.adelaide))),
+        (vec!["panel: the clock shows Sat 14 Nov 20:1"], with(Some(3), click(s.apps))),
         (vec!["panel: menu open: greeter, hello"], with(Some(4), click(s.run[0]))),
         (vec!["greeter: ready", "panel: windows: \"Greeter\" (focused)"], with(None, click(s.apps))),
         (vec!["2x panel: menu open: greeter, hello"], with(None, click(s.run[1]))),
@@ -4796,32 +6097,46 @@ fn panel_test(arch: Arch) -> Result<(), String> {
         (vec!["greeter: closed", "panel: windows: \"Hello\" (minimised)"], with(None, click(s.apps))),
         (vec!["3x panel: menu open: greeter, hello"], with(None, click(s.run[0]))),
         (vec!["2x greeter: ready", "2x panel: windows: \"Greeter\" (focused), \"Hello\" (minimised)"], with(Some(8), click(s.hello_task))),
+        // The Dvorak layout chosen from the panel's keyboard menu.
+        (vec!["2x panel: windows: \"Greeter\", \"Hello\" (focused)"], click(s.keyboard)),
+        (vec!["panel: keyboard layouts open: US chosen"], with(Some(9), click(s.dvorak))),
         // The clipboard: "pear" copied in Hello's field, pasted in the
-        // greeter's. Typed on the Dvorak layout the watcher set: the keys
-        // under "rdao" on a US keyboard.
-        (vec!["panel test: keyboard layout 2 (status 0)", "2x panel: windows: \"Greeter\", \"Hello\" (focused)"], {
+        // greeter's. Typed on the Dvorak layout: the keys under "rdao" on a
+        // US keyboard.
+        (vec!["panel: keyboard layout Dvorak (status 0)"], {
             let mut v = click(PANEL_HELLO_FIELD);
-            v.extend([Type("rdao"), Key("ctrl+a"), Key("ctrl+c")]);
+            v.push(Type("rdao"));
             v
         }),
+        (vec!["hello: the field holds \"pear\", the cursor at 4"], with(Some(10), vec![Key("ctrl+a"), Key("ctrl+c")])),
         (vec!["hello: copied \"pear\" to the clipboard"], click(s.greeter_task)),
         (vec!["greeter: the clipboard holds \"pear\""], {
             let mut v = click(PANEL_GREETER_FIELD);
             v.push(Key("ctrl+v"));
             v
         }),
-        (vec!["greeter: the field holds \"pear\", the cursor at 4"], vec![]),
+        // French chosen, and accented letters typed after it: the keys
+        // under "2790" on a US keyboard.
+        (vec!["greeter: the field holds \"pear\", the cursor at 4"], click(s.keyboard)),
+        (vec!["panel: keyboard layouts open: Dvorak chosen"], click(s.french)),
+        (vec!["panel: keyboard layout French (status 0)"], {
+            let mut v = click(PANEL_GREETER_FIELD);
+            v.extend([Key("end"), Type("2790")]);
+            v
+        }),
+        (vec!["greeter: the field holds \"pear\u{e9}\u{e8}\u{e7}\u{e0}\", the cursor at 12"], with(Some(11), vec![])),
     ];
     let (out, shots) = run_script(&img, arch, "desktop shell test", script, panel_act)?;
     let log = [
         "compositor: ready: the desktop on a 800x600 screen",
+        "panel: hello: its icon from hello.pam",
         "panel: windows: none",
         "panel: ready: 800x32 at the bottom, 2 launchers in its menu",
         "panel: the clock shows Sat 14 Nov 09:4",
         "panel: time zones open: UTC chosen",
         "panel: time zones closed",
-        "panel: time zone Lagos",
-        "panel: the clock shows Sat 14 Nov 10:4",
+        "panel: time zone Adelaide",
+        "panel: the clock shows Sat 14 Nov 20:1",
         "panel: menu open: greeter, hello",
         "panel: menu closed",
         "panel: launched greeter (status 0)",
@@ -4847,8 +6162,10 @@ fn panel_test(arch: Arch) -> Result<(), String> {
         "panel test: both apps minimised (step 1)",
         "panel test: the greeter gone, Hello minimised (step 2)",
         "panel test: the greeter back with the focus, Hello minimised (step 3)",
+        "panel: keyboard layouts open: US chosen",
+        "panel: keyboard layouts closed",
         "compositor: keyboard layout Dvorak",
-        "panel test: keyboard layout 2 (status 0)",
+        "panel: keyboard layout Dvorak (status 0)",
         "hello: the field holds \"pear\", the cursor at 4",
         "hello: copied \"pear\" to the clipboard",
         "compositor: window 2 copied 4 bytes to the clipboard",
@@ -4857,11 +6174,18 @@ fn panel_test(arch: Arch) -> Result<(), String> {
         "greeter: the field holds \"pear\", the cursor at 4",
         "panel test: Hello back with the focus (step 4)",
         "panel test: the greeter with the focus again (step 5)",
+        "panel test: keyboard layout 2",
+        "panel: keyboard layouts open: Dvorak chosen",
+        "compositor: keyboard layout French",
+        "panel: keyboard layout French (status 0)",
+        "greeter: the field holds \"pear\u{e9}\", the cursor at 6",
+        "greeter: the field holds \"pear\u{e9}\u{e8}\u{e7}\u{e0}\", the cursor at 12",
+        "panel test: keyboard layout 3",
         "[cm] watcher asked to shut down (pass)",
     ];
     check_log("desktop shell test", &out, &log)?;
-    if shots != 8 {
-        return Err(format!("desktop shell test: {shots} screenshots taken, want 8"));
+    if shots != 11 {
+        return Err(format!("desktop shell test: {shots} screenshots taken, want 11"));
     }
     println!("== desktop shell test passed ({})", arch.name());
     Ok(())
@@ -5063,6 +6387,190 @@ fn system_bundle(arch: Arch, role: u64, version: u64) -> Result<Vec<u8>, String>
     Ok(sign(pack(&files), version, &signing_key()?))
 }
 
+/// The update test's system disk.
+fn update_disk(arch: Arch) -> PathBuf {
+    root().join("target").join(format!("update-test-disk-{}.img", arch.name()))
+}
+
+/// The update test's system (`boot/update-system.manifest`: the network
+/// and the updater), signed as `version`.
+fn update_bundle(arch: Arch, version: u64) -> Result<Vec<u8>, String> {
+    let text = std::fs::read_to_string(root().join("boot/update-system.manifest"))
+        .map_err(|e| format!("reading boot/update-system.manifest: {e}"))?
+        .replace("\r\n", "\n");
+    let mut files = vec![("manifest".to_string(), text.into_bytes())];
+    for (name, package) in [("virtio-net", "superior-virtio-net"), ("net", "superior-net"), ("updater", "superior-updater")] {
+        let path = user_program(package, arch)?;
+        files.push((name.to_string(), std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?));
+    }
+    Ok(sign(pack(&files), version, &signing_key()?))
+}
+
+/// Where the update test's host serves updates (the guest asks the
+/// gateway's port of this number).
+const UPDATE_PORT: u16 = 47080;
+
+/// The update server's TLS key (a development key in `target/keys`, made
+/// the first time): its seed, and its public key in hex, which the updater
+/// is built with.
+fn update_key() -> Result<([u8; 32], String), String> {
+    let key = dev_key("update-server.seed")?;
+    let public: String = key.verifying_key().to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    Ok((key.to_bytes(), public))
+}
+
+/// A TLS 1.3 server configuration with a self-signed certificate for the
+/// Ed25519 key of `seed`.
+fn tls_server_config(seed: &[u8; 32]) -> Result<std::sync::Arc<rustls::ServerConfig>, String> {
+    // PKCS #8 for an Ed25519 private key (RFC 8410), the seed last.
+    let mut pkcs8 = vec![0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+    pkcs8.extend_from_slice(seed);
+    let key = rcgen::KeyPair::try_from(&pkcs8[..]).map_err(|e| format!("the update server's key: {e}"))?;
+    let cert = rcgen::CertificateParams::new(vec!["updates.superior.test".to_string()])
+        .and_then(|p| p.self_signed(&key))
+        .map_err(|e| format!("the update server's certificate: {e}"))?;
+    let private = rustls::pki_types::PrivateKeyDer::Pkcs8(pkcs8.into());
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .and_then(|b| b.with_no_client_auth().with_single_cert(vec![cert.der().clone()], private))
+        .map_err(|e| format!("the update server's TLS configuration: {e}"))?;
+    Ok(std::sync::Arc::new(config))
+}
+
+/// Serves `GET /system?have=N` over TLS 1.3 on `UPDATE_PORT` until `stop`.
+/// The first connection is an impostor's (a certificate for another key,
+/// which the updater must refuse before it asks anything); then the
+/// requests are answered in turn: `v3` changed after signing, `v3` cut off
+/// half way (the connection closed early, with no close_notify), `v3`, then
+/// 204 (nothing newer). The request lines, in order.
+fn update_server(
+    v3: Vec<u8>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<std::thread::JoinHandle<Vec<String>>, String> {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::atomic::Ordering;
+    let l = TcpListener::bind(("127.0.0.1", UPDATE_PORT))
+        .map_err(|e| format!("binding the update port {UPDATE_PORT}: {e}"))?;
+    l.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let real = tls_server_config(&update_key()?.0)?;
+    let impostor = tls_server_config(&[0x77; 32])?;
+    Ok(std::thread::spawn(move || {
+        let mut asked = Vec::new();
+        let mut connections = 0;
+        while !stop.load(Ordering::Relaxed) {
+            let Ok((s, _)) = l.accept() else {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            let _ = s.set_nonblocking(false);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            connections += 1;
+            let config = if connections == 1 { impostor.clone() } else { real.clone() };
+            let Ok(conn) = rustls::ServerConnection::new(config) else { continue };
+            let mut r = BufReader::new(rustls::StreamOwned::new(conn, s));
+            let mut line = String::new();
+            if r.read_line(&mut line).is_err() {
+                continue;
+            }
+            // The rest of the head.
+            let mut h = String::new();
+            while r.read_line(&mut h).is_ok_and(|n| n > 2) {
+                h.clear();
+            }
+            asked.push(line.trim_end().to_string());
+            let mut s = r.into_inner();
+            let ok = |len: usize| format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nContent-Type: application/octet-stream\r\n\r\n");
+            let _ = match asked.len() {
+                1 => {
+                    let mut changed = v3.clone();
+                    let n = changed.len();
+                    changed[n / 2] ^= 0x10;
+                    s.write_all(ok(n).as_bytes()).and_then(|_| s.write_all(&changed))
+                }
+                2 => s.write_all(ok(v3.len()).as_bytes()).and_then(|_| s.write_all(&v3[..v3.len() / 2])),
+                3 => s.write_all(ok(v3.len()).as_bytes()).and_then(|_| s.write_all(&v3)),
+                _ => s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n"),
+            };
+            // Cut short: the connection just ends. Otherwise close_notify.
+            if asked.len() != 2 {
+                s.conn.send_close_notify();
+            }
+            let _ = s.flush();
+            let _ = s.sock.shutdown(std::net::Shutdown::Both);
+        }
+        asked
+    }))
+}
+
+/// The downloading updater (`user/updater`), in one run of
+/// `boot/update.manifest` on a disk whose slot A holds the system at
+/// version 2: the updater confirms it once the network is up and asks the
+/// host for a newer system, over TLS 1.3 to the key it was built with. The
+/// first server it reaches holds another key and is refused in the
+/// handshake; the next download (changed after signing) is refused by the
+/// manager and the one after cut short, each tried again; the fourth is
+/// staged, and the updater restarts the machine into it; version 3 boots
+/// from slot B, confirms, and finds nothing newer.
+fn update_test(arch: Arch) -> Result<(), String> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use superior_objects::ab::{SECTOR, SLOT_FIRST, SLOT_SECTORS, slot_header};
+    let img = image_with(false, arch, "update")?;
+    let v2 = update_bundle(arch, 2)?;
+    let v3 = update_bundle(arch, 3)?;
+    let mut disk = vec![0u8; ((SLOT_FIRST[1] + SLOT_SECTORS) as usize) * SECTOR];
+    let at = SLOT_FIRST[0] as usize * SECTOR;
+    disk[at..at + SECTOR].copy_from_slice(&slot_header(v2.len()));
+    disk[at + SECTOR..at + SECTOR + v2.len()].copy_from_slice(&v2);
+    let path = update_disk(arch);
+    std::fs::write(&path, disk).map_err(|e| format!("writing {}: {e}", path.display()))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = update_server(v3.clone(), stop.clone())?;
+    println!("== update test on {} (version 3 is {} bytes)", img.path.display(), v3.len());
+    let out = run_to_exit(&img, Duration::from_secs(240));
+    stop.store(true, Ordering::Relaxed);
+    let asked = server.join().unwrap_or_default();
+    let out = out?;
+    let staged = format!("updater: download 4: {} bytes written to the free slot and staged; restarting into it", v3.len());
+    let cut = format!("updater: download 3: cut short, {} of {} bytes; trying again", v3.len() / 2, v3.len());
+    let key = &update_key()?.1[..8];
+    let asking = |have: u32| format!("updater: asking https://10.0.3.2:47080/system?have={have} (TLS 1.3, the server's key {key}...)");
+    check_log(
+        "update test",
+        &out,
+        &[
+            "[cm] booting system slot A (version 2)",
+            "updater: running version 2 from slot A",
+            "[cm] system slot A confirmed: active, rollback floor 2",
+            "updater: the network is up (10.0.3.30): version 2 confirmed",
+            &asking(2),
+            "updater: download 1 failed: TLS: the server does not hold the update server's key; trying again",
+            "[cm] update in slot B refused: its signature does not verify",
+            "updater: download 2: refused by the manager (status 3); trying again",
+            &cut,
+            "[cm] update staged in slot B (version 3): the next boot tries it once",
+            &staged,
+            "[cm] updater asked to restart the machine",
+            "[cm] booting system slot B (version 3)",
+            "updater: running version 3 from slot B",
+            "[cm] system slot B confirmed: active, rollback floor 3",
+            "updater: the network is up (10.0.3.30): version 3 confirmed",
+            &asking(3),
+            "updater: no system newer than version 3",
+            "[cm] updater asked to shut down (pass)",
+        ],
+    )?;
+    let want = ["have=2", "have=2", "have=2", "have=3"].map(|h| format!("GET /system?{h} HTTP/1.1"));
+    if asked != want {
+        return Err(format!("update test: the host was asked {asked:?}, not {want:?}"));
+    }
+    println!("== the host served 4 requests: {}", asked.join(", "));
+    println!("== update test passed ({})", arch.name());
+    Ok(())
+}
+
 /// Writes a fresh A/B disk (`superior_objects::ab`): no boot record, slot
 /// A holding system version 2 (client role 32), slot B empty, and after
 /// the slots three downloads for the client to stage: version 3 (role 33)
@@ -5189,13 +6697,13 @@ fn packages_disk(arch: Arch) -> PathBuf {
 const APP_MANIFEST: &str = "component app\n  image app\n  arg 36\n  uses report 0\n";
 
 /// A package holding `manifest` and the test client as `app`, signed with
-/// `key`.
+/// `key` as version 1.
 fn app_package(arch: Arch, manifest: &str, key: &ed25519_dalek::SigningKey) -> Result<Vec<u8>, String> {
-    app_package_version(arch, manifest, 1, key)
+    app_package_version(arch, manifest, key, 1)
 }
 
-/// [`app_package`] at version `version`.
-fn app_package_version(arch: Arch, manifest: &str, version: u64, key: &ed25519_dalek::SigningKey) -> Result<Vec<u8>, String> {
+/// [`app_package`] signed as `version`.
+fn app_package_version(arch: Arch, manifest: &str, key: &ed25519_dalek::SigningKey, version: u64) -> Result<Vec<u8>, String> {
     let client = user_program("superior-testclient", arch)?;
     let image = std::fs::read(&client).map_err(|e| format!("reading {}: {e}", client.display()))?;
     let files = vec![("manifest".to_string(), manifest.as_bytes().to_vec()), ("app".to_string(), image)];
@@ -5206,7 +6714,8 @@ fn app_package_version(arch: Arch, manifest: &str, version: u64, key: &ed25519_d
 /// packages the installer downloads (see the test client's
 /// `PACKAGE_DOWNLOADS`): the app signed by another key, the app changed
 /// after signing, apps asking for the disk, a device and the right to
-/// install, the app, the app at version 2, and the app at version 1 again.
+/// install, the app, and its versions 2 and 3 (the test client in roles 44
+/// and 45, saying so).
 fn write_packages_disk(arch: Arch) -> Result<(), String> {
     use superior_objects::ab::SECTOR;
     use superior_objects::package::{COUNT, FIRST, SECTORS, header};
@@ -5221,9 +6730,8 @@ fn write_packages_disk(arch: Arch) -> Result<(), String> {
         app_package(arch, &format!("{APP_MANIFEST}  device pci-config 1\n"), &key)?,
         app_package(arch, &format!("{APP_MANIFEST}  install-control\n"), &key)?,
         app_package(arch, APP_MANIFEST, &key)?,
-        // The upgrade to version 2, and version 1 again (a downgrade).
-        app_package_version(arch, APP_MANIFEST, 2, &key)?,
-        app_package(arch, APP_MANIFEST, &key)?,
+        app_package_version(arch, &APP_MANIFEST.replace("arg 36", "arg 44"), &key, 2)?,
+        app_package_version(arch, &APP_MANIFEST.replace("arg 36", "arg 45"), &key, 3)?,
     ];
     let first = FIRST + COUNT as u64 * SECTORS;
     let mut disk = vec![0u8; ((first + downloads.len() as u64 * SECTORS) as usize) * SECTOR];
@@ -5241,10 +6749,12 @@ fn write_packages_disk(arch: Arch) -> Result<(), String> {
 /// 1. the installer has five bad packages refused (another key, changed
 ///    after signing, asking for the disk, a device, the right to
 ///    install) and cleared from the store, then installs the app, which
-///    runs and calls it; a second copy is refused;
-/// 2. the app is installed at boot from the store and calls in; it is
-///    upgraded to version 2, which calls in; going back to version 1 is
-///    refused and version 2 runs again; then it is uninstalled;
+///    runs and calls it; a second copy is refused; version 2 replaces it
+///    and calls in, version 1 is refused in its place, and version 3 is
+///    written to the store and left, as by an upgrade cut short;
+/// 2. version 3 is installed at boot from the store and version 2
+///    refused and cleared, the app calls in as version 3, and is
+///    uninstalled;
 /// 3. nothing is installed.
 fn packages_test(arch: Arch) -> Result<(), String> {
     let img = image_with(false, arch, "packages")?;
@@ -5273,25 +6783,27 @@ fn packages_test(arch: Arch) -> Result<(), String> {
                 "[cm] package in store slot 1 refused: a component of that name is installed (app)",
                 "[pass] packages: installing it twice is refused",
                 "[pass] packages: the store holds the app alone",
+                "[cm] package in store slot 1 (version 2) replaces slot 0's (version 1)",
+                "[cm] uninstalled package in store slot 0: app",
+                "[cm] installed package in store slot 1 (version 2): app",
+                "[pass] packages: version 2 replaces version 1 (status 0, slot 0 replaced)",
+                "[pass] packages: the app runs as version 2 (2)",
+                "[pass] packages: the store holds version 2 alone (0b10)",
+                "[cm] package in store slot 0 refused: no newer than the installed one",
+                "[pass] packages: an older version is refused in its place (status",
+                "[pass] packages: version 3 is written to the store and left there",
                 "[cm] installer asked to shut down (pass)",
             ],
         ),
         (
             "installed from the store",
             &[
-                "[cm] installed package in store slot 0 (version 1): app",
+                "[cm] installed package in store slot 0 (version 3): app",
+                "[cm] package in store slot 1 refused: no newer than the installed one",
                 "[cm] package store: 1 installed",
                 "[pass] packages: the app was installed at boot from the store",
-                "[pass] packages: it runs, and calls the installer",
-                "[cm] installed package in store slot 1 (version 2): app",
-                "[cm] upgraded app from version 1 (store slot 0) to version 2 (store slot 1)",
-                "[pass] packages: the app is upgraded to version 2",
-                "[pass] packages: the upgraded app runs, and calls the installer",
-                "[cm] package in store slot 0 refused: not newer than the version installed (app)",
-                "[cm] installed package in store slot 1 (version 2): app",
-                "[pass] packages: going back to version 1 is refused",
-                "[pass] packages: version 2 runs again, and calls the installer",
-                "[cm] uninstalled package in store slot 1: app",
+                "[pass] packages: it runs as version 3, the newer left in the store (3)",
+                "[cm] uninstalled package in store slot 0: app",
                 "[pass] packages: the app is uninstalled",
                 "[cm] installer asked to shut down (pass)",
             ],
@@ -5364,6 +6876,218 @@ fn verified_boot_test(arch: Arch) -> Result<(), String> {
     Ok(())
 }
 
+/// The container with QEMU and swtpm (`tpm/Dockerfile`), built the first
+/// time it is wanted.
+fn tpm_container() -> Result<(), String> {
+    let have = Command::new("docker")
+        .args(["image", "inspect", "superior-tpm"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("could not run docker: {e}"))?;
+    if !have.success() {
+        println!("== building the TPM test container");
+        run(Command::new("docker").args(["build", "-t", "superior-tpm"]).arg(root().join("tpm")))?;
+    }
+    Ok(())
+}
+
+/// Measured boot and the TPM's rollback counter. QEMU's Windows build has
+/// no TPM backend, so the three boots run in a Linux container (QEMU with
+/// swtpm, `tpm/`), on one TPM whose state lasts across them: version 2 of
+/// the boot bundle, then version 3, then version 2 again. Each accepted
+/// boot must extend PCR 9 with the bundle's measurement (the PCR's value
+/// as computed here from a fresh one) and raise the counter to its
+/// version; the last, though signed and no older than the kernel's own
+/// floor, must be refused as older than the counter, with nothing from it
+/// run.
+fn tpm_test(arch: Arch) -> Result<(), String> {
+    use superior_objects::crypto::sha2::sha256;
+    tpm_container()?;
+    let dir = root().join("target").join("tpm");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut boots = vec![];
+    for (k, seal, version) in [(1, Seal::Good, BUNDLE_VERSION), (2, Seal::Newer, BUNDLE_VERSION + 1), (3, Seal::Good, BUNDLE_VERSION)] {
+        let img = image_sealed(false, arch, "test", "virtio-blk", seal)?;
+        let signed = root().join("target").join(format!("bundle-{}-test.signed", arch.name()));
+        let bundle = std::fs::read(&signed).map_err(|e| format!("reading {}: {e}", signed.display()))?;
+        let m = sha256(&bundle);
+        // The PCR from zero, extended once.
+        let mut both = [0u8; 64];
+        both[32..].copy_from_slice(&m);
+        let name = format!("boot-{}-{k}", arch.name());
+        std::fs::copy(&img.path, dir.join(&name)).map_err(|e| format!("copying {}: {e}", img.path.display()))?;
+        boots.push((name, version, hex(&m), hex(&sha256(&both))));
+    }
+    let tpm = "-chardev socket,id=chrtpm,path=/tmp/tpm/sock -tpmdev emulator,id=tpm0,chardev=chrtpm";
+    let qemu = match arch {
+        Arch::X86_64 => format!(
+            "qemu-system-x86_64 -m 512M -smp 1 -drive format=raw,file=/work/target/tpm/$IMG -device isa-debug-exit,iobase=0xf4,iosize=0x04 {tpm} -device tpm-tis,tpmdev=tpm0"
+        ),
+        Arch::Aarch64 => format!(
+            "qemu-system-aarch64 -machine virt,highmem=off,gic-version=3 -cpu cortex-a72 -m 512M -smp 1 -kernel /work/target/tpm/$IMG -semihosting-config enable=on,target=native {tpm} -device tpm-tis-device,tpmdev=tpm0"
+        ),
+    };
+    let mut script = String::from("rm -rf /tmp/tpm && mkdir -p /tmp/tpm\n");
+    for (k, (name, ..)) in boots.iter().enumerate() {
+        script += &format!(
+            "IMG={name}\nswtpm socket --tpm2 --tpmstate dir=/tmp/tpm --ctrl type=unixio,path=/tmp/tpm/sock --terminate --daemon\n\
+             timeout 90 {qemu} -serial stdio -display none -no-reboot -monitor none </dev/null\n\
+             echo \"== tpm boot {} exit $?\"\nsleep 1\n",
+            k + 1
+        );
+    }
+    println!("== TPM test ({}): three boots on one software TPM", arch.name());
+    let out = Command::new("docker")
+        .args(["run", "--rm", "-v"])
+        .arg(format!("{}:/work", root().display()))
+        .args(["superior-tpm", "sh", "-c", &script])
+        .output()
+        .map_err(|e| format!("could not run docker: {e}"))?;
+    let all = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+    let log = root().join("target").join(format!("tpm-{}.log", arch.name()));
+    let _ = std::fs::write(&log, format!("{all}\n{}", String::from_utf8_lossy(&out.stderr)));
+    let mut rest = all.as_str();
+    for (k, (_, version, m, pcr)) in boots.iter().enumerate() {
+        let marker = format!("== tpm boot {} exit ", k + 1);
+        let at = rest.find(&marker).ok_or_else(|| format!("tpm: boot {} did not finish (see {})", k + 1, log.display()))?;
+        let (this, after) = rest.split_at(at);
+        let code: i32 = after[marker.len()..].lines().next().unwrap_or("").trim().parse().unwrap_or(-1);
+        rest = &after[marker.len()..];
+        let what = format!("tpm boot {} (version {version})", k + 1);
+        if k < 2 {
+            let lines = [
+                "[ok] TPM 2.0 over TIS".to_string(),
+                format!("[boot] bundle verified: version {version}, signed by key "),
+                format!("[tpm] PCR 9 extended with the bundle's measurement: now sha256:{pcr}"),
+                format!("[tpm] rollback counter: {version} (nothing older boots)"),
+                "[ok] Component Manager loaded".to_string(),
+                "[cm] manifest:".to_string(),
+            ];
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            check_log(&what, this, &lines)?;
+            if !this.contains(&format!("measurement sha256:{m}")) {
+                return Err(format!("{what}: the kernel's measurement is not sha256:{m}"));
+            }
+            println!("{what}: PCR 9 = sha256:{pcr} as computed here; the counter raised to {version}");
+        } else {
+            let lines = [
+                format!("[tpm] bundle version {version} is older than the TPM's rollback counter ({})", version + 1),
+                "[boot] boot bundle REFUSED: it is older than the TPM's rollback counter (a rollback)".to_string(),
+            ];
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            check_log(&what, this, &lines)?;
+            if this.contains("Component Manager loaded") || this.contains("[cm]") {
+                return Err(format!("{what}: something from the bundle ran"));
+            }
+            if code == QEMU_PASS || code == 124 {
+                return Err(format!("{what}: exit {code}, not the failure code"));
+            }
+            println!("{what}: refused, though signed and no older than the kernel's own floor ({BUNDLE_VERSION})");
+        }
+    }
+    println!("== TPM test passed ({})", arch.name());
+    Ok(())
+}
+
+/// UEFI Secure Boot over the AArch64 loader, which carries the kernel and
+/// with it the boot bundle's key: the firmware checks the loader against
+/// its `db`, the kernel checks the bundle. In the TPM container (which has
+/// openssl, sbsign and virt-fw-vars) the test makes a Secure Boot PK, KEK
+/// and db (kept in `target/keys/secure-boot`, never in the repository) and
+/// another key, signs the loader with db and with the other key, and makes
+/// edk2's variable store with PK, KEK and db enrolled. Then QEMU's edk2,
+/// with that store: the loader signed with db boots, says Secure Boot is
+/// on and the kernel's boot test runs; signed with the other key, changed
+/// after signing, or unsigned, the firmware refuses it and nothing of
+/// Superior runs. The firmware is Debian's AArch64 edk2 (AAVMF), from the
+/// container: QEMU's own build has no Secure Boot.
+///
+/// x86-64 is not covered: its UEFI loader is the `bootloader` crate's,
+/// which loads the kernel from a file of its own that Secure Boot would
+/// not check.
+fn secure_boot_test(arch: Arch) -> Result<(), String> {
+    if arch != Arch::Aarch64 {
+        println!("== Secure Boot test: AArch64 only (x86-64's loader leaves the kernel unchecked)");
+        return Ok(());
+    }
+    tpm_container()?;
+    let img = uefi_image(Arch::Aarch64, "test")?;
+    let dir = root().join("target").join("sb");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let efi = root().join("target").join("aarch64-unknown-uefi").join("release").join("superior-uefi-loader.efi");
+    std::fs::copy(&efi, dir.join("loader.efi")).map_err(|e| format!("copying {}: {e}", efi.display()))?;
+    // The variable store's template: QEMU's (the same layout as Debian's,
+    // which virt-fw-vars misreads).
+    let template = aavmf().with_file_name("edk2-arm-vars.fd");
+    std::fs::copy(&template, dir.join("template-vars.fd")).map_err(|e| format!("copying {}: {e}", template.display()))?;
+    let script = r#"set -e
+# Debian's AArch64 edk2, which has Secure Boot.
+cp /usr/share/AAVMF/AAVMF_CODE.fd /work/target/sb/code.fd
+cd /work/target
+mkdir -p keys/secure-boot && cd keys/secure-boot
+for k in PK KEK db other; do
+  [ -f $k.crt ] || openssl req -quiet -new -x509 -newkey rsa:2048 -nodes -days 3650 -sha256      -subj "/CN=Superior development $k/" -keyout $k.key -out $k.crt 2>/dev/null
+done
+cd /work/target/sb
+sbsign --key ../keys/secure-boot/db.key --cert ../keys/secure-boot/db.crt --output signed.efi loader.efi
+sbsign --key ../keys/secure-boot/other.key --cert ../keys/secure-boot/other.crt --output foreign.efi loader.efi
+python3 -c "import sys; b=bytearray(open('signed.efi','rb').read()); b[len(b)//3]^=0x40; open('tampered.efi','wb').write(b)"
+G=6f8c0a2e-2a3c-4d25-9b1f-5e5d0c1b7a01
+virt-fw-vars --input template-vars.fd --output /tmp/vars.fd --set-pk $G ../keys/secure-boot/PK.crt --add-kek $G ../keys/secure-boot/KEK.crt   --add-db $G ../keys/secure-boot/db.crt --secure-boot
+cp /tmp/vars.fd vars.fd
+echo signed and enrolled"#;
+    println!("== Secure Boot: keys, signatures and the firmware's variables (in the container)");
+    run(Command::new("docker")
+        .args(["run", "--rm", "-v"])
+        .arg(format!("{}:/work", root().display()))
+        .args(["superior-tpm", "sh", "-c", script]))?;
+    for (file, good, what) in [
+        ("signed.efi", true, "signed with db"),
+        ("foreign.efi", false, "signed with a key not in db"),
+        ("tampered.efi", false, "changed after signing"),
+        ("loader.efi", false, "unsigned"),
+    ] {
+        let disk = dir.join(format!("disk-{file}.img"));
+        esp_disk(&[("EFI/BOOT/BOOTAA64.EFI", &dir.join(file))], &disk)?;
+        let vars = dir.join("run-vars.fd");
+        std::fs::copy(dir.join("vars.fd"), &vars).map_err(|e| format!("copying the variable store: {e}"))?;
+        let mut run_img = img.clone();
+        run_img.path = disk;
+        run_img.vars = Some(vars);
+        run_img.firmware = Some(dir.join("code.fd"));
+        println!("== Secure Boot: the loader {what}");
+        if good {
+            let out = run_to_exit(&run_img, Duration::from_secs(120))?;
+            let out = out.find("Superior UEFI loader").map_or("", |at| &out[at..]);
+            check_log(
+                &format!("secure boot ({what})"),
+                out,
+                &[
+                    "Superior UEFI loader (AArch64)",
+                    "loader: Secure Boot is on: the firmware verified this loader, the kernel inside it",
+                    "Superior microkernel",
+                    "[boot] bundle verified: version",
+                    "[cm] manifest:",
+                ],
+            )?;
+            println!("booted: Secure Boot on, the loader and the kernel in it verified by the firmware");
+        } else {
+            let (_, out) = run_capture(&run_img, Duration::from_secs(25), |_| {})?;
+            if out.contains("Superior UEFI loader") || out.contains("Superior microkernel") {
+                return Err(format!("secure boot ({what}): the firmware started it"));
+            }
+            if !out.contains("Access Denied") {
+                return Err(format!("secure boot ({what}): the firmware did not say Access Denied"));
+            }
+            println!("refused by the firmware (Access Denied)");
+        }
+    }
+    println!("== Secure Boot test passed (aarch64)");
+    Ok(())
+}
+
 /// Boots `boot/suspend.manifest` and checks that the client's two
 /// suspends each quiesce the virtio-blk driver (which resets its disk) and
 /// the PCI bus server (which keeps every function's configuration), stop
@@ -5413,13 +7137,16 @@ fn suspend_test(arch: Arch) -> Result<(), String> {
         steps.push("[ok] ACPI: S3 (suspend to RAM): SLP_TYP");
     }
     steps.extend([
-        "[cm] manifest: 3 components",
+        "[cm] manifest: 5 components",
         "virtio-blk: ready:",
+        "virtio-net: ready: ",
         "[pass] suspend: read 8 sectors before suspending: every word right",
         "[pass] suspend: the driver refuses SUSPEND from a client",
     ]);
     for k in 0..2 {
         steps.extend([
+            "net: suspended: the driver and DHCP left alone",
+            "virtio-net: suspended: device reset, bus mastering off",
             "virtio-blk: suspended: device reset, bus mastering off",
             "pci: suspended: ",
             "[cm] every power component quiesced; suspending for",
@@ -5434,7 +7161,16 @@ fn suspend_test(arch: Arch) -> Result<(), String> {
             "pci: resumed: ",
             "virtio-blk: ready:",
             "virtio-blk: resumed: device initialized again",
+            "virtio-net: resumed: device initialized again, every buffer free",
         ]);
+        // The first suspend may come before DHCP has answered (the
+        // server then goes on asking after the resume); by the second
+        // there is a lease, renewed at the resume.
+        if k == 0 {
+            steps.push("net: resumed");
+        } else {
+            steps.extend(["net: resumed: renewing the lease on 10.0.3.30", "net: lease renewed: 10.0.3.30 for "]);
+        }
     }
     steps.extend([
         "[pass] suspend: suspend 1: suspended for up to 200 ticks and resumed",
@@ -5446,6 +7182,9 @@ fn suspend_test(arch: Arch) -> Result<(), String> {
         "[cm] client asked to shut down (pass)",
     ]);
     check_log("suspend", &out, &steps)?;
+    if !out.contains("net: leased 10.0.3.30/") {
+        return Err("suspend: the network server got no DHCP lease".into());
+    }
     if ram && out.contains("S3 failed") {
         return Err("suspend: the machine did not suspend to RAM".into());
     }
@@ -6234,6 +7973,70 @@ fn read_ppm(path: &Path) -> Result<(usize, usize, Vec<u8>), String> {
     }
 }
 
+/// A picture in memory for `superior_console` to draw into, RGB.
+struct Picture {
+    w: usize,
+    h: usize,
+    px: Vec<[u8; 3]>,
+}
+
+impl superior_console::Canvas for Picture {
+    fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, rgb: [u8; 3]) {
+        for yy in y..(y + h).min(self.h) {
+            for xx in x..(x + w).min(self.w) {
+                self.px[yy * self.w + xx] = rgb;
+            }
+        }
+    }
+}
+
+/// Checks a screenshot of the screen console after `echo Hi PS/2!` was
+/// typed on the PS/2 keyboard: below the bar, every pixel must be as the
+/// console draws the same session on the host, but for the cursor's cell
+/// (it blinks).
+fn check_screen_console(path: &Path) -> Result<String, String> {
+    use superior_console::{BAR_H, HINT, Ink, OUTPUT_COL, PROMPT_COL, Term, WELCOME};
+    let (w, h, px) = read_ppm(path)?;
+    let mut p = Picture { w, h, px: vec![[0; 3]; w * h] };
+    let mut t = Box::new(Term::new());
+    t.init(&mut p, w, h);
+    t.style(Ink::Text, PROMPT_COL);
+    t.write(&mut p, WELCOME);
+    t.ink(Ink::Muted);
+    t.write(&mut p, HINT);
+    t.style(Ink::Text, OUTPUT_COL);
+    t.prompt(&mut p);
+    t.edit(&mut p, b"echo Hi PS/2!", 13);
+    t.submit(&mut p);
+    t.write(&mut p, b"Hi PS/2!\n");
+    t.prompt(&mut p);
+    let (cx, cy, cw, ch) = t.cursor_cell().map(|(c, r)| t.cell_rect(c, r)).ok_or("no cursor")?;
+    let mut wrong = 0;
+    let mut first = None;
+    let mut checked = 0;
+    for y in BAR_H..h {
+        for x in 0..w {
+            if (cx..cx + cw).contains(&x) && (cy..cy + ch).contains(&y) {
+                continue;
+            }
+            let i = y * w + x;
+            let have = [px[i * 3], px[i * 3 + 1], px[i * 3 + 2]];
+            checked += 1;
+            if have != p.px[i] {
+                wrong += 1;
+                first.get_or_insert((x, y, have, p.px[i]));
+            }
+        }
+    }
+    match first {
+        None => Ok(format!("{w}x{h}, all {checked} pixels below the bar right")),
+        Some((x, y, have, want)) => Err(format!(
+            "{}: {wrong} pixels wrong below the bar, the first at ({x}, {y}): {have:?}, not {want:?}",
+            path.display()
+        )),
+    }
+}
+
 /// Checks the screenshot at `path`: the top of the screen must be the
 /// kernel's first log lines (`lines`), laid out as the kernel does
 /// (wrapped at the screen's width), every pixel light grey or black.
@@ -6355,27 +8158,28 @@ fn qmp_type(text: &str) -> Result<(), String> {
 
 /// The shell as a console on the screen and the PS/2 keyboard
 /// (boot/console.manifest): a command typed on QEMU's PS/2 keyboard must
-/// be answered, and the screen must show the session, every pixel as the
-/// kernel's log would draw those lines; the serial console must still
-/// work beside them.
+/// be answered, and the screen must show the session every pixel as
+/// `superior_console` draws it on the host (the bar, whose clock moves,
+/// and the blinking cursor's cell left out); the serial console must
+/// still work beside it, its line editing and suggestions too.
 fn console_shell_test() -> Result<(), String> {
     let img = image_with(false, Arch::X86_64, "console")?;
     println!("== screen console test on {}", img.path.display());
     let qmp_arg = format!("tcp:127.0.0.1:{QMP_PORT},server=on,wait=off");
     let path = root().join("target").join("console-shell.ppm");
     let checked = std::cell::RefCell::new(String::new());
-    let lines = |w: usize, h: usize| {
-        vec![
-            String::new(),
-            "Superior shell. Type 'help' for commands.".to_string(),
-            format!("Console on the screen ({w}x{h}), the PS/2 keyboard on IRQ 1, and COM1."),
-            "superior> echo Hi PS/2!".to_string(),
-            "Hi PS/2!".to_string(),
-            "superior> ".to_string(),
-        ]
-    };
-    // `log` reads the kernel's log back: here a line from early in boot.
-    let script = [("help", "reboot          restart the machine"), ("log gdt", "[ok] gdt + tss loaded")];
+    let script = [
+        ("help", "reboot          restart the machine"),
+        // A typo gets a suggestion; Tab completes a command.
+        ("ech hi", "unknown command: ech (did you mean 'echo'?)"),
+        ("ec\tthere", "\nthere"),
+        // The arrows: Left twice, then a letter goes in the middle.
+        ("echo ac\x1b[D\x1b[Db", "\nbac"),
+        // Up recalls the last line.
+        ("\x1b[A", "\nbac"),
+        // The kernel log remains available from the shell.
+        ("log gdt", "[ok] gdt + tss loaded"),
+    ];
     let out = drive_shell_at(&img, &["-qmp", &qmp_arg], &script, &|| {
         qmp_type("echo Hi PS/2!\n")?;
         // The shell reads the keyboard every tick: look until the screen
@@ -6384,7 +8188,7 @@ fn console_shell_test() -> Result<(), String> {
         loop {
             let _ = std::fs::remove_file(&path);
             screendump(&path)?;
-            match check_console(&path, &lines) {
+            match check_screen_console(&path) {
                 Ok(s) => {
                     *checked.borrow_mut() = s;
                     return Ok(());

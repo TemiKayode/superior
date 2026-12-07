@@ -110,6 +110,43 @@ impl UserFrame {
         self.elr = pc;
         self.x[0] = value;
     }
+
+    /// Register `i` in Linux's `sigcontext` order (`x0`-`x30`, `sp`,
+    /// `pc`, `pstate`).
+    pub fn linux_reg(&self, i: u64) -> Option<u64> {
+        Some(match i {
+            0..=30 => self.x[i as usize],
+            31 => self.sp,
+            32 => self.elr,
+            33 => self.spsr,
+            _ => return None,
+        })
+    }
+
+    /// Sets register `i` as [`UserFrame::linux_reg`] numbers them. The
+    /// program counter and stack pointer must be in `user`; of the
+    /// processor state only the condition flags (NZCV) are taken, so the
+    /// thread stays at EL0 with its interrupts on. False if `v` is
+    /// refused.
+    pub fn set_linux_reg(&mut self, i: u64, v: u64, user: fn(u64) -> bool) -> bool {
+        const NZCV: u64 = 0xf000_0000;
+        match i {
+            0..=30 => self.x[i as usize] = v,
+            31 | 32 if !user(v) => return false,
+            31 => self.sp = v,
+            32 => self.elr = v,
+            33 => self.spsr = self.spsr & !NZCV | v & NZCV,
+            _ => {}
+        }
+        true
+    }
+
+    /// A system call made Linux's way: its number, six arguments and the
+    /// stack pointer.
+    pub fn foreign_syscall(&self) -> [u64; 8] {
+        let x = &self.x;
+        [x[8], x[0], x[1], x[2], x[3], x[4], x[5], self.sp]
+    }
 }
 
 extern "C" {
@@ -128,6 +165,7 @@ pub fn init() {
             options(nostack)
         )
     };
+    super::fp_cpu_init();
 }
 
 /// Enters user mode for the first time with `frame`'s registers, from the

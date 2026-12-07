@@ -31,8 +31,11 @@
 
 #![no_std]
 
+mod area;
 pub mod font;
 pub mod keymap;
+
+pub use area::{AREA_TEXT, LINE_H};
 
 pub const MAX_WIDGETS: usize = 16;
 pub const MAX_TEXT: usize = 32;
@@ -81,7 +84,7 @@ pub const ICON_INK: u32 = 0x0035_6a9e;
 pub const ICON_SIZE: u32 = 8 * SCALE;
 /// The gap between an icon and its button's text.
 pub const ICON_GAP: u32 = 4;
-pub const ICONS: [(&str, [u8; 8]); 5] = [
+pub const ICONS: [(&str, [u8; 8]); 6] = [
     // A window.
     ("app", [0xff, 0xff, 0x81, 0x81, 0x81, 0x81, 0x81, 0xff]),
     // Head and shoulders.
@@ -92,7 +95,27 @@ pub const ICONS: [(&str, [u8; 8]); 5] = [
     ("list", [0x00, 0xdf, 0x00, 0xdf, 0x00, 0xdf, 0x00, 0xdf]),
     // A clock face.
     ("clock", [0x3c, 0x52, 0x91, 0x9d, 0x81, 0x81, 0x42, 0x3c]),
+    // A keyboard: two rows of keys and a space bar.
+    ("keyboard", [0x00, 0xff, 0xd5, 0xab, 0x81, 0xbd, 0xff, 0x00]),
 ];
+
+/// Pictures an app gives the toolkit to use as icons (read from image
+/// files, say): up to `MAX_PICTURES`, each `ICON_SIZE` pixels square, row
+/// by row, each `0xAARRGGBB` (blended over the button by its top byte).
+/// [`Ui::picture`] numbers them as icons from `PICTURE_ICON`.
+pub const MAX_PICTURES: usize = 6;
+pub const PICTURE_ICON: u8 = 0x80;
+pub const PICTURE_PIXELS: usize = (ICON_SIZE * ICON_SIZE) as usize;
+
+/// `over` blended over the opaque `under` by `over`'s top byte.
+pub fn blend(over: u32, under: u32) -> u32 {
+    let a = over >> 24;
+    let mix = |shift: u32| {
+        let (o, u) = (over >> shift & 0xff, under >> shift & 0xff);
+        ((o * a + u * (255 - a) + 127) / 255) << shift
+    };
+    mix(16) | mix(8) | mix(0)
+}
 
 /// The icon called `name` (its number, from 1), or 0 if none is.
 pub fn icon_by_name(name: &[u8]) -> u8 {
@@ -175,7 +198,7 @@ impl Surface<'_> {
     }
 }
 
-/// Up to [`MAX_TEXT`] bytes of text.
+/// Up to [`MAX_TEXT`] bytes of UTF-8 text.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Text {
     bytes: [u8; MAX_TEXT],
@@ -185,10 +208,12 @@ pub struct Text {
 impl Text {
     pub const EMPTY: Text = Text { bytes: [0; MAX_TEXT], len: 0 };
 
-    /// `s`, cut at `MAX_TEXT` bytes.
+    /// `s`, cut at `MAX_TEXT` bytes (before the character that would
+    /// not fit whole).
     pub fn new(s: &[u8]) -> Text {
         let mut t = Text::EMPTY;
-        for &b in s {
+        let n = if s.len() > MAX_TEXT { font::back(s, MAX_TEXT + 1, 1) } else { s.len() };
+        for &b in &s[..n] {
             t.push(b);
         }
         t
@@ -231,6 +256,27 @@ impl Text {
         true
     }
 
+    /// Puts `bytes` before byte `at` (at most the length) if they all fit:
+    /// whether they did.
+    pub fn insert_all(&mut self, at: usize, bytes: &[u8]) -> bool {
+        if self.len + bytes.len() > MAX_TEXT || at > self.len {
+            return false;
+        }
+        self.bytes.copy_within(at..self.len, at + bytes.len());
+        self.bytes[at..at + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        true
+    }
+
+    /// Takes out bytes `a` to `b` (those there are).
+    pub fn remove_range(&mut self, a: usize, b: usize) {
+        let b = b.min(self.len);
+        if a < b {
+            self.bytes.copy_within(b..self.len, a);
+            self.len -= b - a;
+        }
+    }
+
     /// Takes out byte `at`; false if there is none.
     pub fn remove(&mut self, at: usize) -> bool {
         if at >= self.len {
@@ -258,6 +304,8 @@ pub enum Kind {
     /// Items in rows, one of them chosen at most, scrolled to show as many
     /// as fit.
     List,
+    /// Lines of text edited at a cursor (see [`Ui::area`]).
+    Area,
 }
 
 /// A list's chosen item when none is.
@@ -288,6 +336,9 @@ pub struct Widget {
     stretch: bool,
     /// A button's icon (see [`ICONS`]), 0 if none.
     pub icon: u8,
+    /// A text area's first column shown, when a line is wider than it (its
+    /// first line shown is `scroll`).
+    pub hscroll: usize,
 }
 
 impl Widget {
@@ -300,10 +351,10 @@ impl Widget {
         }
     }
 
-    /// A field's selection, if any: from the first byte selected to the
-    /// byte after the last.
+    /// A field's or text area's selection, if any: from the first byte
+    /// selected to the byte after the last.
     pub fn selection(&self) -> Option<(usize, usize)> {
-        (self.kind == Kind::Field && self.anchor != self.cursor)
+        (matches!(self.kind, Kind::Field | Kind::Area) && self.anchor != self.cursor)
             .then(|| (self.anchor.min(self.cursor), self.anchor.max(self.cursor)))
     }
 
@@ -311,6 +362,10 @@ impl Widget {
     /// its text as fits; a list as little as keeps its chosen item shown,
     /// and as many items as fit.
     fn keep_cursor_shown(&mut self) {
+        if self.kind == Kind::Area {
+            // Its text is its `Ui`'s: see `Ui::keep_area_cursor_shown`.
+            return;
+        }
         let n = self.shown();
         if self.kind == Kind::List {
             if self.cursor != NO_ITEM {
@@ -323,20 +378,21 @@ impl Widget {
             self.scroll = self.scroll.min(self.count.saturating_sub(n));
             return;
         }
+        // In characters: `scroll` and `cursor` are bytes, each at a
+        // character's start.
+        let t = self.text.as_bytes();
         if self.cursor < self.scroll {
             self.scroll = self.cursor;
-        } else if self.cursor > self.scroll + n {
-            self.scroll = self.cursor - n;
+        } else if font::count(&t[self.scroll.min(t.len())..self.cursor.min(t.len())]) > n {
+            self.scroll = font::back(t, self.cursor, n);
         }
-        self.scroll = self.scroll.min(self.text.len().saturating_sub(n));
+        self.scroll = self.scroll.min(font::back(t, t.len(), n));
     }
 
     /// Takes a field's selection out of its text: whether there was one.
     fn cut(&mut self) -> bool {
         let Some((a, b)) = self.selection() else { return false };
-        for _ in a..b {
-            self.text.remove(a);
-        }
+        self.text.remove_range(a, b);
         (self.cursor, self.anchor) = (a, a);
         true
     }
@@ -490,6 +546,15 @@ pub struct Ui {
     selecting: bool,
     /// What was last copied or cut.
     clipboard: Text,
+    /// The text area, if any, and its text.
+    area_id: Option<Id>,
+    area: [u8; AREA_TEXT],
+    area_len: usize,
+    /// Whether the text area wraps its lines.
+    area_wrap: bool,
+    /// The pictures given for icons ([`Ui::picture`]); kept when cleared.
+    pictures: [[u32; PICTURE_PIXELS]; MAX_PICTURES],
+    npictures: usize,
 }
 
 impl Ui {
@@ -508,6 +573,7 @@ impl Ui {
             line: 0,
             stretch: false,
             icon: 0,
+            hscroll: 0,
         };
         Ui {
             w,
@@ -529,7 +595,38 @@ impl Ui {
             dragging: None,
             selecting: false,
             clipboard: Text::EMPTY,
+            area_id: None,
+            area: [0; AREA_TEXT],
+            area_len: 0,
+            area_wrap: false,
+            pictures: [[0; PICTURE_PIXELS]; MAX_PICTURES],
+            npictures: 0,
         }
+    }
+
+    /// Takes `pixels` as a picture to use as an icon: its icon number, or
+    /// 0 if `MAX_PICTURES` are taken. Pictures stay through
+    /// [`Ui::clear`].
+    pub fn picture(&mut self, pixels: &[u32; PICTURE_PIXELS]) -> u8 {
+        if self.npictures == MAX_PICTURES {
+            return 0;
+        }
+        self.pictures[self.npictures] = *pixels;
+        self.npictures += 1;
+        PICTURE_ICON + self.npictures as u8 - 1
+    }
+
+    /// Starts again at `w` by `h`, as new (a row still a row), the
+    /// pictures given kept.
+    pub fn renew(&mut self, w: u32, h: u32) {
+        let (row, pictures, npictures) = (self.row, self.pictures, self.npictures);
+        *self = Ui { row, pictures, npictures, ..Ui::new(w, h) };
+    }
+
+    /// Whether `icon` is a built-in icon or a picture given.
+    fn has_icon(&self, icon: u8) -> bool {
+        (1..=ICONS.len() as u8).contains(&icon)
+            || icon.checked_sub(PICTURE_ICON).is_some_and(|k| (k as usize) < self.npictures)
     }
 
     /// A row, left to right.
@@ -545,6 +642,7 @@ impl Ui {
         (self.next_x, self.next_y) = (PAD, PAD);
         (self.field, self.hover, self.pressed) = (None, None, None);
         (self.dragging, self.selecting) = (None, false);
+        (self.area_id, self.area_len, self.area_wrap) = (None, 0, false);
     }
 
     /// In a column, the widgets added until [`Ui::end_row`] go on one line,
@@ -584,6 +682,14 @@ impl Ui {
         r.x = self.w.saturating_sub(PAD + r.w);
     }
 
+    /// In a row, moves widget `id` to just left of widget `of` (after
+    /// `push_right(of)`, to keep both at the right end).
+    pub fn push_left_of(&mut self, id: Id, of: Id) {
+        let x = self.widgets[of].rect.x;
+        let r = &mut self.widgets[id].rect;
+        r.x = x.saturating_sub(PAD + r.w);
+    }
+
     /// Lays out across the window the line that starts with `start`: the
     /// widgets left to right, those that stretch sharing what the others
     /// leave.
@@ -613,7 +719,7 @@ impl Ui {
             self.next_x += w + PAD;
             (r, id, false)
         } else if let Some((start, y)) = self.line {
-            (Rect { x: 0, y, w, h }, start, matches!(kind, Kind::Field | Kind::List))
+            (Rect { x: 0, y, w, h }, start, matches!(kind, Kind::Field | Kind::List | Kind::Area))
         } else {
             let r = Rect { x: PAD, y: self.next_y, w, h };
             self.next_y += h + PAD;
@@ -634,6 +740,7 @@ impl Ui {
             line,
             stretch,
             icon: 0,
+            hscroll: 0,
         };
         self.len += 1;
         if !self.row {
@@ -697,7 +804,7 @@ impl Ui {
     /// A button with icon `icon` (see [`ICONS`]; 0 for none, a plain
     /// button) before its text.
     pub fn icon_button(&mut self, icon: u8, text: &str) -> Id {
-        if !(1..=ICONS.len() as u8).contains(&icon) {
+        if !self.has_icon(icon) {
             return self.button(text);
         }
         let w = font::width(text.as_bytes(), SCALE) + 2 * BUTTON_SIDE + ICON_SIZE + ICON_GAP;
@@ -873,7 +980,7 @@ impl Ui {
             Kind::Label => {
                 s.fill(r, BACKGROUND);
                 let fits = (r.w / STEP + 1) as usize;
-                s.text(r.x, r.y + 1, &t[..t.len().min(fits)], SCALE, INK);
+                s.text(r.x, r.y + 1, &t[..font::ahead(t, 0, fits)], SCALE, INK);
             }
             Kind::Button => {
                 let face = if self.pressed == Some(id) && self.hover == Some(id) {
@@ -888,8 +995,14 @@ impl Ui {
                 s.fill(r, face);
                 s.outline(r, EDGE);
                 let tw = font::width(t, SCALE);
-                if let Some((_, rows)) = ICONS.get((w.icon as usize).wrapping_sub(1)) {
-                    let (ix, iy) = (r.x + BUTTON_SIDE, r.y + (r.h - ICON_SIZE) / 2);
+                let (ix, iy) = (r.x + BUTTON_SIDE, r.y + (r.h.saturating_sub(ICON_SIZE)) / 2);
+                if let Some(pixels) = w.icon.checked_sub(PICTURE_ICON).and_then(|k| self.pictures.get(k as usize)) {
+                    for (k, &p) in pixels.iter().enumerate() {
+                        let (x, y) = (k as u32 % ICON_SIZE, k as u32 / ICON_SIZE);
+                        s.fill(Rect { x: ix + x, y: iy + y, w: 1, h: 1 }, blend(p, face));
+                    }
+                    s.text(ix + ICON_SIZE + ICON_GAP, r.y + (r.h - th) / 2, t, SCALE, INK);
+                } else if let Some((_, rows)) = ICONS.get((w.icon as usize).wrapping_sub(1)) {
                     for (y, row) in rows.iter().enumerate() {
                         for x in (0..8).filter(|x| row & 0x80 >> x != 0) {
                             let at = Rect { x: ix + x * SCALE, y: iy + y as u32 * SCALE, w: SCALE, h: SCALE };
@@ -906,22 +1019,29 @@ impl Ui {
                 s.outline(r, if keyboard { FOCUS_EDGE } else { EDGE });
                 let (tx, ty) = (r.x + FIELD_INSET, r.y + (r.h - th) / 2);
                 let n = w.shown();
+                let scroll = scroll.min(t.len());
+                let end = font::ahead(t, scroll, n);
                 if let Some((a, b)) = w.selection().filter(|_| keyboard) {
                     // The selected characters' cells, behind them.
-                    for k in a.max(scroll)..b.min(scroll + n) {
-                        let x = tx + (k - scroll) as u32 * STEP - SCALE / 2;
-                        s.fill(Rect { x, y: ty - 2, w: STEP, h: th + 4 }, SELECTION);
+                    let (mut at, mut col) = (scroll, 0);
+                    while at < end {
+                        if (a..b).contains(&at) {
+                            let x = tx + col * STEP - SCALE / 2;
+                            s.fill(Rect { x, y: ty - 2, w: STEP, h: th + 4 }, SELECTION);
+                        }
+                        (at, col) = (font::ahead(t, at, 1), col + 1);
                     }
                 }
-                let shown = &t[scroll.min(t.len())..(scroll + n).min(t.len())];
-                s.text(tx, ty, shown, SCALE, INK);
+                s.text(tx, ty, &t[scroll..end], SCALE, INK);
                 if keyboard {
                     // The cursor, in the gap before the character it is
                     // before (or after the last one).
-                    let cx = tx + (cursor - scroll) as u32 * STEP - SCALE;
+                    let cols = font::count(&t[scroll..cursor.clamp(scroll, t.len())]);
+                    let cx = tx + cols as u32 * STEP - SCALE;
                     s.fill(Rect { x: cx, y: ty - 1, w: SCALE, h: th + 2 }, INK);
                 }
             }
+            Kind::Area => self.draw_area(s, id),
             Kind::List => {
                 s.fill(r, FIELD);
                 s.outline(r, if keyboard { FOCUS_EDGE } else { EDGE });
@@ -938,7 +1058,7 @@ impl Ui {
                         s.fill(Rect { y, h: ITEM_H, ..rows }, colour);
                     }
                     let item = self.items[w.first + k].as_bytes();
-                    s.text(rows.x + FIELD_INSET, y + (ITEM_H - th) / 2, &item[..item.len().min(fits)], SCALE, INK);
+                    s.text(rows.x + FIELD_INSET, y + (ITEM_H - th) / 2, &item[..font::ahead(item, 0, fits)], SCALE, INK);
                 }
                 if w.has_bar() {
                     s.fill(w.bar(), FACE);
@@ -977,7 +1097,7 @@ impl Ui {
     fn gap_at(&self, f: Id, x: i32) -> usize {
         let w = &self.widgets[f];
         let from = x - (w.rect.x + FIELD_INSET) as i32 + STEP as i32 / 2;
-        (w.scroll + (from.max(0) as u32 / STEP) as usize).min(w.text.len())
+        font::ahead(w.text.as_bytes(), w.scroll, (from.max(0) as u32 / STEP) as usize)
     }
 
     /// Scrolls list `id` by `by` items (back if negative), as far as it
@@ -999,8 +1119,10 @@ impl Ui {
         match e {
             Event::Pointer { x, y, buttons } => self.pointer(x, y, buttons, &mut r),
             Event::Wheel { x, y, up } => {
-                if let Some(l) = self.at(x, y).filter(|&id| self.widgets[id].kind == Kind::List) {
-                    r.damage = self.scroll_list(l, -(up as i64));
+                match self.at(x, y) {
+                    Some(l) if self.widgets[l].kind == Kind::List => r.damage = self.scroll_list(l, -(up as i64)),
+                    Some(a) if self.widgets[a].kind == Kind::Area => r.damage = self.area_wheel(a, up),
+                    _ => {}
                 }
             }
             Event::Leave => {
@@ -1018,6 +1140,9 @@ impl Ui {
                 match self.keyboard() {
                     Some(id) if down && self.widgets[id].kind == Kind::Field => self.field_key(id, usage, modifiers, ch, &mut r),
                     Some(id) if down && self.widgets[id].kind == Kind::List => self.list_key(id, usage, &mut r),
+                    Some(id) if down && self.widgets[id].kind == Kind::Area => {
+                        self.area_key(id, usage, modifiers, ch, &mut r)
+                    }
                     _ => {}
                 }
             }
@@ -1039,7 +1164,7 @@ impl Ui {
             self.pressed = button;
             r.damage = r.damage.union(self.rect(button));
             let kind = under.map(|id| self.widgets[id].kind);
-            if let (Some(id), Some(Kind::Field | Kind::List)) = (under, kind) {
+            if let (Some(id), Some(Kind::Field | Kind::List | Kind::Area)) = (under, kind) {
                 // It takes the keyboard.
                 if self.field != Some(id) {
                     r.damage = r.damage.union(self.rect(self.field)).union(self.rect(Some(id)));
@@ -1058,6 +1183,10 @@ impl Ui {
                         f.anchor = gap;
                     }
                     f.keep_cursor_shown();
+                    self.selecting = true;
+                } else if kind == Some(Kind::Area) {
+                    let keep = self.modifiers & SHIFT != 0 && was == Some(id);
+                    self.area_press(id, x, y, keep);
                     self.selecting = true;
                 } else if w.has_bar() && w.bar().contains(x, y) {
                     // On the bar: the thumb is taken, or the list goes a
@@ -1078,7 +1207,7 @@ impl Ui {
                     }
                 }
                 let after = self.widgets[id];
-                if (after.cursor, after.anchor, after.scroll) != (w.cursor, w.anchor, w.scroll) {
+                if (after.cursor, after.anchor, after.scroll, after.hscroll) != (w.cursor, w.anchor, w.scroll, w.hscroll) {
                     r.damage = r.damage.union(after.rect);
                 }
             }
@@ -1094,6 +1223,9 @@ impl Ui {
                     let to = (at * over + travel / 2) / travel;
                     r.damage = r.damage.union(self.scroll_list(l, to - w.scroll as i64));
                 }
+            } else if let Some(f) = self.field.filter(|&f| self.selecting && self.widgets[f].kind == Kind::Area) {
+                // Dragged across the text area: the selection follows.
+                r.damage = r.damage.union(self.area_drag(f, x, y));
             } else if let Some(f) = self.field.filter(|_| self.selecting) {
                 // Dragged across the field: the selection follows.
                 let gap = self.gap_at(f, x);
@@ -1117,7 +1249,7 @@ impl Ui {
         }
     }
 
-    /// A key down for field `id`.
+    /// A key down for field `id` (`ch` the Latin-1 character it types).
     fn field_key(&mut self, id: Id, usage: u64, modifiers: u8, ch: Option<u8>, r: &mut Response) {
         let (shift, control) = (modifiers & SHIFT != 0, modifiers & CONTROL != 0);
         let mut w = self.widgets[id];
@@ -1131,8 +1263,8 @@ impl Ui {
                 let to = match (usage, sel.filter(|_| !shift)) {
                     (LEFT, Some((a, _))) => a,
                     (RIGHT, Some((_, b))) => b,
-                    (LEFT, None) => w.cursor.saturating_sub(1),
-                    (RIGHT, None) => (w.cursor + 1).min(len),
+                    (LEFT, None) => font::back(w.text.as_bytes(), w.cursor, 1),
+                    (RIGHT, None) => font::ahead(w.text.as_bytes(), w.cursor, 1),
                     (HOME, _) => 0,
                     _ => len,
                 };
@@ -1153,31 +1285,43 @@ impl Ui {
             }
             KEY_V if control => {
                 w.cut();
-                for &c in self.clipboard.as_bytes() {
-                    if !w.text.insert(w.cursor, c) {
-                        break;
+                // A field is one line: a text area's newlines are left out.
+                // Each character goes in whole or not at all.
+                let clip = self.clipboard;
+                let c = clip.as_bytes();
+                let mut at = 0;
+                while at < c.len() {
+                    let next = font::ahead(c, at, 1);
+                    if c[at] != b'\n' {
+                        if !w.text.insert_all(w.cursor, &c[at..next]) {
+                            break;
+                        }
+                        w.cursor += next - at;
                     }
-                    w.cursor += 1;
+                    at = next;
                 }
                 w.anchor = w.cursor;
             }
             BACKSPACE => {
-                if !w.cut() && w.cursor > 0 && w.text.remove(w.cursor - 1) {
-                    w.cursor -= 1;
+                if !w.cut() && w.cursor > 0 {
+                    let at = font::back(w.text.as_bytes(), w.cursor, 1);
+                    w.text.remove_range(at, w.cursor);
+                    w.cursor = at;
                 }
                 w.anchor = w.cursor;
             }
             DELETE => {
                 if !w.cut() {
-                    w.text.remove(w.cursor);
+                    w.text.remove_range(w.cursor, font::ahead(w.text.as_bytes(), w.cursor, 1));
                 }
             }
             ENTER => r.entered = Some(id),
             _ if !control => {
                 if let Some(c) = ch {
                     w.cut();
-                    if w.text.insert(w.cursor, c) {
-                        w.cursor += 1;
+                    let (bytes, n) = font::encode(c);
+                    if w.text.insert_all(w.cursor, &bytes[..n]) {
+                        w.cursor += n;
                     }
                     w.anchor = w.cursor;
                 }
@@ -1227,6 +1371,7 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     const LEFT_BUTTON: u64 = 1;
@@ -1260,9 +1405,82 @@ mod tests {
         assert_eq!(font::width(b"Greet", 2), 58);
         assert_eq!(font::width(b"", 2), 0);
         // Every glyph but the space marks something, in its 5 columns.
-        for c in 33..=126u8 {
+        for c in (33..=126u8).chain(0xa1..=0xff) {
             let g = font::glyph(c);
             assert!(g.iter().any(|&r| r != 0) && g.iter().all(|&r| r < 0x20), "glyph {}", c as char);
+        }
+        assert_eq!(font::glyph(0xa0), font::glyph(b' '), "a no-break space");
+        assert_eq!(font::glyph(0x85), font::glyph(b'?'), "C1 controls");
+        // The accented letters differ from their letters and each other.
+        assert_eq!(font::glyph(0xe9), &[0x02, 0x04, 0x0e, 0x11, 0x1f, 0x10, 0x0e]);
+        let mut all: std::vec::Vec<_> = (0xc0..=0xffu8).filter(|&c| c != 0xd7 && c != 0xf7).map(font::glyph).collect();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 0x40 - 2);
+    }
+
+    #[test]
+    fn text_is_utf8_counted_by_characters() {
+        let t = "d\u{e9}j\u{e0} \u{20ac}".as_bytes();
+        assert_eq!((t.len(), font::count(t)), (10, 6));
+        assert_eq!(font::width(t, 1), 6 * font::ADVANCE - 1);
+        assert_eq!((font::ahead(t, 0, 2), font::ahead(t, 1, 1), font::ahead(t, 6, 9)), (3, 3, 10));
+        assert_eq!((font::back(t, 3, 1), font::back(t, 10, 1), font::back(t, 3, 9)), (1, 7, 0));
+        assert_eq!(font::encode(0xe9), ([0xc3, 0xa9], 2));
+        assert_eq!(font::encode(b'e'), ([b'e', 0], 1));
+        // A character past Latin-1 (the euro sign) is drawn as `?`.
+        assert_eq!((font::first(&t[1..]), font::first(&t[7..]), font::first(b"")), (Some(0xe9), Some(b'?'), None));
+        for dy in 0..font::HEIGHT {
+            for dx in 0..font::WIDTH {
+                let at = 5 * font::ADVANCE + dx;
+                assert_eq!(font::text_lit(t, 1, at, dy), font::lit(b'?', dx, dy));
+                assert_eq!(font::text_lit(t, 1, font::ADVANCE + dx, dy), font::lit(0xe9, dx, dy));
+            }
+        }
+        // Cut to fit, a character is left whole or out.
+        let mut s = [b'x'; MAX_TEXT + 1];
+        s[MAX_TEXT - 1..].copy_from_slice(&[0xc3, 0xa9]);
+        assert_eq!(Text::new(&s).len(), MAX_TEXT - 1);
+    }
+
+    #[test]
+    fn a_field_edits_accented_characters_whole() {
+        let mut ui = Ui::new(320, 240);
+        let field = ui.field();
+        let r = ui.widget(field).rect;
+        ui.event(Event::Focus(true));
+        ui.event(Event::Pointer { x: r.x as i32 + 4, y: r.y as i32 + 4, buttons: 1 });
+        ui.event(Event::Pointer { x: r.x as i32 + 4, y: r.y as i32 + 4, buttons: 0 });
+        for ch in [b'c', 0xe7, 0xe0] {
+            ui.event(Event::Key { usage: 4, down: true, modifiers: 0, ch: Some(ch) });
+        }
+        assert_eq!((ui.text(field), ui.cursor(field)), ("c\u{e7}\u{e0}", 5));
+        ui.event(Event::us_key(LEFT, true, 0));
+        assert_eq!(ui.cursor(field), 3);
+        ui.event(Event::us_key(BACKSPACE, true, 0));
+        assert_eq!((ui.text(field), ui.cursor(field)), ("c\u{e0}", 1));
+        ui.event(Event::us_key(DELETE, true, 0));
+        assert_eq!((ui.text(field), ui.cursor(field)), ("c", 1));
+        // A press puts the cursor in a gap by characters: after the second.
+        ui.set_text(field, "\u{e9}\u{e9}\u{e9}");
+        let x = (r.x + FIELD_INSET + 2 * STEP) as i32;
+        ui.event(Event::Pointer { x, y: r.y as i32 + 4, buttons: 1 });
+        ui.event(Event::Pointer { x, y: r.y as i32 + 4, buttons: 0 });
+        assert_eq!(ui.cursor(field), 4);
+        // Shift-Left selects one character; Control-C copies its two bytes.
+        ui.event(Event::us_key(LEFT, true, 0x02));
+        ui.event(Event::us_key(KEY_C, true, 0x01));
+        assert_eq!(ui.clipboard(), "\u{e9}");
+        // Drawn as the font's é, the characters' cells one step apart.
+        let mut px = std::vec![0u32; (320 * 240) as usize];
+        let mut s = Surface { px: &mut px, w: 320, h: 240 };
+        ui.draw(&mut s);
+        let (tx, ty) = (r.x + FIELD_INSET + STEP, r.y + (r.h - font::HEIGHT * SCALE) / 2);
+        for dy in 0..font::HEIGHT * SCALE {
+            for dx in 0..font::WIDTH * SCALE {
+                let lit = font::lit(0xe9, dx / SCALE, dy / SCALE);
+                assert_eq!(s.px[((ty + dy) * 320 + tx + dx) as usize] == INK, lit, "({dx}, {dy})");
+            }
         }
     }
 
@@ -1723,5 +1941,34 @@ mod tests {
         // The wave's second row, 0x66: its second pixel lit, its first not.
         assert_eq!(s.px[(10 * 800 + 22) as usize], ICON_INK);
         assert_eq!(s.px[(10 * 800 + 20) as usize], FACE);
+    }
+
+    #[test]
+    fn a_picture_is_an_icon_blended_over_its_button() {
+        let mut ui = Ui::row(800, 32);
+        // Opaque red on top, then clear, then half see-through white.
+        let pixels: [u32; PICTURE_PIXELS] = core::array::from_fn(|k| match k / 16 {
+            0 => 0xffff_0000,
+            1..8 => 0x00ff_ffff,
+            _ => 0x80ff_ffff,
+        });
+        let icons: [u8; MAX_PICTURES] = core::array::from_fn(|_| ui.picture(&pixels));
+        assert_eq!(icons, [0x80, 0x81, 0x82, 0x83, 0x84, 0x85]);
+        assert_eq!(ui.picture(&pixels), 0, "all taken");
+        ui.clear();
+        ui.renew(800, 32);
+        let a = ui.icon_button(0x81, "Hello");
+        assert_eq!(ui.widget(a).rect.w, 82 + ICON_SIZE + ICON_GAP, "kept through clear and renew");
+        let b = ui.icon_button(0x86, "Hello");
+        assert_eq!(ui.widget(b).rect.w, 82, "no such picture");
+        let mut px = [0u32; 800 * 32];
+        let mut s = Surface { px: &mut px, w: 800, h: 32 };
+        ui.draw(&mut s);
+        let (ix, iy) = (8 + BUTTON_SIDE, 3 + (26 - ICON_SIZE) / 2);
+        assert_eq!(s.px[(iy * 800 + ix) as usize], 0xff_0000);
+        assert_eq!(s.px[((iy + 4) * 800 + ix + 15) as usize], FACE);
+        assert_eq!(s.px[((iy + 15) * 800 + ix) as usize], blend(0x80ff_ffff, FACE));
+        assert_eq!(blend(0x80ff_ffff, 0), 0x80_8080);
+        assert_eq!(blend(0xff12_3456, 0xabcdef), 0x12_3456);
     }
 }

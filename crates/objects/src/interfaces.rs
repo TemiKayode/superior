@@ -742,6 +742,9 @@ pub mod update {
     /// Reply `[status]`: `Denied` if it does not verify, `Invalid` if it is
     /// older than the rollback floor or the slot is empty.
     pub const OP_UPDATE_READY: u64 = 11;
+    /// `[OP_RESTART]`: restart the machine (a fast reboot), which boots
+    /// the update staged, if any. Not answered.
+    pub const OP_RESTART: u64 = 21;
 }
 
 /// App packages (`crate::package`): calls to the Component Manager from a
@@ -765,16 +768,17 @@ pub mod install {
     /// `[OP_UNINSTALL, slot]`: stops the package's components and clears
     /// its slot. Reply `[status]`.
     pub const OP_UNINSTALL: u64 = 15;
-    /// `[OP_UPGRADE, new, old]`: the package written into free store slot
-    /// `new` replaces the one installed from slot `old`: it must verify,
-    /// name the same components, and be a later version (`Invalid`
-    /// otherwise, and the slot is cleared). The old package's components
-    /// stop, the new one's start, and then slot `old` is cleared; if the
-    /// new one is refused, the old one is installed again. Reply
-    /// `[status, components]`. A power cut in between leaves both on the
-    /// disk; the next boot keeps whichever slot it installs first and
-    /// clears the other as a second copy, so the app is never lost.
-    pub const OP_UPGRADE: u64 = 19;
+    /// `[OP_UPGRADE, slot]`: the package written there replaces the
+    /// installed package whose components it names (a component of the
+    /// same name in no other package or the system): signed with a higher
+    /// version, it is checked as `OP_INSTALL` checks, the old package's
+    /// components are stopped and forgotten and its slot cleared, and the
+    /// new one's started. Reply `[status, components, slot replaced]`:
+    /// `Denied` also if it is no newer than the installed one, `NotFound`
+    /// if no installed package has a component it names. A refused
+    /// package is cleared from the store. At boot the store is installed
+    /// the same way, so of two versions left there the newer stays.
+    pub const OP_UPGRADE: u64 = 20;
 }
 
 /// Launching apps: calls to the Component Manager from a component with
@@ -795,6 +799,43 @@ pub mod launch {
     /// `k`th component with `start launch` (`icon`), none if it gives
     /// none. Reply `[status, name words...]`, `NotFound` past the last.
     pub const OP_ICON: u64 = 18;
+    /// `[OP_LAUNCHER_OF, client]`: which launcher the component whose
+    /// window clients are badged `client` is (its number plus one, as the
+    /// compositor's `ICON` says it). Reply `[status, k]`, `NotFound` if
+    /// it is not `start launch`.
+    pub const OP_LAUNCHER_OF: u64 = 22;
+    /// `[OP_ICON_PIXELS, k, from]`: when the `k`th launcher's icon names an
+    /// image file in its bundle (`superior_objects::image`), `ICON_SIDE`
+    /// pixels square, its pixels `from` to `from + ICON_PIXELS_PER_CALL - 1`
+    /// (left to right, top to bottom), each `0xAARRGGBB`, two to a word,
+    /// the first in the low half. Reply `[status, words...]`: `NotFound`
+    /// past the last launcher or if its icon is no such image, `Invalid`
+    /// if `from` is past the last pixel.
+    pub const OP_ICON_PIXELS: u64 = 19;
+    /// An icon image's width and height.
+    pub const ICON_SIDE: usize = 16;
+    pub const ICON_PIXELS: usize = ICON_SIDE * ICON_SIDE;
+    pub const ICON_PIXELS_PER_CALL: usize = 6;
+
+    /// Pixels `from` on of `image` as `OP_ICON_PIXELS` replies them: the
+    /// image must be `ICON_SIDE` square.
+    pub fn icon_words(image: &crate::image::Image, from: usize) -> Option<[u64; 3]> {
+        if (image.width, image.height) != (ICON_SIDE, ICON_SIDE) || from >= ICON_PIXELS {
+            return None;
+        }
+        let px = |k: usize| image.pixel(k % ICON_SIDE, k / ICON_SIDE) as u64;
+        Some(core::array::from_fn(|w| px(from + 2 * w) | px(from + 2 * w + 1) << 32))
+    }
+
+    /// The pixels an `OP_ICON_PIXELS` reply's words hold, from `from`,
+    /// into `out`.
+    pub fn take_icon_words(w: [u64; 3], from: usize, out: &mut [u32; ICON_PIXELS]) {
+        for k in 0..ICON_PIXELS_PER_CALL {
+            if let Some(p) = out.get_mut(from + k) {
+                *p = (w[k / 2] >> (32 * (k % 2))) as u32;
+            }
+        }
+    }
 
     /// A name as three words.
     pub fn words(name: &[u8]) -> [u64; 3] {

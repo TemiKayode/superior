@@ -1101,14 +1101,19 @@ holds the rest):
   window's title bar in another colour. A button pressed on a title bar gives
   the window the focus, puts it in front and drags it with the pointer, its frame
   kept on the screen, until let go; its client is told where it ended (`MOVED`)
-  and gets no pointer events meanwhile. One pressed on the close box asks the
+  and gets no pointer events meanwhile. When a window moves, appears or goes
+  away under a pointer that stays still, the window now under it is told where
+  the pointer is in it, and the one it left gets `LEAVE`, as if the pointer had
+  moved. One pressed on the close box asks the
   client to close it (`CLOSE`). Decorations that would reach off the screen, and
   unknown styles, are refused. `cargo xtask windows-test` boots
   `boot/windows.manifest` on both ISAs: window B, translucent and decorated, is
   shown over window A, decorated; the host drags A by its title bar from (100,
   120) to (300, 270), in front of B, and presses B's close box, and B's client
   closes it. Three screenshots must have every pixel right, the blend computed
-  by xtask from the same formula.
+  by xtask from the same formula. Then A's client moves A under the pointer,
+  which has not moved, and is told where the pointer is in it, and moves it
+  away again and is told the pointer left.
 - The toolkit (`crates/toolkit/`) and the first app on it. A 5x7 bitmap font for
   printable ASCII, drawing into a window's pixels, and widgets laid out in a
   column: labels, buttons (clicked when pressed and let go over them, the face
@@ -1136,11 +1141,45 @@ holds the rest):
   the field, and the repeats take all six letters out. Keyboard layouts
   (`window` version 12): the compositor maps each key by its place to the
   character it types under the system's layout (`crates/toolkit/src/keymap.rs`:
-  US, UK, Dvorak and French AZERTY, ASCII only) and gives it with the `KEY`
+  US, UK, Dvorak and French AZERTY) and gives it with the `KEY`
   event; a manager sets the layout (`SET_LAYOUT`), anyone may ask (`LAYOUT`).
-  Apps type the character and take shortcuts by the key's place. In
-  `panel-test` the watcher sets Dvorak and the host types the keys under
-  "rdao" on a US keyboard into Hello: its field holds "pear".
+  Apps type the character and take shortcuts by the key's place. The
+  panel's keyboard button, left of the clock, names the layout and opens a
+  menu of them; choosing one sets it, and the panel sets it again if the
+  compositor restarts. A manager's newly shown window (such a menu) no longer
+  takes the focus from the app that has it. In `panel-test` the host picks
+  Dvorak from that menu and types the keys under "rdao" on a US keyboard into
+  Hello: its field holds "pear"; two more screenshots check the menu and the
+  panel naming Dvorak.
+- Characters beyond ASCII: Latin-1. The font draws 0xA0 to 0xFF too (accented
+  capitals are their letter five rows tall under the accent; `?` past Latin-1),
+  and the layouts type them: French `é è ç à ù`, `² ° £ µ §`, UK `£` and `¬`. A
+  `KEY` event's character is the Latin-1 code (dead keys still type nothing).
+  The toolkit's text is UTF-8 (`&str` as before): fields, labels, lists, the
+  text area and window titles count, scroll, select, move over and take out
+  whole characters, never half of one, and cut text before a character that
+  would not fit whole (`superior_toolkit::font`'s `count`, `ahead` and
+  `back`). `cargo xtask panel-test` then picks French from the panel's
+  keyboard menu and types the keys under "2790" on a US keyboard into the
+  greeter: its field holds "pearéèçà" (12 bytes, 8 characters), and an
+  eleventh screenshot has every pixel of the glyphs as the toolkit draws them.
+- A hardware cursor plane, on a native virtio GPU driver (`user/virtio-gpu`,
+  virtio 1.x over PCI, 2D). It serves `display` (version 2) with no copying:
+  the caller's surface pages, mapped read-only into the device's IOMMU domain,
+  back the scanout's host resource, and a flush has the device take the
+  rectangle and show it (`TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH`). Its cursor
+  queue is the plane: `CURSOR` lends a page with a 32x32 ARGB picture (copied
+  into the device's 64x64 cursor resource) and `MOVE_CURSOR` moves it or hides
+  it, with no flush. A display without a plane (Linux's bochs driver) answers
+  `CURSOR` with `Invalid`. The compositor offers the pointer's picture when it
+  sets up the display; if taken, it leaves the pointer out of the screen and
+  only moves the cursor as the pointer moves. `cargo xtask cursor-test` runs
+  the window style test on QEMU's virtio GPU (virtio-vga on x86-64, for the
+  bootloader's BIOS; virtio-gpu-pci on AArch64), both ISAs: the driver shows
+  the 800x600 scanout from the compositor's 469 pages, the cursor follows the
+  pointer to (150, 110), (350, 260) and (610, 210), and three screenshots
+  (the scanout alone, which the host draws the cursor over) have every pixel
+  right with no pointer in them.
 - The desktop shell's panel (`user/panel/`), a strip along the bottom of the
   screen drawn with the toolkit (now with row layouts and selected buttons). It
   has a launcher button for each `start launch` component in the manifest, which
@@ -1191,14 +1230,24 @@ holds the rest):
   Manager tells the panel (`launch::OP_ICON`). The toolkit's `icon_button`
   draws one before a button's text: the panel's launcher menu and task
   buttons show them (the greeter a person, Hello a wave, the List app a
-  list). The panel's clock is now a button showing the date and time
+  list). A manifest's `icon` may instead name an image file in the bundle (a
+  package's own, or the system's or boot bundle's; `xtask` packs
+  `boot/icons/`): Netpbm PPM or PAM with alpha, 16 pixels square, read by
+  `superior_objects::image`. The Component Manager hands its pixels to the
+  panel (`launch::OP_ICON_PIXELS`), which gives them to the toolkit as a
+  picture (`Ui::picture`), drawn blended over the button; it shows on the
+  launcher and on the task buttons of that app's windows, the compositor's
+  `ICON` saying whose a window is (`window` version 13) and the manager
+  which launcher that is (`launch::OP_LAUNCHER_OF`). `panel-test`'s launcher
+  menu and Hello's task button show Hello's (`boot/icons/hello.pam`). The panel's clock is now a button showing the date and time
   ("Sat 14 Nov 09:41"), from the new `superior_objects::time` (civil dates,
-  weekdays, and zones with the EU's and the US's daylight-saving rules,
-  tested on the host against the real changeovers); pressed, it opens a menu
-  of time zones (UTC, London, Lagos, Berlin, New York, Tokyo) above it, and
-  the chosen zone's time is shown. `cargo xtask resize-test` now maximises the
+  weekdays, and sixteen zones from Los Angeles to Auckland, some half an
+  hour off the hour, with the EU's, the US's, Australia's and New Zealand's
+  daylight-saving rules, the southern ones' summer over the new year, tested
+  on the host against the tz database's changeovers); pressed, it opens a
+  menu of the zones above it, and the chosen zone's time is shown. `cargo xtask resize-test` now maximises the
   greeter (600x400 at the top left, as big as it takes) and puts it back;
-  `cargo xtask panel-test` picks Lagos first (the clock then shows 10:41), and
+  `cargo xtask panel-test` picks Adelaide first (the clock then shows 20:11), and
   its eight screenshots show the icons and the date.
 - Resizing windows by their frame (`window` version 7). A window styled
   `RESIZABLE` is resized by dragging any border of its frame (the top one is the
@@ -1241,6 +1290,31 @@ holds the rest):
   characters, cuts and pastes them, adds the text, removes it and closes the
   window; seven screenshots must have every pixel as the toolkit draws the
   window on the host after the same events.
+- Multi-line text: the toolkit's text area (`Ui::area`, `crates/toolkit/src/area.rs`),
+  lines of up to 512 bytes in all edited at a cursor. Enter starts a line,
+  Backspace and Delete join lines at their ends, the arrows move by
+  character and line (Up and Down keep the column as far as the line
+  reaches), Home and End to the line's ends, Page Up and Down by the lines
+  shown; a press puts the cursor at the nearest gap, the wheel scrolls, and
+  the area scrolls down and sideways to keep the cursor shown. With wrapping
+  on (`Ui::set_area_wrap`) each line takes as many rows as it needs to fit
+  the area's width, broken after the last space that fits (or where a word
+  longer than a row fills it), and Up, Down, Home, End and the pages go by
+  rows. Text is
+  selected across lines as in a field: dragging (scrolling past the lines
+  shown), Shift with the keys that move the cursor or with a press, and
+  Control-A; typing, Enter, Backspace and Delete replace it, Control-C and
+  Control-X copy and cut it (newlines kept) and Control-V pastes. A field
+  pastes such text on one line, its newlines left out. The Notes app
+  (`user/notes/`) is a text area, its lines wrapped, and a label saying
+  where the cursor is; what it copies goes to the compositor's clipboard. `cargo xtask notes-test`
+  boots `boot/notes.manifest` on both ISAs: the host types three lines, joins
+  two with Backspace and splits them with Enter, types past the lines shown,
+  turns the wheel back and presses past the first line's end, then drags
+  across two lines, cuts them and pastes them after the last, then types a
+  line of words wider than the area (it wraps) and goes up a row within it;
+  seven screenshots must have every pixel as the toolkit draws the window on
+  the host.
 - The mixer (`user/mixer/`), the sound server. It is the sound driver's one
   client and serves the same `audio` interface to every component that plays
   sound: it adds their streams together, sample by sample and saturating, into a
@@ -1271,7 +1345,14 @@ holds the rest):
   the same pages. `cargo xtask suspend-test` boots `boot/suspend.manifest` on both
   ISAs: the client reads the disk, suspends the machine twice for 200 ticks,
   each time 2 seconds on the host's clock and almost no ticks on the guest's,
-  and reads it right after each resume.
+  and reads it right after each resume. The network sleeps with it: the
+  network server (`power`, after its driver in the manifest) leaves the driver
+  and DHCP alone, the virtio-net driver resets its card, turns bus mastering
+  off and answers `Unreachable`; on resume the driver programs its MSI-X entry
+  and queues again on the same pages with every buffer free, and the server
+  renews its DHCP lease at once (the machine may have woken on another
+  network). The test checks both through both suspends, and the renewed lease
+  after the second.
 - Suspend to RAM (ACPI S3) on x86. The FADT gives the PM1 event and
   control ports and the FACS, the DSDT's `\_S3_` package the sleep type. The
   kernel parks the other CPUs, saves the PIC masks, every I/O APIC entry and
@@ -1307,6 +1388,35 @@ holds the rest):
   verified-boot-test` boots a properly signed bundle on both ISAs, checking the
   kernel's measurement against one computed on the host, then the four bad ones,
   each of which must be refused.
+- Measured boot and a rollback counter in the TPM (`kernel/src/tpm.rs`). The
+  kernel finds a TPM 2.0 on its TIS interface (0xFED40000 on x86, from the
+  device tree on AArch64, inside QEMU's platform bus) and talks to it at
+  locality 0 with the empty password session: `Startup`, `PCR_Extend` and
+  `PCR_Read`, and an NV counter (`NV_DefineSpace`, `NV_Read`,
+  `NV_Increment`). A verified bundle's measurement is extended into PCR 9, and
+  the counter at NV index 0x01800001 is the machine's rollback floor: a bundle
+  older than it is refused like one older than the kernel's own floor, and an
+  accepted one raises it to its version. The counter only goes up and lives in
+  the TPM, so neither the disk nor an older signed kernel can put it back.
+  QEMU's Windows build has no TPM backend, so `cargo xtask tpm-test` boots in a
+  Linux container (`tpm/Dockerfile`: QEMU with swtpm) three times on one TPM,
+  on both ISAs: version 2 (PCR 9 must equal SHA-256 of zeros and the
+  measurement, computed on the host; counter 2), version 3 (counter 3), then
+  version 2 again, refused as older than the counter though signed and no
+  older than the kernel's floor, with nothing from it run.
+- UEFI Secure Boot over the AArch64 loader, which carries the kernel (and with
+  it the trusted key and its floor): the firmware checks the loader against its
+  `db` before starting it, and the loader says whether Secure Boot is on (the
+  `SecureBoot` variable). `cargo xtask secure-boot-test` makes, in the
+  container, a development PK, KEK and db (in `target/keys/secure-boot`) and
+  another key, signs the loader with db (sbsign) and with the other key, and
+  enrolls PK, KEK and db in edk2's variable store (virt-fw-vars); then QEMU
+  boots Debian's edk2 with Secure Boot (QEMU's own AArch64 build has none) with
+  that store: the db-signed loader boots, says Secure Boot is on and the boot
+  test runs; the loader signed with the other key, changed after signing, or
+  unsigned, the firmware refuses (Access Denied) and nothing of Superior runs.
+  x86-64 is not covered: its UEFI loader is the `bootloader` crate's, which
+  loads the kernel from a file Secure Boot does not check.
 - A/B system updates (`superior_objects::ab`). With `system <service>` in its
   manifest, the boot bundle (the one the kernel verifies) holds only the drivers
   that reach the system disk, and its `trust.key`. The Component Manager then
@@ -1325,6 +1435,28 @@ holds the rest):
   4; version 4 boots and confirms, raising the floor, and version 2 may not be
   staged again; with slot B damaged nothing boots, as slot A is now older than the
   floor.
+- The updater (`user/updater`), which downloads the next system. Run in the
+  system bundle with `update-control`, it confirms the system came up once the
+  network server has an address, then asks an update server (the gateway's port
+  its argument names) for `GET /system?have=<version>` over HTTP/1.1
+  (`superior_objects::http`, which reads a response's head in place and wants a
+  `Content-Length`) inside TLS 1.3 (`superior_objects::tls`: a client with one
+  of everything, `TLS_AES_128_GCM_SHA256`, X25519 and Ed25519, on X25519,
+  HKDF and AES-128-GCM written in `superior_objects::crypto` and checked
+  against RFC 7748, 5869 and 4231 and the GCM specification's vectors; host
+  tests run whole connections with rustls). The server must hold the Ed25519
+  key the updater is built with: its certificate carries it and it signs the
+  handshake. 204 means nothing newer. 200 is the signed system bundle,
+  written to the free slot as it arrives and its header sector last, so a
+  download cut short never looks like a slot; the manager checks it
+  (`OP_UPDATE_READY`) and the updater restarts the machine into it
+  (`update::OP_RESTART`, a fast reboot). A download refused, cut short or failed
+  is tried again, five times at most. `cargo xtask update-test` runs it on both
+  ISAs from a disk whose slot A holds version 2, against a rustls server on the
+  host: the first server it reaches holds another key and is refused in the
+  handshake, the next answer (changed after signing) is refused by the manager,
+  the one after cut off half way, the fourth staged; the machine restarts into
+  version 3 from slot B, which confirms and is told nothing is newer.
 - Signed app packages (`superior_objects::package`). A package is a bundle
   signed like the system, but with the publisher key (`packages.key` in the
   system or boot bundle), holding its components' manifest and images. With
@@ -1336,12 +1468,345 @@ holds the rest):
   capability, state, `install-control` and the like), no heap, no more than 1 MiB
   of memory, 64 KiB untyped blocks or priority 10, and only the services the
   system names with `app-service`. A refused package is cleared from the store.
-  `cargo xtask packages-test` boots one disk three times on both ISAs: five bad
-  packages refused (another key, changed after signing, asking for the disk, a
-  device, the right to install), the app installed, running and calling the
-  installer, and a second copy refused; the app installed again at boot from the
-  store, then uninstalled; and nothing installed after that. The root task's
+  A package upgrades in place (`install::OP_UPGRADE`): signed with a higher
+  version than the installed package whose components it names (and no other
+  package's or the system's), it is checked as an install is, then the old
+  package's components are stopped and forgotten, its slot cleared, and the new
+  one's started; one no newer is refused. The store is installed at boot the
+  same way, so an upgrade cut short between writing the new package and
+  clearing the old leaves the newer. `cargo xtask packages-test` boots one disk
+  three times on both ISAs: five bad packages refused (another key, changed
+  after signing, asking for the disk, a device, the right to install), the app
+  installed, running and calling the installer, a second copy refused, version
+  2 put in its place (it calls in as version 2), version 1 refused in its place,
+  and version 3 written to the store and left; at the next boot version 3
+  installed and version 2 refused and cleared, then uninstalled; and nothing
+  installed after that. The root task's
   stack is 128 KiB, as the manager's state and manifests outgrew 64 KiB.
+- The Linux personality (Phase 3, `user/linux`): unmodified Linux programs run
+  as Superior threads. The kernel can mark a thread foreign
+  (`ThreadRegisters`, `REGS_FOREIGN`): its `syscall` or `svc` then reaches not
+  the kernel's system calls but its fault handler, as a `ForeignSyscall` fault
+  with the number and the address after the instruction, and the handler reads
+  the arguments with `ThreadRegisters` (Linux's registers: `rdi`, `rsi`, `rdx`,
+  `r10`, `r8`, `r9`; `x0`-`x5`) and answers `ResumeAt` with the result. The
+  thread comes back with every register as it was but the result, its thread
+  pointer kept per thread (the FS base, set for it with `REGS_SET_TLS`, as
+  `arch_prctl` asks; `TPIDR_EL0`, which it sets itself), and its FPU and SIMD
+  registers its own: a foreign thread's `xsave` area (x87, SSE and AVX; its
+  `fxsave` part where the CPU has no AVX; AArch64: Q0-Q31, FPSR
+  and FPCR) is saved on every entry and restored on every return, and for every
+  other thread the FPU stays off (CR0.TS, CPACR_EL1), since Superior's own code
+  uses none. The personality loads a program as Linux does: the
+  position-independent executable and the interpreter it names (musl's dynamic
+  linker, which is also its C library) in an address space of their own, a
+  stack with the arguments, environment and auxiliary vector (`AT_PHDR`,
+  `AT_BASE`, `AT_ENTRY`, `AT_RANDOM`, ...), the thread started at the
+  interpreter, which relocates both and calls `main`. Every page is mapped in
+  the personality too, in a mirror window, so system calls read and write the
+  program's memory in place. It answers what BusyBox needs: `write` and
+  `writev` (printed a line at a time), `brk` and anonymous `mmap`, `uname`,
+  `arch_prctl`, `clock_gettime`, `getrandom`, ids, signal masks as no-ops,
+  `ioctl` as not a terminal, files as absent; anything else is `ENOSYS` and
+  logged. The programs come from the bundle by a new manifest directive,
+  `file <name> <slot>`: the manager copies the file into pages of the
+  component's own memory, in consecutive slots. (Deleting a capability now
+  makes its copy of an object other than untyped memory the original, so the
+  manager can hand the pages over without keeping them, and the untyped block
+  stays retypeable.) `cargo xtask linux-test` runs Alpine Linux 3.18's
+  BusyBox (dynamically linked, against musl), downloaded from Alpine once and
+  checked against pinned hashes, on both ISAs: `echo`, `uname -sm`, the shell
+  doing arithmetic and exiting with status 3, and `awk` printing pi from
+  `atan2`.
+- The Linux personality's processes and files: shell scripts run with pipes and
+  redirections. Each process is an address space and a foreign thread of its
+  own, made from one of seven blocks of the personality's memory and revoked
+  when it exits or execs. `fork` (and `clone` without `CLONE_VM`) copies the
+  process's own pages (code and read-only data stay the bundle file's pages,
+  shared by all) and its descriptors, and the kernel copies the thread
+  (`ThreadRegisters`, `REGS_FORK_FROM`: every register, the thread pointer and
+  the FPU state, 0 in the result register); `execve` replaces the address space
+  under the same pid, closing close-on-exec descriptors; `exit` leaves a zombie
+  for `wait4`, whose status the shell reports as `$?`. A call that must wait
+  (`wait4` for a running child, reading an empty pipe, writing a full one) is
+  set aside with `ReplySave` and answered with `ReplyTo` when it can go on.
+  Descriptors (`dup`, `dup2`, `dup3`, `fcntl`, `pipe2`) point at shared open
+  files, with offsets; files are an in-memory tree in the personality
+  (`user/linux/src/fs.rs`): `/bin` with BusyBox and a link per applet, the
+  interpreter, `/tmp`, `/home`, `/dev/null`, with `openat`, `stat`,
+  `getdents64`, `mkdir`, `unlink`, `rename`, `symlink`, `readlink`, `chdir`,
+  `getcwd` and `ftruncate`. `linux-test` adds `false; echo $?` and `true &&`,
+  `seq 1 1000 | wc -l`, a three-stage pipeline, `>` and `>>` into a new
+  directory, `cp`, `mv`, `ls`, `wc -c <` and `rm`, and a later run reading what
+  an earlier one left, on both ISAs.
+- The Linux personality's signals and terminal: BusyBox's shell runs
+  interactively on the serial console. Signals have Linux's actions, masks
+  and senders (`kill`, `tgkill`, a pipe with no reader, a child's exit, the
+  keyboard); one whose action ends a process ends it at once, wherever it is,
+  and one with a handler is taken when the process next comes back from a
+  system call, interrupting one it is waiting in (`EINTR`, or made again with
+  `SA_RESTART`). Taking it is Linux's: the registers it would have resumed
+  with and its mask go in an `rt_sigframe` on its stack, the thread starts in
+  the handler, and `rt_sigreturn` takes the frame back. For that the kernel
+  reads and writes a foreign thread's every register (`ThreadRegisters`,
+  `REGS_GET` and `REGS_SET`, in Linux's `sigcontext` order; a new program
+  counter or stack pointer must be in user space and only the arithmetic
+  flags are taken). Handlers set without `SA_RESTORER` return through a
+  restorer page the personality maps in every process. `sigsuspend`,
+  `pause`, process groups and sessions, `nanosleep` (on a timer
+  notification) and `poll` are there too. The terminal is the UART, driven
+  by the personality: its interrupt and the timer signal one notification
+  its thread is bound to, so its `Recv` wakes for a fault, a keystroke or a
+  sleeper. Typed bytes go through Linux's line discipline as `termios`
+  says (canonical editing, echo, `^D`), `^C`, `^\` and `^Z` signal the
+  foreground process group, and the shell's job control (`TIOCSPGRP`) and
+  line editor (raw mode, `TIOCGWINSZ`) work. `linux-test` now also runs a
+  trap's handler, kills a sleeping child (`143`), ends `yes` with SIGPIPE and
+  sleeps, then types into the shell on the terminal: `[ -t 0 ]`, `stty size`,
+  a trap, and `^C` interrupting a foreground job, `$?` then 130.
+- The Linux personality's threads and shared libraries: Alpine's pigz runs
+  with two compressing threads, linked against zlib, which musl's dynamic
+  linker loads. A process is now an address space and its tasks, each a
+  foreign thread with its own badged fault endpoint, signal mask and
+  thread-directed signals. `clone` with `CLONE_THREAD` makes a task whose
+  registers are the caller's but for its stack (`REGS_SET`) and thread
+  pointer, writing its id where `CLONE_PARENT_SETTID` or
+  `CLONE_CHILD_SETTID` say; `futex` waits (with a timeout), wakes oldest
+  first and requeues; `exit` ends one thread, clearing its
+  `CLONE_CHILD_CLEARTID` word and waking the futex there for
+  `pthread_join`, and `exit_group` the process. `gettid`,
+  `set_tid_address`, `tkill`, `sched_getaffinity` and `membarrier` are
+  answered. Programs are found by path in a table of bundle
+  files (BusyBox, musl, pigz, zlib); `mmap` of a library from its start
+  loads it as the program loader would (code shared, data a copy), and
+  the linker's own fixed mappings of its segments then find them there.
+  Memory is made as it is used: anonymous mappings and the stack are
+  reserved, and a page fault there (or a system call writing there) makes
+  the page, the access then retried. A process that outgrows its 1 MiB
+  block is lent one of four spare blocks, from a second untyped capability.
+  `linux-test` compresses 48 KiB with `pigz -p 2 -b 32` and checks that
+  BusyBox's `gzip -dc` gives back the same MD5, on both ISAs.
+- The Linux personality's files on the filesystem server: `/home` is the
+  server's tree, the personality's own container there, so what Linux
+  programs write under it is on the disk (journalled, each write durable
+  before it is answered) and still there at the next boot; `/tmp` and the
+  rest stay in the personality's memory, as a `tmpfs` would. A name looked
+  up under `/home` becomes an inode in the personality's table, marked as
+  the server's and holding its handle and size, its path the names up to
+  `/home`; so path walking, symbolic links (followed by the personality,
+  with Linux's meaning for an absolute target), the working directory and
+  `getcwd` are as for the rest. Opens, reads, writes, `truncate`, `mkdir`,
+  `unlink`, `rename` (`EXDEV` across the edge), `symlink` and `readlink`
+  go to the server, through one frame lent with each call; directories
+  are listed from it 64 entries at a time. The server's tree changes only
+  through this one client, so what the personality keeps of it stays true;
+  such inodes nothing holds open (or as a working directory) are let go
+  when the table runs short. Names may now be 58 bytes, the server's
+  longest. `linux-test` makes the disk empty, then has the shell make a
+  directory under `/home`, copy pigz's output there, write and append a
+  file, link to it, rename and list; a second boot of the same disk
+  (`boot/linux-verify.manifest`, the personality's `arg 1`) counts a second
+  boot, lists the files, reads the note through the link and decompresses
+  the copy to the same MD5, then removes them, on both ISAs.
+- The Linux personality's root on the filesystem server: `/` is now the
+  server's container root, `/home` a directory there, so anything made
+  outside what the system starts with (`/etc`, `/data`, ...) is on the
+  disk. The personality's own tree is laid over it: `/bin`, `/usr` and
+  `/lib` (the bundle's programs and libraries), `/dev`, and `/tmp` as a
+  `tmpfs`, which hide a server entry of the same name. Listing `/` gives
+  those first, then the server's. Without a filesystem server every file
+  is in memory, as before. `linux-test`'s first boot makes `/etc/motd` and
+  `/data/answer` and lists `/`; the second reads them back, lists `/` (the
+  same eight entries), and removes them.
+- The Linux personality's job control: `^Z` stops the foreground job, and
+  `fg`, `bg` and `kill -CONT` continue it. A stop signal left to its default
+  action (`SIGSTOP`, and `SIGTSTP`, `SIGTTIN`, `SIGTTOU` unless caught) stops
+  the whole process. Its threads running in user space are suspended where
+  they are (`ThreadSuspend`). A thread whose call is being answered is held,
+  and given the answer once the process continues. One waiting in a call goes
+  on waiting. While a process is stopped, only `SIGKILL` acts on it.
+  `SIGCONT` continues it whatever its action, and drops pending stops; a
+  stop drops a pending `SIGCONT`. The parent gets `SIGCHLD` (unless
+  `SA_NOCLDSTOP`) and `wait4` reports the change (`WUNTRACED`,
+  `WCONTINUED`). A background process that reads the terminal is stopped
+  by `SIGTTIN`; if it ignores or blocks that signal, its read fails with
+  `EIO`. A thread suspended while its foreign system call waited unanswered
+  now makes that call again on resume: the kernel points it back at the
+  `syscall` or `svc` instruction. Before, it carried on past the call with no
+  answer. `linux-test` types `^Z` at a sleeping job, then lists it with
+  `jobs` and brings it back with `fg`. It stops another and lets `bg` and
+  `wait` finish it. It starts a background `read`, which `jobs` shows
+  stopped for terminal input until `fg` lets it read what is typed. Last, it
+  stops a job spinning in user space and ends it with `kill -9`.
+- The Linux personality's signal frames hold the floating-point and SIMD
+  registers. A handler that uses them now leaves them as they were for the
+  code it interrupted. The registers go where Linux puts them. On x86-64
+  that is a 64-byte-aligned `fxsave` area above the frame, which
+  `uc_mcontext.fpstate` points to. On AArch64 it is an `fpsimd_context`
+  record in `__reserved`, ended by an empty one. `rt_sigreturn` loads them
+  back from there, so a handler that edits them in the frame changes them
+  for the code it returns to. The kernel's `ThreadRegisters` reads and writes
+  a stopped thread's saved state in that layout (`REGS_FP_GET`,
+  `REGS_FP_SET`). On x86-64 it keeps only the MXCSR bits the CPU has, so
+  `fxrstor` cannot fault. `linux-test` now runs fptest (`user/linux-fptest`), a Linux program of
+  our own written in assembly, with no C library. It puts a value in
+  `xmm0`/`d0` and rounds toward zero, then sends itself `SIGUSR1`; its
+  handler clears both. Once the handler returns, the value and the rounding
+  mode must be as they were. With the restore taken out, it fails.
+- On x86-64 the AVX registers are kept too, in the thread's state and in the
+  Linux personality's signal frames. Where the CPU has AVX, the kernel turns
+  on XSAVE (CR4.OSXSAVE, XCR0 for x87, SSE and AVX) and saves each foreign
+  thread's state with `xsave` and `xrstor`. Elsewhere it uses `fxsave` as
+  before. `REGS_FP_GET` and `REGS_FP_SET` now number the whole 832-byte area,
+  `fxsave` part, header and the upper halves of `ymm0`-`ymm15`. Setting the
+  header keeps only the x87, SSE and AVX bits of `XSTATE_BV` and zeroes the
+  rest, so `xrstor` cannot fault. The frame is Linux's: the `xsave` area,
+  marked in the `fxsave` part's software bytes (`FP_XSTATE_MAGIC1`, the sizes,
+  the features), with `FP_XSTATE_MAGIC2` just after it and `UC_FP_XSTATE` in
+  `uc_flags`. `rt_sigreturn` takes AVX from a frame with those marks; from a
+  plain `fxsave` frame it loads x87 and SSE and leaves AVX in its initial
+  state, as Linux does. The Linux tests boot x86-64 QEMU with `-cpu max`, which
+  has AVX. There fptest also puts a value in `ymm0`'s upper half and its
+  handler runs `vzeroall`; afterwards the value must be back. With the AVX
+  restore taken out, it fails.
+- A Linux process's threads run on more than one CPU at once, as any
+  threads do on Superior. The kernel's scheduler already ran each one on
+  whichever CPU was free; now the personality says so. `sched_getaffinity`
+  gives every CPU online, so `nproc` and musl's `sysconf` count them. The
+  kernel's `Ticks` gives the count as its second word. `membarrier` no
+  longer assumes one CPU: the kernel's new `REGS_BARRIER` makes every CPU
+  with the thread's address space loaded answer a shootdown interrupt
+  (a barrier after the user code it was running) before it returns. The
+  global kind does that for every process. `linux-test` runs smptest
+  (`user/linux-smptest`), another Linux program of our own in assembly. It
+  starts a second thread, and while that one spins on the other CPU it makes
+  the barriers. Then the two hand a word back and forth 2000 times each
+  way, spinning without system calls. On one CPU each hand-over waits out a
+  20 ms time slice, so that takes over 80 seconds and smptest fails; on two
+  it is done at once. The test also checks `nproc` says 2. The terminal
+  session now waits a second before `jobs` checks that a background `read`
+  stopped, since the job may still be starting on the other CPU.
+- `munmap` in the Linux personality gives memory back; before, it did
+  nothing. A process's own pages in the range are unmapped from it and from
+  the personality's mirror of its memory, and pages reserved but never
+  touched are dropped. A later access there is a fault, and a system call
+  given an address there gets `EFAULT`. The personality now notes which page
+  each frame slot of a process backs. A frame given back is kept and used,
+  zeroed, for the next page the process makes, before any new memory or
+  slot. `mmap` puts a mapping at the lowest free place in the mapping area,
+  with a guard page after it, instead of always past the last one, so freed
+  address space is used again too. Pages of bundle files (code, read-only
+  data) stay mapped. `linux-test` runs mmaptest (`user/linux-mmaptest`),
+  another Linux program of our own in assembly. It maps 64 KiB, checks
+  every page reads as zeros, writes every page and unmaps it, 400 times:
+  25 MiB, far more than a process's memory. Every map must land at the
+  first one's address, and a `write` from there afterwards must fail with
+  `EFAULT`. With `munmap` doing nothing again, it fails. A component's
+  manifest may now name 16 capabilities, up from 12: the Linux component's
+  seven bundle files took it past the old limit.
+- Linux programs have sockets: IPv4 TCP and UDP, each a socket of the
+  network server's (`user/linux/src/sock.rs`). `socket`, `bind`, `listen`,
+  `accept`/`accept4`, `connect`, `sendto`, `recvfrom`, `shutdown`,
+  `getsockname`, `getpeername`, `getsockopt` (`SO_ERROR`, `SO_TYPE`) and
+  `setsockopt` (taken, doing nothing) are answered, and `read`, `write`,
+  `poll` and `fstat` work on sockets as on other files, with `O_NONBLOCK`,
+  `MSG_DONTWAIT` and `MSG_PEEK`. Calls go to the server with a frame of
+  the personality's lent. The server never blocks, so what has arrived is
+  fetched into a page per socket (16 sockets; the pages come from the
+  in-memory files' pool, now 200 pages), and `poll` can say a socket is readable
+  without losing anything; a listening socket's next connection is
+  accepted from the server early for the same reason. The personality
+  waits on one notification only, so a call waiting on a socket is tried
+  again every tick while any socket is open. `setitimer`'s real-time timer
+  (`SIGALRM`, which BusyBox's `wget` sets) is answered too. Not yet: IPv6,
+  `sendmsg`/`recvmsg`, raw and ICMP sockets (`ping`), and socket options
+  that do anything. `boot/linux.manifest` now has the virtio-net driver
+  and the network server, before the personality: its 16 MiB block is
+  aligned to its size, and after it the manager's 32 MiB would be full.
+  `linux-test` gives the machine a network and runs, against servers in
+  xtask, BusyBox's `wget` fetching a page over HTTP, `nc` having a line
+  echoed over TCP and over UDP, and `nc -l -e` serving a connection the
+  host makes in through QEMU's forwarding, on both ISAs.
+- The Linux personality's sockets do IPv6 and ping, and `sendmsg` and
+  `recvmsg`. Addresses are kept as IPv6's 16 bytes, an IPv4 one in its
+  mapped form, which the network server takes for either family: datagrams
+  go out with `SEND6` and come in with `RECV6`, connections are made with
+  `TCP_CONNECT6`, and a peer's address comes from `TCP_PEER`. An `AF_INET6`
+  socket gives `sockaddr_in6` (IPv4 peers mapped), an `AF_INET` one
+  `sockaddr_in`. A ping socket (`SOCK_DGRAM` with `IPPROTO_ICMP` or
+  `IPPROTO_ICMPV6`, what Linux gives unprivileged programs; a raw socket is
+  `EPERM`, so BusyBox's ping falls back to it) is the server's ICMP echo
+  socket. The program's echo request goes to the server as its payload and
+  sequence number, and each reply gets an echo reply header made here, with
+  the identifier the request had. `sendmsg` gathers the `iovec`s and
+  `recvmsg` scatters into them, with the sender's address and `MSG_TRUNC`
+  but no control messages (so ping6 shows no hop limit). `linux-test` pings
+  QEMU's gateway over IPv4 and IPv6 (ping6 receives with `recvmsg`: without
+  it, it fails), fetches a page from `[fd00:3::2]` and has TCP and UDP
+  echoed over IPv6, on both ISAs.
+- The Linux personality's four spare 1 MiB blocks come from the rest of RAM
+  (`untyped spare`, slots 920 on) rather than its own 16 MiB, where its
+  image, CNode, address space and bundle files must fit below the 8 MiB
+  block of process blocks: on AArch64, with larger files, they no longer
+  did. For that, manifest slots may now go up to the component's CSpace
+  size (16 bits) instead of stopping at 255.
+- The AArch64 kernel runs in the high half. It is linked at
+  `0xffff_0000_0000_0000` above its physical address (`link-aarch64.ld`),
+  loaded and entered at the physical one, and once its boot code has
+  turned the MMU on with the same tables in TTBR0 and TTBR1 it jumps up
+  there; physical memory is reached at that offset (`vm::phys_ptr`), as
+  on x86-64 at its own. An address space is then all user space: its
+  tables no longer carry the kernel's identity map.
+- Every address space has a second user window, the low one: the first
+  512 GiB but its first 64 KiB (`vm::LOW_BASE`, Linux's `mmap_min_addr`),
+  where fixed-address executables are linked. On x86-64 address spaces
+  leave out the bootloader's identity maps there (the kernel uses them
+  only on its own tables, for a starting CPU). Mapping frames, thread
+  entry points and stacks, `ResumeAt`, `REGS_SET` and thread pointers
+  take either window (`vm::is_user`).
+- The Linux personality runs fixed-address (non-PIE) executables. A
+  process's window is now in the low one, from 64 KiB, so a program
+  linked at 4 MiB, as Linux's linkers put one, is loaded where it is
+  linked, which is where a position-independent one goes; `AT_PHDR` is
+  where the segment holding the program headers puts them. `linux-test`'s
+  mmaptest is now built as one (xtask checks it is `ET_EXEC`), and first
+  checks it runs at its linked address (an absolute one against the
+  program counter), on both ISAs.
+- The Linux personality runs glibc programs. xtask takes Debian 12's
+  glibc 2.36 (its dynamic linker and C library) and GNU hello, linked
+  against them alone, from the snapshot archive, pinned by hash, and puts
+  them where Debian does (`/lib64/ld-linux-x86-64.so.2` or
+  `/lib/ld-linux-aarch64.so.1`, `/lib/<triple>-linux-gnu/libc.so.6`,
+  `/usr/bin/hello`), in slots from 8192, past the processes' (the
+  personality's CSpace is now 2^14 slots, and a component may be given
+  24 capabilities, not 16). glibc's dynamic linker reserves a library's
+  span with an anonymous mapping and maps its code over it, fixed, from
+  the file: a mapping of a bundle file that cannot be written is now the
+  file's own pages, shared (executable if asked), up to the file's end,
+  where before it was a copy, never executable. A program now starts with
+  its stack pointer at `argc` on a 16-byte boundary on x86-64 too, as
+  Linux starts one (`REGS_SET` after the thread is configured, which
+  starts it 8 below), which glibc relies on. `pread64` is answered. And a
+  page fault on a page the process has, again at the same address, is now
+  the access refused (`SIGSEGV`) rather than tried again forever.
+  `linux-test` runs hello, printing `Hello, world!`, on both ISAs; without
+  the shared mapping it is killed on AArch64, and without the stack's
+  alignment on x86-64.
+- The Linux personality runs a toolchain: make has tcc compile, assemble
+  and link a C program against musl, and the program runs. xtask takes
+  Alpine's tcc (3.22, community) and its library, runtime and headers,
+  and make and enough of musl-dev (`stdio.h`, the start files) from 3.18,
+  pinned by hash. tcc, make and libtcc are bundle files (slots from 8832);
+  the rest is `tools`, a ustar archive xtask builds, which the personality
+  unpacks into the tree, `/usr/lib/libc.so` a link to musl's dynamic
+  linker as Alpine has it. A program in a file of the tree (one tcc made)
+  can now be run: `execve` reads it (up to 128 KiB) into a buffer cut from
+  the rest of RAM, and each segment's pages are copies, code in pages that
+  are executable and never writable (copied as code on `fork`). `clone`
+  with `CLONE_VM` (posix_spawn's, as make runs tcc) is a fork onto the
+  stack given. `linux-test` runs `make` building `hi.c` and `./hi`
+  printing `built by tcc: 42`, on both ISAs; the second boot's CSpace is
+  2^14 slots too, for the buffer's.
 - Interrupt and exception entries clear the direction flag. User code may be
   interrupted mid-way through a backward copy, with the flag set; the kernel's own
   copies need it clear, and without the `cld` they ran backwards, wrecking saved
@@ -1375,9 +1840,8 @@ holds the rest):
   notifications, a 256-slot CNode pool) so filling them stays quick; normal kernels have
   32 of each, 32 address spaces and a 4096-slot pool.
 
-Not yet: in the desktop shell icons as image files and more time zones than its table; in the toolkit multi-line text and a clipboard larger than 32 bytes; a hardware cursor plane,
-pointer events when a window moves or appears under a still pointer, keyboard
-layouts beyond US, UK, Dvorak and French and characters beyond ASCII, a key
+Not yet: in the desktop shell zones beyond its built-in table; in the toolkit a clipboard larger than 32 bytes; a cursor plane on real GPUs, keyboard
+layouts beyond US, UK, Dvorak and French, characters beyond Latin-1, dead keys and AltGr, a key
 repeat rate apps can set, and surviving a client
 that dies at the very moment its window is read (the compositor then faults and
 is restarted, which its clients survive); in the mixer resampling (every stream
@@ -1403,16 +1867,23 @@ a second IPv6 router or a DHCPv6 server to test against (QEMU's network has one 
 no equivalent of S3, so it suspends to idle), wake sources beyond the RTC
 alarm and the power button or a key (the network), S3 on real chipsets whose
 firmware's resume path the kernel has not met, power
-handling in drivers other than virtio-blk and in the servers above them, and a
+handling in the drivers and servers beyond storage and the network (the
+display, input, audio), and a
 timeout on a component that never answers `SUSPEND`; in verified boot the
-firmware's part (the bootloader and kernel checked by UEFI Secure Boot, or on
-AArch64 by the firmware), measurements extended into a TPM and attestation,
+firmware's part on x86-64 (a loader of its own that Secure Boot covers with the
+kernel) and on real firmware, attestation (a quote over PCR 9 for a server to
+check),
 the boot bundle itself in A/B slots (it is built into the kernel image), a
-rollback counter kept in tamper-resistant storage (the floor is on the system
-disk, and the kernel's oldest version built into it), a boot record written
-atomically (two copies), an updater that downloads, package versions and
-upgrades in place, apps that provide services, a package store on a
-filesystem rather than fixed disk slots, an app's right to the control
+system bundle's rollback floor in the TPM too (the boot bundle's is; the
+system's is on the system disk), a boot record written atomically (two
+copies), certificate chains and revocation for the update server (the updater
+pins one key), apps that provide services, a package store on a
+filesystem rather than fixed disk slots,
+and a handled signal reaching a process
+that spins without system calls (it is taken at the next one), and
+fixed-address (non-PIE) Linux executables, which are linked at 4 MiB, where
+the AArch64 kernel's identity map lives (the kernel needs moving to the high
+half first), an app's right to the control
 capability (today any component holding one may shut the machine down), and release keys kept off the build machine; the IDL describing interfaces other than the bus server's; escalating a component
 given up on to a supervisor above it (today the
 manager is the only one), memory budgets from a policy service (Phase 3), sizing the Memory Server's CSpace
@@ -1450,12 +1921,14 @@ https://claude.ai/artifact/QKJS8qH5Dfbjzn58RStq1j
 | `crates/toolkit/` | The UI toolkit: a bitmap font, drawing, labels, buttons, text fields (with selection) and scrolling lists, in a column of lines or a row |
 | `user/greeter/` | The first toolkit app: asks for a name and greets it |
 | `user/list/` | A toolkit app that keeps a list: lines, a scrolling list and text selection |
+| `user/notes/` | A toolkit app for notes: lines of text in a text area |
 | `user/panel/` | The desktop shell's panel: launchers and a button for each window |
 | `user/mixer/` | The sound server: every client's stream mixed through the sound driver |
 | `user/pcibus/` | The PCI bus server |
 | `user/memserver/` | The Memory Server |
 | `user/fs/` | The filesystem server |
 | `user/virtio-blk/` | The virtio block driver |
+| `user/virtio-gpu/` | The virtio GPU driver (2D, with a cursor plane) |
 | `user/nvme/` | The NVMe class driver |
 | `user/ahci/` | The AHCI (SATA) class driver |
 | `user/virtio-net/` | The virtio network driver |
@@ -1463,9 +1936,11 @@ https://claude.ai/artifact/QKJS8qH5Dfbjzn58RStq1j
 | `user/dns/` | The DNS resolver |
 | `user/xhci/` | The xHCI (USB) host controller driver |
 | `user/hid/` | The USB HID keyboard, mouse and tablet driver |
+| `user/linux/` | The Linux personality: runs unmodified Linux programs |
 | `user/echo/`, `user/counter/`, `user/testclient/` | Test components for the Component Manager, supervision and drivers |
-| `boot/` | Component manifests: `shell.manifest` (normal boot), `test.manifest` (`cm-test`), `supervise.manifest` (`supervise-test`) , `drivers.manifest` (`drivers-test`) , `memory.manifest` (`memory-test`), `reboot.manifest` (`reboot-test`), `fs.manifest` and `fs-verify.manifest` (`fs-test`), `net.manifest` (`net-test`), `tcp.manifest` (`tcp-test`), `keyboard.manifest` (`keyboard-test`), `display.manifest` (`display-test`), `desktop.manifest` (`desktop-test`), `input.manifest` (`input-test`), `windows.manifest` (`windows-test`), `toolkit.manifest` (`toolkit-test`), `panel.manifest` (`panel-test`), `resize.manifest` (`resize-test`), `widgets.manifest` (`widgets-test`), `audio.manifest` (`audio-test`), `suspend.manifest` (`suspend-test`) |
+| `boot/` | Component manifests: `shell.manifest` (normal boot), `test.manifest` (`cm-test`), `supervise.manifest` (`supervise-test`) , `drivers.manifest` (`drivers-test`) , `memory.manifest` (`memory-test`), `reboot.manifest` (`reboot-test`), `fs.manifest` and `fs-verify.manifest` (`fs-test`), `net.manifest` (`net-test`), `tcp.manifest` (`tcp-test`), `keyboard.manifest` (`keyboard-test`), `display.manifest` (`display-test`), `desktop.manifest` (`desktop-test`), `input.manifest` (`input-test`), `windows.manifest` (`windows-test`), `toolkit.manifest` (`toolkit-test`), `panel.manifest` (`panel-test`), `resize.manifest` (`resize-test`), `widgets.manifest` (`widgets-test`), `notes.manifest` (`notes-test`), `audio.manifest` (`audio-test`), `suspend.manifest` (`suspend-test`), `linux.manifest` and `linux-verify.manifest` (`linux-test`) |
 | `sel4/` | Docker build of seL4 and rust-sel4's kernel loader, for running the shell on seL4 |
+| `tpm/` | Docker image with QEMU, swtpm and Secure Boot tools, for the TPM and Secure Boot tests |
 | `xtask/` | Build driver: user program, kernel, disk image, QEMU boot |
 
 ## Building
@@ -1487,11 +1962,12 @@ cargo xtask lde-test       # the network test over Linux's 8139cp driver (needs 
 cargo xtask lde-e100-test  # the same over Linux's e100 driver
 cargo xtask display-test   # Linux's bochs display driver: two pictures, checked pixel by pixel from QEMU screenshots
 cargo xtask desktop-test   # the compositor: two clients' windows through restarts, five screenshots checked pixel by pixel
-cargo xtask panel-test     # the desktop shell: apps launched from its menu, activated, minimised and restored, closed and launched again, its clock, six screenshots checked
+cargo xtask panel-test     # the desktop shell: apps launched from its menu, activated, minimised and restored, closed and launched again, its clock, its keyboard layout menu, ten screenshots checked
 cargo xtask resize-test    # a resizable window: its frame dragged out and in past its least size, a long name scrolled in its field, its top-left corner dragged out, seven screenshots checked
 cargo xtask widgets-test   # the List app: a list chosen in, scrolled by keys, wheel and scroll bar, text selected, cut and pasted, seven screenshots checked
+cargo xtask notes-test     # the Notes app: lines typed, joined, split and scrolled in a text area, two cut and pasted, a line wrapped, seven screenshots checked
 cargo xtask toolkit-test   # the greeter on the toolkit: a field typed in and edited at its cursor, a button clicked, closed, five screenshots checked against the toolkit drawn on the host
-cargo xtask windows-test   # translucent and decorated windows: a blend, a drag by the title bar, a close box, three screenshots checked
+cargo xtask windows-test   # translucent and decorated windows: a blend, a drag by the title bar, a close box, three screenshots checked, a window moved under a still pointer
 cargo xtask input-test     # the compositor's pointer, focus, keys and wheel from a USB mouse, tablet and keyboard, seven screenshots checked
 cargo xtask audio-test     # Linux's ES1370 driver and the mixer: two clients' sounds through restarts, every recorded sample checked
 cargo xtask tcp-test       # just the TCP test (add aarch64 for that ISA)
@@ -1499,8 +1975,11 @@ cargo xtask keyboard-test  # just the USB keyboard test (add aarch64 for that IS
 cargo xtask hotplug-test   # just the PCI hot-plug test (add aarch64 for that ISA)
 cargo xtask suspend-test   # suspend to RAM (S3) twice around the virtio-blk driver, woken by the RTC alarm then a key, reading the disk after each (aarch64: to idle)
 cargo xtask verified-boot-test  # a signed boot bundle verified and measured; changed, foreign-key, unsigned and old ones refused
+cargo xtask tpm-test       # in Docker (QEMU + swtpm): PCR 9 measured, the TPM's rollback counter raised, then an older bundle refused
+cargo xtask secure-boot-test aarch64  # in Docker and QEMU: the db-signed loader boots under Secure Boot; foreign, changed, unsigned ones refused
 cargo xtask ab-test        # A/B system slots: an update staged, tried, fallen back from, confirmed; rollbacks refused
 cargo xtask packages-test  # signed app packages: bad ones refused, the app installed, kept across boots, uninstalled
+cargo xtask linux-test     # the Linux personality runs Alpine's BusyBox and pigz, unmodified: the shell, signals, threads, /home on disk
 cargo xtask run            # boot the shell in QEMU (x86-64), its console on this terminal
 cargo xtask run aarch64    # the same on QEMU's AArch64 virt machine
 cargo xtask console-test   # the kernel's log on the boot framebuffer, from a BIOS and from UEFI, checked by screenshot

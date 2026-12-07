@@ -16,7 +16,9 @@ pub mod bundle;
 pub mod cap;
 pub mod crypto;
 pub mod elf;
+pub mod http;
 pub mod idl;
+pub mod image;
 pub mod interfaces;
 pub mod ipc;
 pub mod manifest;
@@ -27,4 +29,5 @@ pub mod model;
 #[cfg(test)]
 pub mod sim;
 pub mod time;
+pub mod tls;
 pub mod untyped;

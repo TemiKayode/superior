@@ -68,6 +68,7 @@ use superior_objects::abi::{
     Syscall, TICK_HZ, root,
 };
 use superior_objects::bundle::{Bundle, BundleError, Signed};
+use superior_objects::image::Image;
 use superior_objects::elf::{Elf, Machine};
 use superior_objects::ab::{self, Record};
 use superior_objects::interfaces::{Status as Reply, block, install, launch, mem, power, update};
@@ -132,7 +133,9 @@ const SYSTEM_MAX_PAGES: u64 = ab::SLOT_BYTES.div_ceil(4096) as u64;
 /// each store slot.
 const PACKAGE_PAGES: u64 = SYSTEM_PAGES + SYSTEM_MAX_PAGES;
 const PACKAGE_MAX_PAGES: u64 = package::BYTES.div_ceil(4096) as u64;
-const _: () = assert!(PACKAGE_PAGES + PACKAGE_MAX_PAGES * package::COUNT as u64 <= 1 << root::CNODE_BITS);
+/// Where each page of a `file` is made before it goes to the component.
+const FILE_SCRATCH: u64 = (1 << root::CNODE_BITS) - 1;
+const _: () = assert!(PACKAGE_PAGES + PACKAGE_MAX_PAGES * package::COUNT as u64 <= FILE_SCRATCH);
 /// The manager's badge on the system disk (clients' are their numbers).
 const BADGE_SYSTEM_DISK: u64 = 0x1000;
 
@@ -327,13 +330,7 @@ impl<'a> Manager<'a> {
         retype(ut, ObjectType::AddressSpace, c.vspace_bits as u64, vspace)
             .map_err(|e| ("address space", e))?;
         retype(ut, ObjectType::Thread, 0, tcb).map_err(|e| ("thread", e))?;
-        // A package's images are its own; otherwise the system bundle's
-        // first, then the boot bundle's.
-        let image = match self.origin[i] {
-            Some(k) => self.packages[k].and_then(|(b, _)| b.get(c.image)),
-            None => self.system.and_then(|b| b.get(c.image)).or_else(|| self.bundle.get(c.image)),
-        }
-        .ok_or(("image not in the bundle", 0))?;
+        let image = self.file(i, c.image).ok_or(("image not in the bundle", 0))?;
         let entry = load(image, ut, block, vspace)?;
         for p in 0..STACK_PAGES {
             let f = block + B_STACK + p;
@@ -382,6 +379,10 @@ impl<'a> Manager<'a> {
                     cnode_copy(cnode, slot, CONTROL, WRITE, BADGE_REPORT + i as u64)
                 }
                 CapKind::State => cnode_copy(cnode, slot, root::STATE_STORE + i as u64, ALL, 0),
+                CapKind::File(name) => match self.file(i, name) {
+                    Some(bytes) => copy_file(bytes, ut, cnode, slot),
+                    None => return Err(("file not in the bundle", 0)),
+                },
                 CapKind::Shared(n) => (0..n as u64)
                     .try_for_each(|p| cnode_copy(cnode, slot + p, self.shared[i] + p, ALL, 0)),
                 // Each spare block the kernel gave, made over whole as a
@@ -482,6 +483,30 @@ impl<'a> Manager<'a> {
     }
 
     /// The `k`th component with `start launch`.
+    /// Component `i`'s file `name`: a package's files are its own;
+    /// otherwise the system bundle's first, then the boot bundle's.
+    fn file(&self, i: usize, name: &str) -> Option<&'a [u8]> {
+        match self.origin[i] {
+            Some(k) => self.packages[k].and_then(|(b, _)| b.get(name)),
+            None => self.system.and_then(|b| b.get(name)).or_else(|| self.bundle.get(name)),
+        }
+    }
+
+    /// `[OP_ICON_PIXELS, k, from]`: pixels of the image file launcher
+    /// `k`'s icon names.
+    fn icon_pixels(&self, k: usize, from: usize) -> [u64; 4] {
+        let image = self
+            .launcher(k)
+            .and_then(|i| self.file(i, self.component(i).icon))
+            .and_then(|b| Image::parse(b).ok())
+            .filter(|im| (im.width, im.height) == (launch::ICON_SIDE, launch::ICON_SIDE));
+        match image.map(|im| launch::icon_words(&im, from)) {
+            None => [Reply::NotFound as u64, 0, 0, 0],
+            Some(None) => [Reply::Invalid as u64, 0, 0, 0],
+            Some(Some(w)) => [Reply::Ok as u64, w[0], w[1], w[2]],
+        }
+    }
+
     fn launcher(&self, k: usize) -> Option<usize> {
         self.manifest.iter().filter(|(_, c)| c.start == Start::Launch).nth(k).map(|(i, _)| i)
     }
@@ -935,7 +960,6 @@ impl<'a> Manager<'a> {
             shutdown(false);
         }
         self.open_disk(service);
-        let mut count = 0;
         for k in 0..package::COUNT {
             match disk_read(package::first(k), 1) {
                 Ok(h) if package::length(h[..ab::SECTOR].try_into().unwrap()).is_none() => continue,
@@ -945,40 +969,32 @@ impl<'a> Manager<'a> {
                     continue;
                 }
             }
-            if self.install(k).is_ok() {
-                count += 1;
-            }
+            // An upgrade cut short leaves two versions: the newer stays.
+            let _ = self.install(k, Mode::Boot);
         }
+        let count = self.installed().count_ones();
         say!("package store: {count} installed");
     }
 
-    /// Checks the package in store slot `k` and starts its components;
-    /// clears the slot if it refuses it. The number of components.
-    fn install(&mut self, k: usize) -> Result<usize, Reply> {
-        self.install_over(k, None)
-    }
-
-    /// [`Manager::install`], for an upgrade (`replaces`: the version
-    /// installed, and its components' names) only if the package is a
-    /// later version naming the same components.
-    fn install_over(&mut self, k: usize, replaces: Option<(u64, &[&str])>) -> Result<usize, Reply> {
+    /// Checks the package in store slot `k` and starts its components,
+    /// replacing an older version as `mode` allows; clears the slot if it
+    /// refuses it. The number of components and the slot replaced.
+    fn install(&mut self, k: usize, mode: Mode) -> Result<(usize, Option<usize>), Reply> {
         if k >= package::COUNT {
             return Err(Reply::Invalid);
         }
         if self.packages[k].is_some() {
             return Err(Reply::InUse);
         }
-        let admitted = self.admit(k).and_then(|(bundle, version, pkg)| match replaces {
-            Some((was, _)) if version <= was => Err(("not newer than the version installed", pkg_name(&pkg), Reply::Invalid)),
-            Some((_, names))
-                if pkg.len() != names.len() || pkg.iter().any(|(_, c)| !names.contains(&c.name)) =>
-            {
-                Err(("an upgrade must name the same components", pkg_name(&pkg), Reply::Invalid))
-            }
-            _ => Ok((bundle, version, pkg)),
-        });
-        match admitted {
-            Ok((bundle, version, pkg)) => {
+        match self.admit(k, mode) {
+            Ok((bundle, version, pkg, replaced)) => {
+                if let Some(j) = replaced {
+                    let old = self.packages[j].map_or(0, |(_, v)| v);
+                    say!("package in store slot {k} (version {version}) replaces slot {j}'s (version {old})");
+                    if self.uninstall(j) != Reply::Ok {
+                        say!("could not clear package store slot {j}");
+                    }
+                }
                 let from = self.next_component;
                 let mut names = [""; MAX_COMPONENTS];
                 let mut n = 0;
@@ -992,7 +1008,7 @@ impl<'a> Manager<'a> {
                 self.packages[k] = Some((bundle, version));
                 say!("installed package in store slot {k} (version {version}): {}", Names(&names[..n]));
                 self.wire(from);
-                Ok(n)
+                Ok((n, replaced))
             }
             Err((why, word, status)) => {
                 if word.is_empty() {
@@ -1009,9 +1025,15 @@ impl<'a> Manager<'a> {
     }
 
     /// Reads store slot `k`'s package into its pages and checks it: the
-    /// publisher's signature, then what it asks for.
+    /// publisher's signature, then what it asks for, then (as `mode`
+    /// allows) whether it replaces an installed package, which it must be
+    /// newer than. The package, its version, and the slot it replaces.
     #[allow(clippy::type_complexity)]
-    fn admit(&mut self, k: usize) -> Result<(Bundle<'a>, u64, Manifest<'a>), (&'static str, &'a str, Reply)> {
+    fn admit(
+        &mut self,
+        k: usize,
+        mode: Mode,
+    ) -> Result<(Bundle<'a>, u64, Manifest<'a>, Option<usize>), (&'static str, &'a str, Reply)> {
         let denied = |why| (why, "", Reply::Denied);
         let invalid = |why| (why, "", Reply::Invalid);
         let key = self.publisher_key().ok_or(denied("no publisher key to check it with"))?;
@@ -1028,8 +1050,31 @@ impl<'a> Manager<'a> {
         let bundle = Bundle::parse(signed.payload).map_err(|e| invalid(bundle_error(e)))?;
         let text = bundle.get("manifest").and_then(|m| core::str::from_utf8(m).ok()).ok_or(invalid("no manifest"))?;
         let pkg = Manifest::parse_unchecked(text).map_err(|e| (e.what, e.word, Reply::Invalid))?;
-        package::admit(&pkg, &self.manifest)
+        // The installed package whose components it names, if they are
+        // all one package's.
+        let mut replaced = None;
+        let mut one = true;
+        for (_, c) in pkg.iter() {
+            for (i, h) in self.manifest.iter() {
+                if h.name == c.name {
+                    match self.origin[i] {
+                        Some(j) if replaced.is_none_or(|r| r == j) => replaced = Some(j),
+                        _ => one = false,
+                    }
+                }
+            }
+        }
+        let replaced = replaced.filter(|_| one && mode != Mode::Install);
+        if mode == Mode::Upgrade && replaced.is_none() && one {
+            return Err(("no installed package for it to replace", "", Reply::NotFound));
+        }
+        package::admit_replacing(&pkg, &self.manifest, |i| replaced.is_some() && self.origin[i] == replaced)
             .map_err(|r| (r.why, r.word, if r.taken { Reply::InUse } else { Reply::Invalid }))?;
+        if let Some((_, old)) = replaced.and_then(|j| self.packages[j]) {
+            if signed.version <= old {
+                return Err(("no newer than the installed one", "", Reply::Denied));
+            }
+        }
         for (_, c) in pkg.iter() {
             if bundle.get(c.image).is_none() {
                 return Err(("its image is not in it", c.image, Reply::Invalid));
@@ -1038,7 +1083,7 @@ impl<'a> Manager<'a> {
         if self.next_component + pkg.len() > MAX_COMPONENTS {
             return Err(("no room for more components", "", Reply::InUse));
         }
-        Ok((bundle, signed.version, pkg))
+        Ok((bundle, signed.version, pkg, replaced))
     }
 
     /// `[OP_UNINSTALL, k]`: stops store slot `k`'s components, forgets
@@ -1074,41 +1119,6 @@ impl<'a> Manager<'a> {
         n
     }
 
-    /// `[OP_UPGRADE, new, old]`: see [`install::OP_UPGRADE`].
-    fn upgrade(&mut self, new: usize, old: usize) -> Result<usize, Reply> {
-        if new >= package::COUNT || old >= package::COUNT || new == old {
-            return Err(Reply::Invalid);
-        }
-        let Some((_, was)) = self.packages[old] else {
-            return Err(Reply::NotFound);
-        };
-        if self.packages[new].is_some() {
-            return Err(Reply::InUse);
-        }
-        // The old package's pages stay mapped (only its own slot's are
-        // refilled), so its names stay good while the new one is checked.
-        let mut names = [""; MAX_COMPONENTS];
-        let n = self.retire(old, &mut names);
-        match self.install_over(new, Some((was, &names[..n]))) {
-            Ok(count) => {
-                let version = self.packages[new].map_or(0, |(_, v)| v);
-                if write_sector(package::first(old), &[0; ab::SECTOR]).is_err() {
-                    // Both are on the disk: the next boot keeps one.
-                    say!("could not clear package store slot {old}");
-                }
-                say!("upgraded {} from version {was} (store slot {old}) to version {version} (store slot {new})", Names(&names[..n]));
-                Ok(count)
-            }
-            Err(e) => {
-                // The old one again, from its slot.
-                if self.install(old).is_err() {
-                    say!("could not install store slot {old}'s package again");
-                }
-                Err(e)
-            }
-        }
-    }
-
     /// `[OP_PACKAGE_SLOT]`.
     fn package_slot(&self) -> [u64; 4] {
         match (0..package::COUNT).find(|&k| self.packages[k].is_none()) {
@@ -1136,6 +1146,16 @@ impl<'a> Manager<'a> {
     }
 }
 
+/// How a package may be installed: beside the others only (`OP_INSTALL`),
+/// only in place of an older version (`OP_UPGRADE`), or either (from the
+/// store at boot).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Install,
+    Upgrade,
+    Boot,
+}
+
 /// The two manifests together, once the system's is loaded.
 static mut SYSTEM_MANIFEST: [u8; 16384] = [0; 16384];
 
@@ -1156,11 +1176,6 @@ fn disk_read(sector: u64, count: u64) -> Result<&'static [u8], Reply> {
 
 /// Component names, for the log.
 struct Names<'b, 'a>(&'b [&'a str]);
-
-/// A package's first component's name, for its refusals.
-fn pkg_name<'a>(pkg: &Manifest<'a>) -> &'a str {
-    pkg.iter().next().map_or("", |(_, c)| c.name)
-}
 
 impl core::fmt::Display for Names<'_, '_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1291,6 +1306,29 @@ fn device(name: &str) -> Option<(u64, u64)> {
 
 fn map_into(frame: u64, va: u64, flags: u64, vspace: u64) -> Result<(), u64> {
     sys(Syscall::FrameMapInto, frame, [va, flags, vspace, 0]).map(drop)
+}
+
+/// Copies `bytes` into pages retyped from `ut` (a `file` directive), placed
+/// in consecutive indexes of the CNode in slot `cnode` from `index`. Each
+/// page is written through the scratch mapping; the component's copy is
+/// the only capability left to it.
+fn copy_file(bytes: &[u8], ut: u64, cnode: u64, index: u64) -> Result<(), u64> {
+    for (p, chunk) in bytes.chunks(PAGE as usize).enumerate() {
+        retype(ut, ObjectType::Frame, 0, FILE_SCRATCH)?;
+        let r = sys(Syscall::FrameMap, FILE_SCRATCH, [SCRATCH_VA, 1, 0, 0])
+            .map(|_| {
+                // SAFETY: the page was just mapped at SCRATCH_VA, writable,
+                // and a chunk is at most a page.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(chunk.as_ptr(), SCRATCH_VA as *mut u8, chunk.len())
+                }
+            })
+            .and_then(|_| sys(Syscall::FrameUnmap, FILE_SCRATCH, [0; 4]))
+            .and_then(|_| cnode_copy(cnode, index + p as u64, FILE_SCRATCH, ALL, 0));
+        let _ = syscall(Syscall::CapDelete, FILE_SCRATCH, [0; 4]);
+        r?;
+    }
+    Ok(())
 }
 
 /// Loads a static position-independent executable into the address space
@@ -1466,6 +1504,7 @@ fn fault_name(kind: u64) -> &'static str {
         Some(FaultKind::GeneralProtection) => "general protection fault",
         Some(FaultKind::InvalidOpcode) => "invalid instruction",
         Some(FaultKind::DivideError) => "divide error",
+        Some(FaultKind::ForeignSyscall) => "foreign system call",
         None => "unknown fault",
     }
 }
@@ -1669,6 +1708,12 @@ pub extern "C" fn _start(arg: u64) -> ! {
                 Some([m.suspend(msg.msg[1]) as u64, 0, 0, 0])
             }
             BADGE_REPORT
+                if i < MAX_COMPONENTS && m.component(i).update_control && msg.msg[0] == update::OP_RESTART =>
+            {
+                say!("{} asked to restart the machine", m.component(i).name);
+                reboot()
+            }
+            BADGE_REPORT
                 if i < MAX_COMPONENTS
                     && m.component(i).update_control
                     && (update::OP_BOOT_INFO..=update::OP_UPDATE_READY).contains(&msg.msg[0]) =>
@@ -1689,23 +1734,31 @@ pub extern "C" fn _start(arg: u64) -> ! {
                 Some(match msg.msg[0] {
                     install::OP_PACKAGES => [Reply::Ok as u64, m.installed(), 0, 0],
                     install::OP_PACKAGE_SLOT => m.package_slot(),
-                    install::OP_INSTALL => match m.install(msg.msg[1] as usize) {
-                        Ok(n) => [Reply::Ok as u64, n as u64, 0, 0],
-                        Err(e) => [e as u64, 0, 0, 0],
-                    },
-                    install::OP_UPGRADE => match m.upgrade(msg.msg[1] as usize, msg.msg[2] as usize) {
-                        Ok(n) => [Reply::Ok as u64, n as u64, 0, 0],
-                        Err(e) => [e as u64, 0, 0, 0],
-                    },
+                    install::OP_INSTALL | install::OP_UPGRADE => {
+                        let mode = if msg.msg[0] == install::OP_INSTALL { Mode::Install } else { Mode::Upgrade };
+                        match m.install(msg.msg[1] as usize, mode) {
+                            Ok((n, j)) => [Reply::Ok as u64, n as u64, j.map_or(u64::MAX, |j| j as u64), 0],
+                            Err(e) => [e as u64, 0, 0, 0],
+                        }
+                    }
                     _ => [m.uninstall(msg.msg[1] as usize) as u64, 0, 0, 0],
                 })
             }
             BADGE_REPORT
                 if i < MAX_COMPONENTS
                     && m.component(i).launch_control
-                    && (launch::OP_LAUNCHERS..=launch::OP_ICON).contains(&msg.msg[0]) =>
+                    && ((launch::OP_LAUNCHERS..=launch::OP_ICON_PIXELS).contains(&msg.msg[0])
+                        || msg.msg[0] == launch::OP_LAUNCHER_OF) =>
             {
-                Some(if msg.msg[0] != launch::OP_LAUNCH {
+                Some(if msg.msg[0] == launch::OP_LAUNCHER_OF {
+                    let i = (msg.msg[1] as usize).wrapping_sub(1);
+                    match (0..MAX_COMPONENTS).find(|&k| m.launcher(k) == Some(i)) {
+                        Some(k) => [Reply::Ok as u64, k as u64, 0, 0],
+                        None => [Reply::NotFound as u64, 0, 0, 0],
+                    }
+                } else if msg.msg[0] == launch::OP_ICON_PIXELS {
+                    m.icon_pixels(msg.msg[1] as usize, msg.msg[2] as usize)
+                } else if msg.msg[0] != launch::OP_LAUNCH {
                     match m.launcher(msg.msg[1] as usize) {
                         Some(t) => {
                             let c = m.component(t);

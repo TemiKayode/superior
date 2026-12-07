@@ -150,8 +150,9 @@ pub enum Syscall {
     /// Writes `r8` to I/O port `rsi` (in the range of the I/O-port
     /// capability in `rdi`, Write right), `rdx` bytes wide (1, 2 or 4).
     IoPortOut = 29,
-    /// Timer ticks since boot ([`TICK_HZ`] a second), in message word 0.
-    /// Supervisors use it to count restarts per unit of time.
+    /// Timer ticks since boot ([`TICK_HZ`] a second), in message word 0,
+    /// and how many CPUs are online in word 1. Supervisors use the ticks to
+    /// count restarts per unit of time.
     Ticks = 33,
     /// The message a device writes to raise the MSI vector in IRQ
     /// capability `rdi`: the address in message word 0, the data in word 1.
@@ -289,7 +290,12 @@ pub enum Syscall {
     /// boot log only until user space started. It needs no capability:
     /// the log is the kernel's debug output, already on COM1 and the
     /// screen.
-    KernelLog = 53,
+    KernelLog = 54,
+    /// A foreign-ABI thread's registers, for the personality server that
+    /// is its fault handler: `rdi` = the thread (Write right), `rsi` = one
+    /// of the `REGS_*` operations, `rdx` = its value. Meaningful while the
+    /// thread waits on its handler.
+    ThreadRegisters = 53,
     /// Maps the frame in slot `rdi` at page-aligned `rsi` in the address
     /// space in slot `r8` (Write right). `rdx` = [`MAP_WRITE`] and/or
     /// [`MAP_EXEC`], never both. Needs the frame's Map right, plus Write
@@ -367,7 +373,8 @@ impl Syscall {
             50 => Syscall::Random,
             51 => Syscall::Time,
             52 => Syscall::IntxLine,
-            53 => Syscall::KernelLog,
+            53 => Syscall::ThreadRegisters,
+            54 => Syscall::KernelLog,
             42 => Syscall::IoFaults,
             0x100 => Syscall::DebugPutStr,
             0x101 => Syscall::DebugSelftestDone,
@@ -426,6 +433,12 @@ pub enum FaultKind {
     GeneralProtection = 2,
     InvalidOpcode = 3,
     DivideError = 4,
+    /// A system call from a thread running a foreign ABI (see
+    /// [`Syscall::ThreadRegisters`]): `msg[1]` = its number (`rax` on
+    /// x86-64, `x8` on AArch64), `msg[2]` = the address after the
+    /// instruction. The handler reads the arguments with `ThreadRegisters`
+    /// and answers [`FaultReply::ResumeAt`] that address with the result.
+    ForeignSyscall = 5,
 }
 
 impl FaultKind {
@@ -435,6 +448,7 @@ impl FaultKind {
             2 => FaultKind::GeneralProtection,
             3 => FaultKind::InvalidOpcode,
             4 => FaultKind::DivideError,
+            5 => FaultKind::ForeignSyscall,
             _ => return None,
         })
     }
@@ -482,6 +496,61 @@ pub const VSPACE_MAX_BITS: u64 = 20;
 /// it is the 16 whose configuration space QEMU `virt`'s ECAM window
 /// holds below 4 GiB.
 pub const PCI_BUSES: u64 = if cfg!(target_arch = "aarch64") { 16 } else { 256 };
+
+/// [`Syscall::ThreadRegisters`] operations.
+/// The system call it made, Linux's way: number and arguments 0 to 2, in
+/// message words 0 to 3 (`rax`, `rdi`, `rsi`, `rdx`; `x8`, `x0`-`x2`).
+pub const REGS_SYSCALL: u64 = 0;
+/// Arguments 3 to 5 and the stack pointer (`r10`, `r8`, `r9`, `rsp`;
+/// `x3`-`x5`, `sp`).
+pub const REGS_SYSCALL_MORE: u64 = 1;
+/// Sets its thread-pointer register to `rdx` (the FS base on x86-64,
+/// `TPIDR_EL0` on AArch64): a user address, or 0.
+pub const REGS_SET_TLS: u64 = 2;
+/// Its thread pointer, in message word 0.
+pub const REGS_TLS: u64 = 3;
+/// `rdx` = 1: its system calls go to its fault handler as
+/// [`FaultKind::ForeignSyscall`] (and its registers are restored exactly
+/// on return, but for the result); 0: they are Superior's again.
+pub const REGS_FOREIGN: u64 = 4;
+/// `fork`'s child: every register, the thread pointer and the FPU state of
+/// the thread in slot `rdx` (Write right), but 0 in the result register
+/// (`rax`, `x0`). The thread must be configured and not yet started; it
+/// starts where the other will resume.
+pub const REGS_FORK_FROM: u64 = 5;
+/// Four of the thread's registers from index `rdx`, in Linux's
+/// `sigcontext` order (x86-64: `r8`-`r15`, `rdi`, `rsi`, `rbp`, `rbx`,
+/// `rdx`, `rax`, `rcx`, `rsp`, `rip`, `eflags`; AArch64: `x0`-`x30`, `sp`,
+/// `pc`, `pstate`); past the last, 0. For a signal handler's frame.
+pub const REGS_GET: u64 = 6;
+/// Sets registers `rdx` and `rdx + 1` (in [`REGS_GET`]'s order) to `r8`
+/// and `r9`, of a thread stopped in a fault (waiting for its handler) or
+/// not started. The program counter and stack pointer must lie in user
+/// space; of the flags only the arithmetic ones (and on x86-64 the
+/// direction flag) are taken. An index past the last is ignored.
+pub const REGS_SET: u64 = 7;
+/// How many registers [`REGS_GET`] numbers.
+pub const REGS_COUNT: u64 = if cfg!(target_arch = "x86_64") { 18 } else { 34 };
+/// Four words of the thread's floating-point and SIMD state from word
+/// `rdx`, as Linux's signal frame has it (x86-64: the 832-byte `xsave`
+/// area, the `fxsave` area, header and AVX upper halves, which are 0 where
+/// the CPU has no AVX; AArch64: `fpsimd_context`'s body, `fpsr` and `fpcr` in word 0's
+/// low and high halves, then `v0`-`v31`); past the last, 0. For a signal
+/// handler's frame.
+pub const REGS_FP_GET: u64 = 8;
+/// Sets words `rdx` and `rdx + 1` (in [`REGS_FP_GET`]'s order) to `r8`
+/// and `r9`, of a thread as [`REGS_SET`] allows. On x86-64 MXCSR bits the
+/// CPU does not have are dropped (and its mask word is kept), and of the
+/// `xsave` header only `XSTATE_BV`'s x87, SSE and AVX bits are taken (with
+/// AVX); on AArch64
+/// `fpsr` and `fpcr` are 32 bits. An index past the last is ignored.
+pub const REGS_FP_SET: u64 = 9;
+/// How many words [`REGS_FP_GET`] numbers.
+pub const REGS_FP_WORDS: u64 = if cfg!(target_arch = "x86_64") { 104 } else { 65 };
+/// A memory barrier on every CPU running in the thread's address space:
+/// returns once each has passed one (Linux's `membarrier`). The thread
+/// may be running; it is only how the address space is named.
+pub const REGS_BARRIER: u64 = 10;
 
 /// [`Syscall::FrameMapInto`] flags.
 pub const MAP_WRITE: u64 = 1;
@@ -565,6 +634,12 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn syscall_numbers_keep_thread_registers_and_kernel_log_distinct() {
+        assert_eq!(Syscall::from_u64(53), Some(Syscall::ThreadRegisters));
+        assert_eq!(Syscall::from_u64(54), Some(Syscall::KernelLog));
+    }
 
     #[test]
     fn cap_transfer_round_trips() {
