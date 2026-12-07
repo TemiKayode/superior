@@ -739,6 +739,11 @@ pub fn ps2_caps() -> Option<[Capability; 2]> {
     None
 }
 
+/// No PS/2 keyboard line on Arm machines.
+pub fn ps2_irq_cap() -> Option<Capability> {
+    None
+}
+
 /// No boot framebuffer is handed out on AArch64 (yet).
 pub fn framebuffer_cap() -> Option<Capability> {
     None

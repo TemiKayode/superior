@@ -18,6 +18,8 @@
 //! | 5 | I/O port 0xf4, QEMU's exit device (emulated on AArch64) |
 //! | 10, 11 | (`console.manifest`) the PS/2 controller's data and status ports |
 //! | 12 | (`console.manifest`) the boot framebuffer, as device memory |
+//! | 14 | (`console.manifest`) the PS/2 keyboard's interrupt line |
+//! | 15 | (`console.manifest`) the Component Manager's control endpoint (`suspend`) |
 //!
 //! Given the PS/2 controller and the framebuffer, the shell is also a
 //! console on the machine's own screen and keyboard ([`screen`], [`ps2`]),
@@ -57,6 +59,10 @@ const PS2_DATA: u64 = 10;
 const PS2_STATUS: u64 = 11;
 const FB_MEMORY: u64 = 12;
 const FB_FRAME: u64 = 13;
+const PS2_IRQ: u64 = 14;
+/// (`console.manifest`) the Component Manager's control endpoint, through
+/// which a `power-control` component asks for a suspend.
+const CONTROL: u64 = 15;
 /// The echo thread's endpoint, in its own CSpace.
 const ECHO_SLOT: u64 = 0;
 
@@ -67,7 +73,7 @@ const RIGHT_WRITE: u64 = 1 << 1;
 const PROMPT: &str = "superior> ";
 
 /// What Tab completes and what a typo is matched against.
-const COMMANDS: &[&str] = &["help", "about", "echo", "sleep", "ipc", "clear", "log", "reboot", "shutdown"];
+const COMMANDS: &[&str] = &["help", "about", "echo", "sleep", "ipc", "clear", "log", "suspend", "reboot", "shutdown"];
 
 // ---- the serial driver -------------------------------------------------
 
@@ -268,6 +274,9 @@ impl Write for Screen {
 macro_rules! outln {
     ($($arg:tt)*) => {{ let _ = writeln!(Console, $($arg)*); }};
 }
+macro_rules! out {
+    ($($arg:tt)*) => {{ let _ = write!(Console, $($arg)*); }};
+}
 /// To the serial console only.
 macro_rules! sout {
     ($($arg:tt)*) => {{ let _ = write!(Serial, $($arg)*); }};
@@ -353,8 +362,24 @@ fn get_key() -> Key {
             uart::clear_interrupt();
             syscall(Syscall::IrqAck, UART_IRQ, [0; 4]);
         }
+        if let Some(k) = devices().keyboard.as_ref() {
+            k.ack();
+        }
         if ticking {
             status::tick();
+        }
+    }
+}
+
+/// Waits for a character, for the log pager's single-key prompt.
+fn get_byte() -> u8 {
+    loop {
+        match get_key() {
+            Key::Char(b) => return b,
+            Key::Enter => return b'\n',
+            Key::Backspace => return 0x08,
+            Key::Cancel => return 0x03,
+            _ => {}
         }
     }
 }
@@ -591,7 +616,8 @@ const HELP: &[(&str, &str)] = &[
     ("sleep <ticks>   sleep on the timer notification (100 ticks a second)", "wait, in ticks of 10 ms"),
     ("ipc [rounds]    time call/reply round trips to a thread this shell starts", "time IPC round trips"),
     ("clear           clear the screen (Control-L)", "clear the screen (Ctrl-L)"),
-    ("log             the kernel's boot log, as the screen showed it", "the kernel's boot log"),
+    ("log [text]      the kernel's boot log (only lines with <text>)", "the kernel's boot log"),
+    ("suspend [secs]  sleep the machine (to RAM where it can), 10 s by default", "suspend the machine"),
     ("shutdown        power off (exits QEMU)", "power off"),
     ("reboot          restart the machine (through the keyboard controller)", "restart the machine"),
 ];
@@ -641,28 +667,6 @@ fn unknown(word: &str) {
             scr!(Ink::Error, "no command '{word}'.");
             scr!(Ink::Muted, " type 'help' to see them all.\n");
         }
-    }
-}
-
-fn clear() {
-    sout!("\x1b[2J\x1b[H");
-    screen::clear();
-}
-
-/// The kernel's boot log, as it was on the screen when the shell started.
-fn log() {
-    let mut any = false;
-    screen::style(Ink::Muted, PROMPT_COL);
-    for line in screen::log_lines() {
-        any = true;
-        serial_bytes(line);
-        serial_bytes(b"\n");
-        screen::write(line);
-        screen::write(b"\n");
-    }
-    screen::style(Ink::Text, OUTPUT_COL);
-    if !any {
-        outln!("no boot log on the screen to show (the serial port has it)");
     }
 }
 
@@ -831,6 +835,127 @@ fn ipc(arg: &str, started: &mut bool) {
     );
 }
 
+/// Asks the Component Manager to suspend the machine for `arg` seconds
+/// (10 by default): to RAM (ACPI S3) where the firmware allows, else to
+/// idle. The kernel's own log says which, and how it woke (`log power`).
+fn suspend(arg: &str) {
+    let secs = match arg.trim() {
+        "" => 10,
+        a => match a.parse::<u64>() {
+            Ok(n) if (1..=3600).contains(&n) => n,
+            _ => {
+                outln!("usage: suspend [seconds, 1 to 3600]");
+                return;
+            }
+        },
+    };
+    outln!("suspending for up to {secs} s (the power button or a key may wake it sooner)");
+    let r = syscall(Syscall::Call, CONTROL, [superior_objects::interfaces::power::OP_SUSPEND, secs * 100, 0, 0]);
+    // A suspend to RAM resets the PS/2 controller (its configuration, the
+    // keyboard's interrupt with it): set it up again.
+    if devices().keyboard.is_some() {
+        devices().keyboard = ps2::Keyboard::new(PS2_DATA, PS2_STATUS, PS2_IRQ, UART_NTFN);
+    }
+    match (r.status, r.msg[0]) {
+        (0, 0) => outln!("resumed (see 'log power')"),
+        (0, s) => outln!("the Component Manager refused: status {s}"),
+        (e, _) => outln!("no suspend here (error {e}): boot the console image"),
+    }
+}
+
+/// Clears the screen, and a serial terminal (ANSI: erase all, cursor home).
+fn clear() {
+    if devices().uart {
+        for &b in b"\x1b[2J\x1b[H" {
+            uart::write(b);
+        }
+    }
+    screen::clear();
+}
+
+/// The kernel's log as read back, kept here (static, not on the shell's
+/// small stack): as much as the kernel keeps.
+const LOG_MAX: usize = 32 * 1024;
+static mut LOG: [u8; LOG_MAX] = [0; LOG_MAX];
+const MORE: &str = "-- more: any key, q to stop --";
+
+/// Prints the kernel's log (`KernelLog`), or only its lines that contain
+/// `filter`. The screen showed the boot log only until user space took
+/// it; this shows it again. With the screen as the only console, a
+/// screenful at a time.
+fn log(filter: &str) {
+    let first = syscall(Syscall::KernelLog, 0, [0; 4]);
+    if first.status != 0 {
+        outln!("the kernel does not keep its log here (error {})", first.status);
+        return;
+    }
+    // SAFETY: the shell's main thread is the only one touching it, and
+    // only here.
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(LOG) };
+    let total = (first.msg[0] as usize).min(LOG_MAX);
+    let mut at = 0;
+    while at < total {
+        let r = syscall(Syscall::KernelLog, at as u64, [0; 4]);
+        if r.status != 0 {
+            break;
+        }
+        for (i, b) in r.msg[1..4].iter().flat_map(|w| w.to_le_bytes()).enumerate() {
+            if at + i < total {
+                buf[at + i] = b;
+            }
+        }
+        at += 24;
+    }
+    let text = &buf[..at.min(total)];
+    let text = text.strip_suffix(b"\n").unwrap_or(text);
+    let filter = filter.trim().as_bytes();
+    // A page is the screen less a row for the "more" line.
+    let page = match screen::cells() {
+        Some((columns, rows)) if !devices().uart => Some((columns, rows.saturating_sub(1).max(1))),
+        _ => None,
+    };
+    let mut used = 0;
+    let mut shown = 0;
+    for line in text.split(|&b| b == b'\n') {
+        if !filter.is_empty() && !line.windows(filter.len()).any(|w| w == filter) {
+            continue;
+        }
+        if let Some((columns, rows)) = page {
+            let height = line.len().div_ceil(columns).max(1);
+            if used > 0 && used + height > rows {
+                if !more() {
+                    return;
+                }
+                used = 0;
+            }
+            used += height;
+        }
+        for &b in line {
+            put_byte(match b {
+                0x20..=0x7e => b,
+                b'\t' => b' ',
+                b'\r' => continue,
+                _ => b'?',
+            });
+        }
+        out!("\n");
+        shown += 1;
+    }
+    if shown == 0 {
+        outln!("no lines with {:?}", core::str::from_utf8(filter).unwrap_or(""));
+    }
+}
+
+/// Asks to go on; false if the answer is q. The question is rubbed out.
+fn more() -> bool {
+    out!("{MORE}");
+    let b = get_byte();
+    for _ in 0..MORE.len() {
+        out!("\x08 \x08");
+    }
+    !matches!(b, b'q' | b'Q')
+}
+
 fn shutdown() -> ! {
     outln!("powering off");
     syscall(Syscall::IoPortOut, EXIT_PORT, [0xf4, 4, 0x10, 0]);
@@ -848,7 +973,7 @@ pub extern "C" fn _start(_: u64) -> ! {
     let bound = syscall(Syscall::IrqSetNotification, UART_IRQ, [UART_NTFN, 0, 0, 0]);
     devices().uart = uart::present();
     let screen = screen::init(FB_MEMORY, FB_FRAME);
-    devices().keyboard = ps2::Keyboard::new(PS2_DATA, PS2_STATUS);
+    devices().keyboard = ps2::Keyboard::new(PS2_DATA, PS2_STATUS, PS2_IRQ, UART_NTFN);
     sout!("\nSuperior shell. Type 'help' for commands.\n");
     if devices().uart && (mapped != 0 || bound.status != 0) {
         sout!(
@@ -857,7 +982,11 @@ pub extern "C" fn _start(_: u64) -> ! {
         );
     }
     if let Some((w, h)) = screen {
-        let keyboard = if devices().keyboard.is_some() { "the PS/2 keyboard" } else { "no keyboard" };
+        let keyboard = match devices().keyboard.as_ref() {
+            Some(k) if k.interrupts() => "the PS/2 keyboard on IRQ 1",
+            Some(_) => "the PS/2 keyboard",
+            None => "no keyboard",
+        };
         let serial = if devices().uart { "and COM1" } else { "no serial port" };
         sout!("Console on the screen ({w}x{h}), {keyboard}, {serial}.\n");
         status::init();
@@ -887,8 +1016,9 @@ pub extern "C" fn _start(_: u64) -> ! {
             "echo" => outln!("{arg}"),
             "sleep" => sleep(arg),
             "ipc" => ipc(arg, &mut echo_started),
+            "log" => log(arg),
             "clear" => clear(),
-            "log" => log(),
+            "suspend" => suspend(arg),
             "shutdown" | "exit" => shutdown(),
             "reboot" => reboot(),
             other => unknown(other),

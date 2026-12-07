@@ -803,6 +803,10 @@ pub fn handle_syscall(frame: &mut UserFrame) -> Exit {
             None => Err(Error::IllegalOperation.code()),
         },
         Some(Syscall::IntxLine) => intx_line(k, cur, &a),
+        Some(Syscall::KernelLog) => {
+            k.ipc.set_msg_of(cur, crate::klog::read(a.a0));
+            Ok(())
+        }
         Some(Syscall::ThreadRegisters) => thread_registers(k, cur, &a),
         Some(Syscall::ThreadSetTimeoutHandler) => thread_set_timeout_handler(k, cur, &a),
         Some(Syscall::SchedContextBind) => sched_context_bind(k, cur, &a),

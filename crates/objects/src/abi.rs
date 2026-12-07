@@ -293,6 +293,14 @@ pub enum Syscall {
     /// needs no capability: the wiring is no secret, and the lines
     /// themselves are capabilities.
     IntxLine = 52,
+    /// Reads the kernel's own log, as kept in memory from the first line
+    /// printed (its first 32 KiB): message word 0 is how many bytes are
+    /// kept, words 1 to 3 the 24 bytes from offset `rdi` (zeros past the
+    /// end). For a machine with no serial port, whose screen showed the
+    /// boot log only until user space started. It needs no capability:
+    /// the log is the kernel's debug output, already on COM1 and the
+    /// screen.
+    KernelLog = 58,
     /// A foreign-ABI thread's registers, for the personality server that
     /// is its fault handler: `rdi` = the thread (Write right), `rsi` = one
     /// of the `REGS_*` operations, `rdx` = its value. Meaningful while the
@@ -403,6 +411,7 @@ impl Syscall {
             55 => Syscall::SchedContextBind,
             56 => Syscall::SchedControlConfigure,
             57 => Syscall::ThreadSetAffinity,
+            58 => Syscall::KernelLog,
             42 => Syscall::IoFaults,
             0x100 => Syscall::DebugPutStr,
             0x101 => Syscall::DebugSelftestDone,
@@ -679,6 +688,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn syscall_numbers_keep_thread_registers_and_kernel_log_distinct() {
+        assert_eq!(Syscall::from_u64(53), Some(Syscall::ThreadRegisters));
+        assert_eq!(Syscall::from_u64(58), Some(Syscall::KernelLog));
+    }
+
+    #[test]
     fn cap_transfer_round_trips() {
         for t in [
             CapTransfer::NONE,
@@ -776,11 +791,14 @@ pub mod root {
     /// [`Syscall::UntypedInfo`] on it also says its geometry (see
     /// [`framebuffer`](super::framebuffer)). Empty on AArch64.
     pub const FRAMEBUFFER: u64 = PS2 + PS2_COUNT;
+    /// The PS/2 controller's keyboard interrupt line (ISA IRQ 1), for its
+    /// driver to bind to a notification. Empty on AArch64.
+    pub const PS2_IRQ: u64 = FRAMEBUFFER + 1;
     /// The rest of RAM, all the kernel does not keep for itself: up to
     /// [`SPARE_COUNT`] untyped blocks in consecutive slots, from the first
     /// (the rest empty). The Component Manager gives them to the Memory
     /// Server (`untyped spare` in the manifest).
-    pub const SPARE: u64 = FRAMEBUFFER + 1;
+    pub const SPARE: u64 = PS2_IRQ + 1;
     pub const SPARE_COUNT: u64 = 32;
     /// The sched-control capability: the right to give scheduling
     /// contexts budgets ([`Syscall::SchedControlConfigure`]).

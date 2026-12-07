@@ -384,7 +384,7 @@ impl<'a> Manager<'a> {
                         // A machine without an IOMMU (or a PS/2 controller,
                         // or a boot framebuffer) has none to give: the slot
                         // stays empty, and the component copes.
-                        if matches!(d, "iommu" | "intx" | "ps2" | "framebuffer") { Ok(()) } else { r }
+                        if matches!(d, "iommu" | "intx" | "ps2" | "ps2-irq" | "framebuffer") { Ok(()) } else { r }
                     }
                     None => return Err(("unknown device", 0)),
                 },
@@ -1209,6 +1209,18 @@ impl<'a> Manager<'a> {
             return Reply::NotFound;
         }
         let mut names = [""; MAX_COMPONENTS];
+        let n = self.retire(k, &mut names);
+        if write_sector(package::first(k), &[0; ab::SECTOR]).is_err() {
+            return Reply::DeviceError;
+        }
+        say!("uninstalled package in store slot {k}: {}", Names(&names[..n]));
+        Reply::Ok
+    }
+
+    /// Stops store slot `k`'s components and forgets them and the package
+    /// (its slot on the disk is left as it is). Their names go in `names`;
+    /// returns how many.
+    fn retire(&mut self, k: usize, names: &mut [&'a str; MAX_COMPONENTS]) -> usize {
         let mut n = 0;
         for i in 0..MAX_COMPONENTS {
             if self.origin[i] == Some(k) {
@@ -1220,11 +1232,7 @@ impl<'a> Manager<'a> {
             }
         }
         self.packages[k] = None;
-        if write_sector(package::first(k), &[0; ab::SECTOR]).is_err() {
-            return Reply::DeviceError;
-        }
-        say!("uninstalled package in store slot {k}: {}", Names(&names[..n]));
-        Reply::Ok
+        n
     }
 
     /// `[OP_PACKAGE_SLOT]`.
@@ -1391,7 +1399,7 @@ fn ticks() -> u64 {
 /// `intx` the legacy PCI interrupt lines likewise (absent where the
 /// kernel does not know the machine's routing: those slots stay empty);
 /// `ps2` the controller's two ports; the rest are one capability each
-/// (`iommu`, `ps2` and `framebuffer` may be absent). Returns
+/// (`iommu`, `ps2`, `ps2-irq` and `framebuffer` may be absent). Returns
 /// (first slot, count).
 fn device(name: &str) -> Option<(u64, u64)> {
     Some(match name {
@@ -1407,6 +1415,7 @@ fn device(name: &str) -> Option<(u64, u64)> {
         "pci-io" => (root::PCI_IO, 1),
         "ps2" => (root::PS2, root::PS2_COUNT),
         "framebuffer" => (root::FRAMEBUFFER, 1),
+        "ps2-irq" => (root::PS2_IRQ, 1),
         _ => return None,
     })
 }
@@ -1842,7 +1851,7 @@ pub extern "C" fn _start(arg: u64) -> ! {
                 if i < MAX_COMPONENTS
                     && m.component(i).install_control
                     && ((install::OP_PACKAGES..=install::OP_UNINSTALL).contains(&msg.msg[0])
-                        || msg.msg[0] == install::OP_UPGRADE) =>
+                    || msg.msg[0] == install::OP_UPGRADE) =>
             {
                 Some(match msg.msg[0] {
                     install::OP_PACKAGES => [Reply::Ok as u64, m.installed(), 0, 0],

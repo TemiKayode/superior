@@ -8805,10 +8805,11 @@ fn uefi_test(arch: Arch) -> Result<(), String> {
         return uefi_test_aarch64();
     }
     let mut img = uefi_image(Arch::X86_64, "shell")?;
-    // Four CPUs of six possible, over two sockets of three cores: APIC IDs
-    // 0, 1, 2 and 4, with a gap at 3 as on real machines. The kernel must
-    // start the four ACPI's MADT lists enabled, not stop at the gap.
-    img.smp = Some("4,sockets=2,cores=3,threads=1,maxcpus=6");
+    // Eight CPUs of ten possible, over two sockets of five cores: APIC IDs
+    // 0 to 4, then 8 to 10 (each socket's cores take three bits), with a
+    // gap as on real machines. The kernel must start all eight the MADT
+    // lists enabled, more than four, and not stop at the gap.
+    img.smp = Some("8,sockets=2,cores=5,threads=1,maxcpus=10");
     // An xHCI controller the firmware sets up: the kernel finds it and
     // looks for a Debug Capability.
     img.xhci = true;
@@ -8821,10 +8822,10 @@ fn uefi_test(arch: Arch) -> Result<(), String> {
             "BdsDxe: starting Boot0001 \"UEFI QEMU HARDDISK",
             "UEFI bootloader started",
             "Superior microkernel",
-            "[ok] ACPI: 4 of 6 CPUs listed taken, APIC IDs [0, 1, 2, 4]",
+            "[ok] ACPI: 8 of 10 CPUs listed taken (2 not enabled), APIC IDs [0, 1, 2, 3, 4, 8, 9, 10]",
             "[ok] ACPI: no DMAR (no VT-d)",
             &no_dbc("COM1"),
-            "[ok] 4 CPUs online",
+            "[ok] 8 CPUs online",
             "superior> ",
         ],
     )?;
@@ -9066,6 +9067,8 @@ fn console_shell_test() -> Result<(), String> {
         ("echo ac\x1b[D\x1b[Db", "\nbac"),
         // Up recalls the last line.
         ("\x1b[A", "\nbac"),
+        // The kernel log remains available from the shell.
+        ("log gdt", "[ok] gdt + tss loaded"),
     ];
     let out = drive_shell_at(&img, &["-qmp", &qmp_arg], &script, &|| {
         qmp_type("echo Hi PS/2!\n")?;
@@ -9088,7 +9091,7 @@ fn console_shell_test() -> Result<(), String> {
     check_log(
         "screen console test",
         &out,
-        &["Console on the screen", "the PS/2 keyboard", "echo Hi PS/2!", "\nHi PS/2!", "reboot"],
+        &["Console on the screen", "the PS/2 keyboard on IRQ 1", "echo Hi PS/2!", "\nHi PS/2!", "reboot"],
     )?;
     println!("== screen console test passed: {}", checked.borrow());
     Ok(())

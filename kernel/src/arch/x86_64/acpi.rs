@@ -303,12 +303,30 @@ impl core::fmt::Display for At {
     }
 }
 
+/// Why CPUs the MADT lists were not taken, written " (n not enabled,
+/// m past the limit of MAX_CPUS)"; nothing if all were.
+struct Untaken(usize, usize);
+
+impl core::fmt::Display for Untaken {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        match (self.0, self.1) {
+            (0, 0) => Ok(()),
+            (a, 0) => write!(f, " ({a} not enabled)"),
+            (0, o) => write!(f, " ({o} past the limit of {MAX_CPUS})"),
+            (a, o) => write!(f, " ({a} not enabled, {o} past the limit of {MAX_CPUS})"),
+        }
+    }
+}
+
 fn madt(rsdp: u64) {
     let Some((t, len)) = find(rsdp, b"APIC") else {
         kprintln!("[ok] ACPI: no MADT (CPUs are looked for by APIC ID)");
         return;
     };
     let (mut listed, mut kept, mut ioapics, mut first_ioapic, mut overrides) = (0, 0, 0, 0, 0);
+    // Entries for CPUs that are not there (firmware often lists the most
+    // the board could have), and enabled ones past `MAX_CPUS`.
+    let (mut absent, mut over) = (0, 0);
     // 8 bytes after the header: the local APICs' address and flags.
     for (e, kind, n) in structures(t, len, 8, false) {
         let cpu = match (kind, n) {
@@ -345,9 +363,13 @@ fn madt(rsdp: u64) {
             listed += 1;
             // Enabled (bit 0); one that is only "online capable" is not
             // there yet.
-            if flags & 1 != 0 && kept < MAX_CPUS {
+            if flags & 1 == 0 {
+                absent += 1;
+            } else if kept < MAX_CPUS {
                 CPU_APIC[kept].store(apic, Ordering::Relaxed);
                 kept += 1;
+            } else {
+                over += 1;
             }
         }
     }
@@ -358,7 +380,8 @@ fn madt(rsdp: u64) {
         *id = CPU_APIC[i].load(Ordering::Relaxed);
     }
     kprintln!(
-        "[ok] ACPI: {kept} of {listed} CPUs listed taken, APIC IDs {:?}; {ioapics} I/O APIC{}{}; {overrides} ISA IRQ override{}",
+        "[ok] ACPI: {kept} of {listed} CPUs listed taken{}, APIC IDs {:?}; {ioapics} I/O APIC{}{}; {overrides} ISA IRQ override{}",
+        Untaken(absent, over),
         &ids[..kept],
         if ioapics == 1 { "" } else { "s" },
         At(first_ioapic),
@@ -658,7 +681,10 @@ fn dsdt(rsdp: u64) {
                 slot0(3)
             );
         }
-        None => kprintln!("[ok] ACPI: no _PRT the kernel can read in the DSDT ({len} bytes): legacy PCI interrupt routing unknown"),
+        None => {
+            kprintln!("[ok] ACPI: no _PRT the kernel can read in the DSDT ({len} bytes): legacy PCI interrupt routing unknown");
+            aml::explain(bytes, &mut |why| kprintln!("     ACPI _PRT: {why}"));
+        }
     }
 }
 

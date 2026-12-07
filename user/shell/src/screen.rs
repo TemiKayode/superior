@@ -135,6 +135,12 @@ pub fn init(memory: u64, frame: u64) -> Option<(u64, u64)> {
     Some((g.width, g.height))
 }
 
+/// The console's size in characters (columns, rows), if there is a
+/// screen.
+pub fn cells() -> Option<(usize, usize)> {
+    screen().map(|(_, t)| (t.columns(), t.rows()))
+}
+
 /// Reads the kernel's log off the screen: in each cell, the 35 font
 /// pixels lit in its ink make a character.
 fn read_log() {

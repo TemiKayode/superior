@@ -121,7 +121,13 @@ pub fn console_hand_over() {
 
 /// This CPU's number (0 the boot CPU), from its local APIC ID.
 pub fn cpu_id() -> usize {
-    smp::cpu_of(apic::id() as u32)
+    // Which kernel stack this runs on ([`gdt::cpu_of_stack`]); before the
+    // first entry to user mode, on the bootloader's or the start-up
+    // stack, the local APIC's ID.
+    let sp: u64;
+    // SAFETY: reads the stack pointer, nothing else.
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+    gdt::cpu_of_stack(sp).unwrap_or_else(|| smp::cpu_of(apic::id() as u32))
 }
 
 /// The boot CPU's local APIC ID, where device interrupts are sent.
@@ -182,6 +188,14 @@ pub fn ps2_caps() -> Option<[Capability; 2]> {
     let rw = Rights::READ | Rights::WRITE;
     let port = |base| Capability::new(Object::IoPort { base, count: 1 }, rw);
     Some([port(0x60), port(0x64)])
+}
+
+/// The PS/2 controller's keyboard interrupt line (ISA IRQ 1), for the
+/// keyboard's driver: it binds the line to a notification and is woken
+/// by each key, not every tick.
+pub fn ps2_irq_cap() -> Option<Capability> {
+    let rw = Rights::READ | Rights::WRITE;
+    Some(Capability::new(Object::Irq { line: interrupts::PS2_IRQ }, rw))
 }
 
 /// The boot framebuffer as device memory, from its first byte over the

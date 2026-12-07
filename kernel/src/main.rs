@@ -26,6 +26,7 @@ mod arch;
 mod aml;
 mod dbc;
 mod entropy;
+mod klog;
 mod rtc;
 mod iommu;
 mod memory;
@@ -204,11 +205,15 @@ fn kernel_start(untyped_caps: usize) -> ! {
     if let Err(e) = started {
         panic!("starting user programs: {e}");
     }
+    // The screen is user space's before any of its threads can run: the
+    // other CPUs pick up the boot threads as soon as they start, and a
+    // line still being drawn would land on the screen the shell has
+    // already cleared (as a stray "1" from "COM1" did on a laptop).
+    arch::console_hand_over();
     // The other CPUs, once the boot threads exist: each idles until there
     // is work for it.
     let cpus = arch::start_secondaries();
     kprintln!("[ok] {cpus} CPU{} online", if cpus == 1 { "" } else { "s" });
-    arch::console_hand_over();
     task::start()
 }
 
@@ -389,6 +394,7 @@ fn start_component_manager() -> Result<(), &'static str> {
         .enumerate()
         .map(|(k, c)| (root::PS2 as usize + k, c));
     let screen = arch::framebuffer_cap().map(|c| (root::FRAMEBUFFER as usize, c));
+    let keyboard = arch::ps2_irq_cap().map(|c| (root::PS2_IRQ as usize, c));
     if let Some((_, c)) = screen {
         if let Object::DeviceUntyped { base, size_bits } = c.object {
             kprintln!("[ok] the boot framebuffer for user space: {:#x}, 2^{} bytes", base, size_bits);
@@ -403,7 +409,7 @@ fn start_component_manager() -> Result<(), &'static str> {
     });
     let mut all = [(0, caps[0].1); 58 + root::SPARE_COUNT as usize];
     let mut n = 0;
-    for c in caps.into_iter().chain(pci).chain(iommu).chain(state).chain(intx).chain(ps2).chain(screen).chain(spare).chain(sched) {
+    for c in caps.into_iter().chain(pci).chain(iommu).chain(state).chain(intx).chain(ps2).chain(screen).chain(keyboard).chain(spare).chain(sched) {
         all[n] = c;
         n += 1;
     }

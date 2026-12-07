@@ -472,6 +472,35 @@ pub unsafe extern "C" fn com1_entry() {
     )
 }
 
+/// Entry for the PS/2 keyboard's interrupt (legacy line 1), delivered to
+/// the keyboard's driver as a notification.
+#[unsafe(naked)]
+pub unsafe extern "C" fn ps2_entry() {
+    naked_asm!(
+        "push r11",
+        "push rcx",
+        "push rax",
+        "push rbx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push rbp",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "cld", // the ABI wants DF clear; user code may have set it
+        "mov rdi, rsp",
+        "call {handler}",
+        "jmp {ret}",
+        handler = sym ps2_handler,
+        ret = sym return_to_user,
+    )
+}
+
 // CPU exception entries. Each builds the same UserFrame as the timer entry
 // and passes the fault kind and error code. For exceptions that push an
 // error code, the code sits where the saved r11 belongs: swap them.
@@ -666,6 +695,12 @@ extern "C" fn com1_handler(frame: &mut UserFrame) -> Exit {
     // on the PIC), so a level that stays raised cannot storm the kernel.
     super::interrupts::taken(super::interrupts::COM1_IRQ);
     crate::task::handle_irq(frame, super::interrupts::COM1_IRQ)
+}
+
+extern "C" fn ps2_handler(frame: &mut UserFrame) -> Exit {
+    // An edge on the I/O APIC; on the PIC, masked until acknowledged.
+    super::interrupts::taken(super::interrupts::PS2_IRQ);
+    crate::task::handle_irq(frame, super::interrupts::PS2_IRQ)
 }
 
 /// Entries for the PCI interrupt lines (`interrupts::INTX_LINES`), like
