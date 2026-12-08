@@ -262,12 +262,31 @@ fn fadt(rsdp: u64) {
     if a_evt != 0 && a_cnt != 0 && evt_len >= 4 && facs_ok {
         PM1.call_once(|| (a_evt, b_evt, evt_len, a_cnt, b_cnt, facs));
     }
+    // SMI_CMD and ACPI_ENABLE: the port and value that take the chipset
+    // from the firmware's legacy (SMM) power management into ACPI mode.
+    let smi_cmd = u32_at(f + 48);
+    let enable = read::<1>(f + 52)[0];
+    if let Ok(port) = u16::try_from(smi_cmd) {
+        ACPI_ENABLE.store(port as u32 | (enable as u32) << 16, Ordering::Relaxed);
+    }
     // DAY_ALRM and MON_ALRM: CMOS registers where the RTC also matches the
     // day of the month and the month of its alarm (0: there are none).
     if len >= 109 {
         let [day, month] = read::<2>(f + 106);
         RTC_ALARM_DATE.store(day as u32 | (month as u32) << 8, Ordering::Relaxed);
     }
+}
+
+/// The FADT's SMI_CMD port (bits 0-15) and ACPI_ENABLE value (16-23).
+static ACPI_ENABLE: AtomicU32 = AtomicU32::new(0);
+
+/// The port and value that switch the chipset into ACPI mode (FADT
+/// SMI_CMD, ACPI_ENABLE), if the firmware has a legacy mode to leave:
+/// none on hardware-reduced machines, or where ACPI mode is all there is.
+pub fn acpi_enable() -> Option<(u16, u8)> {
+    let v = ACPI_ENABLE.load(Ordering::Relaxed);
+    let (port, value) = (v as u16, (v >> 16) as u8);
+    (port != 0 && value != 0).then_some((port, value))
 }
 
 /// The FADT's DAY_ALRM and MON_ALRM CMOS indices (bits 0-7 and 8-15).

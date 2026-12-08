@@ -123,6 +123,35 @@ fn outw(port: u16, v: u16) {
     unsafe { Port::<u16>::new(port).write(v) }
 }
 
+/// PM1 control's SCI_EN: set once the chipset is in ACPI mode, where the
+/// sleep command and wake events are the OS's; clear in the firmware's
+/// legacy (SMM) mode, where an SMI handler takes the sleep command and
+/// may not arm the wake or resume through the FACS.
+const SCI_EN: u16 = 1 << 0;
+
+/// Puts the chipset in ACPI mode if the firmware left it in legacy mode,
+/// as an OS does at boot (ACPI 6.5, 16.3.1): the FADT's ACPI_ENABLE
+/// written to its SMI_CMD port, then up to about 3 s for SCI_EN. QEMU's
+/// firmware leaves ACPI mode on; a PC's BIOS (the Acer's) does not.
+/// The SCI line itself stays masked: events it would raise only pend.
+fn enter_acpi_mode(pm1a_control: u16) -> &'static str {
+    if inw(pm1a_control) & SCI_EN != 0 {
+        return "already in ACPI mode";
+    }
+    let Some((port, value)) = acpi::acpi_enable() else {
+        return "in legacy mode, and the FADT names no way out";
+    };
+    // SAFETY: the FADT's SMI_CMD port, written with its ACPI_ENABLE value.
+    unsafe { Port::<u8>::new(port).write(value) };
+    for _ in 0..3000 {
+        if inw(pm1a_control) & SCI_EN != 0 {
+            return "switched to ACPI mode";
+        }
+        apic::delay_us(1000);
+    }
+    "asked for ACPI mode, but SCI_EN never came on"
+}
+
 fn cmos(reg: u8) -> u8 {
     // SAFETY: the CMOS index and data ports.
     unsafe {
@@ -249,6 +278,14 @@ pub fn suspend(seconds: u64) -> Result<Wake, &'static str> {
     let s = acpi::sleep().ok_or("no S3 in the firmware's tables")?;
     let stack = gdt::kernel_stack_top(0) - 4096;
     let page = smp::prepare_wake(sup_s3_wake as *const () as u64, stack).ok_or("no start-up page to resume through")?;
+    let mode = enter_acpi_mode(s.pm1a_control);
+    kprintln!(
+        "[power] S3: {mode}; SLP_TYP {}/{}, PM1a control {:#x}, event {:#x}",
+        s.s3.0,
+        s.s3.1,
+        s.pm1a_control,
+        s.pm1a_event
+    );
     // The alarm goes off as a second begins, and this one may be nearly
     // over: one second more, so the sleep is never short.
     if let Err(e) = set_alarm(seconds.clamp(2, 86398) + 1) {
