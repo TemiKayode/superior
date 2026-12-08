@@ -8805,11 +8805,30 @@ fn uefi_test(arch: Arch) -> Result<(), String> {
         return uefi_test_aarch64();
     }
     let mut img = uefi_image(Arch::X86_64, "shell")?;
-    // Eight CPUs of ten possible, over two sockets of five cores: APIC IDs
-    // 0 to 4, then 8 to 10 (each socket's cores take three bits), with a
-    // gap as on real machines. The kernel must start all eight the MADT
-    // lists enabled, more than four, and not stop at the gap.
-    img.smp = Some("8,sockets=2,cores=5,threads=1,maxcpus=10");
+    // CPUs over two sockets, with a gap in the APIC IDs as on real
+    // machines (each socket's cores take three bits): the kernel must
+    // start every CPU the MADT lists enabled and not stop at the gap.
+    // Eight of ten (IDs 0 to 4, then 8 to 10) where the host has the
+    // threads for them; otherwise four of six (0, 1, 2, then 4). More
+    // virtual CPUs than host threads livelock the kernel's ticket lock:
+    // the next ticket's CPU is often not running, and the rest spin on
+    // the host's time while it waits to be (on a 4-thread laptop the
+    // shell never got to its prompt).
+    let eight = std::thread::available_parallelism().map_or(false, |n| n.get() >= 8);
+    let (smp, madt, online) = if eight {
+        (
+            "8,sockets=2,cores=5,threads=1,maxcpus=10",
+            "[ok] ACPI: 8 of 10 CPUs listed taken (2 not enabled), APIC IDs [0, 1, 2, 3, 4, 8, 9, 10]",
+            "[ok] 8 CPUs online",
+        )
+    } else {
+        (
+            "4,sockets=2,cores=3,threads=1,maxcpus=6",
+            "[ok] ACPI: 4 of 6 CPUs listed taken (2 not enabled), APIC IDs [0, 1, 2, 4]",
+            "[ok] 4 CPUs online",
+        )
+    };
+    img.smp = Some(smp);
     // An xHCI controller the firmware sets up: the kernel finds it and
     // looks for a Debug Capability.
     img.xhci = true;
@@ -8822,10 +8841,10 @@ fn uefi_test(arch: Arch) -> Result<(), String> {
             "BdsDxe: starting Boot0001 \"UEFI QEMU HARDDISK",
             "UEFI bootloader started",
             "Superior microkernel",
-            "[ok] ACPI: 8 of 10 CPUs listed taken (2 not enabled), APIC IDs [0, 1, 2, 3, 4, 8, 9, 10]",
+            madt,
             "[ok] ACPI: no DMAR (no VT-d)",
             &no_dbc("COM1"),
-            "[ok] 8 CPUs online",
+            online,
             "superior> ",
         ],
     )?;
