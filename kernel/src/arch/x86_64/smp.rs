@@ -37,6 +37,102 @@ core::arch::global_asm!(
     "    cld",
     "    mov %cs, %ax",
     "    mov %ax, %ds",
+    // Waking from S3 on a BIOS machine: the firmware does not start the
+    // graphics again, so the screen would stay dark. As Linux does
+    // (`acpi_sleep=s3_bios,s3_mode`): run the video BIOS's start-up at
+    // C000:0003, then find the VESA mode with the screen's size and depth
+    // that has a linear framebuffer, and set it. With the VBE blocks at
+    // 0x200 and 0x400 in this page, past the code, and the stack above,
+    // nearly 3 KiB (video BIOSes want a deep one).
+    "    cmpb $0, sup_ap_video - sup_ap_start",
+    "    je 9f",
+    "    mov %ax, %ss",
+    "    mov $0xff0, %sp",
+    "    mov %ax, %es",
+    "    movb $1, 0x504",
+    "    push %ds",
+    "    mov $0xc000, %bx",
+    "    mov %bx, %ds",
+    "    cmpw $0xaa55, 0",
+    "    pop %ds",
+    "    jne 9f",
+    "    lcall $0xc000, $3",
+    "    cli",
+    "    cld",
+    "    mov %cs, %ax",
+    "    mov %ax, %ds",
+    "    mov %ax, %es",
+    "    mov %ax, %ss",
+    "    mov $0xff0, %sp",
+    "    movb $2, 0x504",
+    "    cmpw $0, sup_ap_vw - sup_ap_start",
+    "    je 9f",
+    "    movl $0x32454256, 0x200", // "VBE2"
+    "    mov $0x4f00, %ax",
+    "    mov $0x200, %di",
+    "    int $0x10",
+    "    cli",
+    "    cld",
+    "    mov %cs, %bx",
+    "    mov %bx, %ds",
+    "    mov %bx, %es",
+    "    cmp $0x4f, %ax",
+    "    jne 9f",
+    "    movb $3, 0x504",
+    // The mode list (a far pointer at 14), at most 256 modes.
+    "    movw $256, 0x500",
+    "    mov 0x20e, %si",
+    "    mov 0x210, %ax",
+    "    mov %ax, %fs",
+    "3:  mov %fs:(%si), %cx",
+    "    cmp $0xffff, %cx",
+    "    je 9f",
+    "    decw 0x500",
+    "    jz 9f",
+    "    push %fs",
+    "    push %si",
+    "    push %cx",
+    "    mov $0x4f01, %ax",
+    "    mov $0x400, %di",
+    "    int $0x10",
+    "    cli",
+    "    cld",
+    "    pop %cx",
+    "    pop %si",
+    "    pop %fs",
+    "    mov %cs, %bx",
+    "    mov %bx, %ds",
+    "    mov %bx, %es",
+    "    cmp $0x4f, %ax",
+    "    jne 4f",
+    // A linear framebuffer, the width, the height, the bits per pixel.
+    "    testb $0x80, 0x400",
+    "    jz 4f",
+    "    mov 0x412, %ax",
+    "    cmp sup_ap_vw - sup_ap_start, %ax",
+    "    jne 4f",
+    "    mov 0x414, %ax",
+    "    cmp sup_ap_vh - sup_ap_start, %ax",
+    "    jne 4f",
+    "    movb 0x419, %al",
+    "    cmpb sup_ap_vbpp - sup_ap_start, %al",
+    "    jne 4f",
+    "    mov %cx, 0x506",
+    "    mov %cx, %bx",
+    "    or $0x4000, %bx",
+    "    mov $0x4f02, %ax",
+    "    int $0x10",
+    "    mov %cs, %bx",
+    "    mov %bx, %ds",
+    "    mov %ax, 0x502",
+    "    movb $4, 0x504",
+    "    jmp 9f",
+    "4:  add $2, %si",
+    "    jmp 3b",
+    "9:  cli",
+    "    cld",
+    "    mov %cs, %ax",
+    "    mov %ax, %ds",
     // %esi: the page's address, kept through every mode.
     "    movzwl %ax, %esi",
     "    shll $4, %esi",
@@ -101,6 +197,16 @@ core::arch::global_asm!(
     "sup_ap_cpu: .quad 0",
     ".global sup_ap_entry",
     "sup_ap_entry: .quad 0",
+    // S3 wake only: whether to start the video BIOS again, and the VESA
+    // mode to set (0 width: none).
+    ".global sup_ap_video",
+    "sup_ap_video: .byte 0",
+    ".global sup_ap_vbpp",
+    "sup_ap_vbpp: .byte 0",
+    ".global sup_ap_vw",
+    "sup_ap_vw: .word 0",
+    ".global sup_ap_vh",
+    "sup_ap_vh: .word 0",
     ".global sup_ap_pm32_at",
     "sup_ap_pm32_at: .quad sup_ap_pm32 - sup_ap_start",
     ".global sup_ap_lm64_at",
@@ -124,6 +230,10 @@ extern "C" {
     static sup_ap_stack: u8;
     static sup_ap_cpu: u8;
     static sup_ap_entry: u8;
+    static sup_ap_video: u8;
+    static sup_ap_vbpp: u8;
+    static sup_ap_vw: u8;
+    static sup_ap_vh: u8;
     static sup_ap_pm32_at: u64;
     static sup_ap_lm64_at: u64;
     static sup_ap_gdt_at: u64;
@@ -240,8 +350,50 @@ fn set_start(page: u64, stack: u64, cpu: usize) {
 pub fn prepare_wake(entry: u64, stack: u64) -> Option<u64> {
     let page = install(entry)?;
     set_start(page, stack, 0);
+    // A BIOS machine's screen: started again by its video BIOS on the way
+    // through, in the mode it had (see the trampoline).
+    // The VBE blocks and stack are in the page from 0x200: the code must
+    // end before.
+    let len = (&raw const sup_ap_end) as usize - (&raw const sup_ap_start) as usize;
+    if BIOS_BOOT.load(Ordering::Relaxed) && len <= 0x200 {
+        let mode = super::fbcon::screen()
+            .map(|(_, _, g)| (g.width as u16, g.height as u16, (g.bytes_per_pixel * 8) as u8))
+            .unwrap_or((0, 0, 0));
+        // SAFETY: fields inside the trampoline's copy; no CPU is in it.
+        unsafe {
+            at(page, &raw const sup_ap_video).write(1);
+            vm::phys_ptr(page + WAKE_STEP).write(0);
+            at(page, &raw const sup_ap_vbpp).write(mode.2);
+            (at(page, &raw const sup_ap_vw) as *mut u16).write_unaligned(mode.0);
+            (at(page, &raw const sup_ap_vh) as *mut u16).write_unaligned(mode.1);
+        }
+    }
     Some(page)
 }
+
+/// Where in the start-up page the S3 wake's video steps record how far
+/// they got (1 in, 2 the video BIOS started, 3 VBE answered, 4 a mode
+/// set), then VBE's answer to setting the mode and the mode.
+const WAKE_STEP: u64 = 0x504;
+
+/// After an S3 wake, before [`wake_done`]: how far the video steps got
+/// on the way through the trampoline, VBE's status and the mode.
+pub fn wake_video(page: u64) -> Option<(u8, u16, u16)> {
+    if !BIOS_BOOT.load(Ordering::Relaxed) {
+        return None;
+    }
+    // SAFETY: the start-up page, still mapped; nothing else writes it.
+    unsafe {
+        let step = vm::phys_ptr(page + WAKE_STEP).read_volatile();
+        let status = (vm::phys_ptr(page + 0x502) as *const u16).read_unaligned();
+        let mode = (vm::phys_ptr(page + 0x506) as *const u16).read_unaligned();
+        Some((step, status, mode))
+    }
+}
+
+/// Whether the machine booted from a BIOS (not UEFI): set from the memory
+/// map's kinds of region. Only then is there a video BIOS to run on wake.
+pub static BIOS_BOOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// CPU 0 is awake (or did not sleep): the start-up page is not needed.
 pub fn wake_done(page: u64) {

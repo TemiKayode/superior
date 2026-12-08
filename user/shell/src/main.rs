@@ -73,7 +73,7 @@ const RIGHT_WRITE: u64 = 1 << 1;
 const PROMPT: &str = "superior> ";
 
 /// What Tab completes and what a typo is matched against.
-const COMMANDS: &[&str] = &["help", "about", "echo", "sleep", "ipc", "clear", "log", "suspend", "reboot", "shutdown"];
+const COMMANDS: &[&str] = &["help", "about", "echo", "sleep", "ipc", "latency", "clear", "log", "suspend", "reboot", "shutdown"];
 
 // ---- the serial driver -------------------------------------------------
 
@@ -615,6 +615,7 @@ const HELP: &[(&str, &str)] = &[
     ("echo <text>     print <text>", "print the text"),
     ("sleep <ticks>   sleep on the timer notification (100 ticks a second)", "wait, in ticks of 10 ms"),
     ("ipc [rounds]    time call/reply round trips to a thread this shell starts", "time IPC round trips"),
+    ("latency [ticks] timer wake-up jitter over <ticks> ticks (500 by default)", "timer wake-up jitter"),
     ("clear           clear the screen (Control-L)", "clear the screen (Ctrl-L)"),
     ("log [text]      the kernel's boot log (only lines with <text>)", "the kernel's boot log"),
     ("suspend [secs]  sleep the machine (to RAM where it can), 10 s by default", "suspend the machine"),
@@ -764,6 +765,21 @@ impl Histogram {
     }
 }
 
+/// A percentile, written with a `+` when it is the histogram's last
+/// bucket: the timings ran past what the histogram holds, so the true
+/// value is that or more.
+struct Cycles(u64);
+
+impl fmt::Display for Cycles {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.0 >= (BUCKETS as u64 - 1) * BUCKET_CYCLES {
+            write!(f, "{}+", self.0)
+        } else {
+            write!(f, "{}", self.0)
+        }
+    }
+}
+
 static mut HISTOGRAMS: [Histogram; 3] = [
     Histogram([0; BUCKETS]),
     Histogram([0; BUCKETS]),
@@ -797,7 +813,7 @@ fn ipc(arg: &str, started: &mut bool) {
     for h in [&mut *round, &mut *call, &mut *reply] {
         h.0 = [0; BUCKETS];
     }
-    let (mut min, mut total) = (u64::MAX, 0u64);
+    let (mut min, mut max, mut total) = (u64::MAX, 0u64, 0u64);
     let (mut call_total, mut reply_total) = (0u64, 0u64);
     for i in 0..rounds {
         let t0 = cycles();
@@ -809,6 +825,7 @@ fn ipc(arg: &str, started: &mut bool) {
         }
         let dt = t1.wrapping_sub(t0);
         min = min.min(dt);
+        max = max.max(dt);
         total += dt;
         let (c, rp) = (r.msg[1].wrapping_sub(t0), t1.wrapping_sub(r.msg[2]));
         call_total += c;
@@ -828,11 +845,92 @@ fn ipc(arg: &str, started: &mut bool) {
     );
     outln!(
         "one way: call {} cycles, reply {} cycles (median); round trip median {}, 90th percentile {}",
-        call.percentile(50),
-        reply.percentile(50),
-        round.percentile(50),
-        round.percentile(90)
+        Cycles(call.percentile(50)),
+        Cycles(reply.percentile(50)),
+        Cycles(round.percentile(50)),
+        Cycles(round.percentile(90))
     );
+    outln!(
+        "round trip p50 {} / p99 {} / max {max} cycles",
+        Cycles(round.percentile(50)),
+        Cycles(round.percentile(99))
+    );
+}
+
+/// Timer wake-ups timed on the cycle counter, as many as fit here.
+const MAX_WAKES: usize = 2000;
+static mut WAKES: [u64; MAX_WAKES] = [0; MAX_WAKES];
+
+/// How late the shell wakes on the timer: `arg` ticks (500 by default)
+/// waited one at a time, each interval timed on the cycle counter. The
+/// median interval is a tick (10 ms), which also gives the counter's
+/// rate; each wake's jitter is how far its interval is from that, in
+/// microseconds. Interrupt latency, scheduling and the kernel's timer path
+/// all show up in it.
+fn latency(arg: &str) {
+    let n = match arg.trim() {
+        "" => 500,
+        a => match a.parse::<usize>() {
+            Ok(n) if (10..=MAX_WAKES).contains(&n) => n,
+            _ => {
+                outln!("usage: latency [ticks, 10 to {MAX_WAKES}]");
+                return;
+            }
+        },
+    };
+    outln!("timing {n} timer wake-ups ({} s)...", n / 100);
+    // SAFETY: the shell's main thread is the only one touching it, and
+    // only here.
+    let dts = unsafe { &mut *core::ptr::addr_of_mut!(WAKES) };
+    // Line up with a tick first.
+    syscall(Syscall::Wait, TIMER, [0; 4]);
+    let mut last = cycles();
+    for dt in dts.iter_mut().take(n) {
+        syscall(Syscall::Wait, TIMER, [0; 4]);
+        let now = cycles();
+        *dt = now.wrapping_sub(last);
+        last = now;
+    }
+    let dts = &mut dts[..n];
+    dts.sort_unstable();
+    let tick = dts[n / 2].max(1);
+    // Deviations from a tick, in nanoseconds (a tick is 10^7 ns).
+    let mut worst_late = 0u64;
+    let mut worst_early = 0u64;
+    for &dt in dts.iter() {
+        if dt > tick {
+            worst_late = worst_late.max(dt - tick);
+        } else {
+            worst_early = worst_early.max(tick - dt);
+        }
+    }
+    for dt in dts.iter_mut() {
+        *dt = dt.abs_diff(tick);
+    }
+    dts.sort_unstable();
+    let ns = |c: u64| c as u128 * 10_000_000 / tick as u128;
+    let us = |c: u64| {
+        let n = ns(c);
+        Micros(n)
+    };
+    outln!("tick: {tick} cycles (the counter runs at {} MHz)", tick / 10_000);
+    outln!(
+        "wake-up jitter: p50 {} / p99 {} / max {} us (latest {} us late, earliest {} us early)",
+        us(dts[n / 2]),
+        us(dts[(n * 99).div_ceil(100) - 1]),
+        us(dts[n - 1]),
+        us(worst_late),
+        us(worst_early)
+    );
+}
+
+/// Nanoseconds, written as microseconds with one decimal.
+struct Micros(u128);
+
+impl fmt::Display for Micros {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}.{}", self.0 / 1000, self.0 % 1000 / 100)
+    }
 }
 
 /// Asks the Component Manager to suspend the machine for `arg` seconds
@@ -855,6 +953,20 @@ fn suspend(arg: &str) {
     // keyboard's interrupt with it): set it up again.
     if devices().keyboard.is_some() {
         devices().keyboard = ps2::Keyboard::new(PS2_DATA, PS2_STATUS, PS2_IRQ, UART_NTFN);
+        // Flash the keyboard's lights three times: seen even if the
+        // screen did not come back, so a wake can be told from a hang.
+        if let Some(k) = devices().keyboard.as_ref() {
+            for _ in 0..3 {
+                k.leds(7);
+                for _ in 0..25 {
+                    syscall(Syscall::Wait, TIMER, [0; 4]);
+                }
+                k.leds(0);
+                for _ in 0..25 {
+                    syscall(Syscall::Wait, TIMER, [0; 4]);
+                }
+            }
+        }
     }
     match (r.status, r.msg[0]) {
         (0, 0) => outln!("resumed (see 'log power')"),
@@ -879,18 +991,15 @@ const LOG_MAX: usize = 32 * 1024;
 static mut LOG: [u8; LOG_MAX] = [0; LOG_MAX];
 const MORE: &str = "-- more: any key, q to stop --";
 
-/// Prints the kernel's log (`KernelLog`), or only its lines that contain
-/// `filter`. The screen showed the boot log only until user space took
-/// it; this shows it again. With the screen as the only console, a
-/// screenful at a time.
-fn log(filter: &str) {
+/// The kernel's log, read back (`KernelLog`) into [`LOG`], or the
+/// call's error.
+fn kernel_log() -> Result<&'static [u8], u64> {
     let first = syscall(Syscall::KernelLog, 0, [0; 4]);
     if first.status != 0 {
-        outln!("the kernel does not keep its log here (error {})", first.status);
-        return;
+        return Err(first.status);
     }
     // SAFETY: the shell's main thread is the only one touching it, and
-    // only here.
+    // only here; callers are done with the last read before the next.
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(LOG) };
     let total = (first.msg[0] as usize).min(LOG_MAX);
     let mut at = 0;
@@ -906,7 +1015,36 @@ fn log(filter: &str) {
         }
         at += 24;
     }
-    let text = &buf[..at.min(total)];
+    Ok(&buf[..at.min(total)])
+}
+
+/// The line the kernel logs when built with `insecure-dma`.
+const INSECURE_DMA: &[u8] = b"INSECURE DMA";
+
+/// Repeats the kernel's insecure-DMA warning after the screen is cleared,
+/// so it is seen on every boot of such an image.
+fn warn_insecure_dma() {
+    let Ok(text) = kernel_log() else { return };
+    if text.windows(INSECURE_DMA.len()).any(|w| w == INSECURE_DMA) {
+        sout!(
+            "\n!!! INSECURE DMA image: no IOMMU protection. Any device driver can read or\n\
+             !!! write all memory. For development on this machine only; never ship it.\n"
+        );
+    }
+}
+
+/// Prints the kernel's log (`KernelLog`), or only its lines that contain
+/// `filter`. The screen showed the boot log only until user space took
+/// it; this shows it again. With the screen as the only console, a
+/// screenful at a time.
+fn log(filter: &str) {
+    let text = match kernel_log() {
+        Ok(text) => text,
+        Err(status) => {
+            outln!("the kernel does not keep its log here (error {status})");
+            return;
+        }
+    };
     let text = text.strip_suffix(b"\n").unwrap_or(text);
     let filter = filter.trim().as_bytes();
     // A page is the screen less a row for the "more" line.
@@ -975,6 +1113,7 @@ pub extern "C" fn _start(_: u64) -> ! {
     let screen = screen::init(FB_MEMORY, FB_FRAME);
     devices().keyboard = ps2::Keyboard::new(PS2_DATA, PS2_STATUS, PS2_IRQ, UART_NTFN);
     sout!("\nSuperior shell. Type 'help' for commands.\n");
+    warn_insecure_dma();
     if devices().uart && (mapped != 0 || bound.status != 0) {
         sout!(
             "(serial interrupt not set up: map {mapped}, bind {})\n",
@@ -1016,6 +1155,7 @@ pub extern "C" fn _start(_: u64) -> ! {
             "echo" => outln!("{arg}"),
             "sleep" => sleep(arg),
             "ipc" => ipc(arg, &mut echo_started),
+            "latency" => latency(arg),
             "log" => log(arg),
             "clear" => clear(),
             "suspend" => suspend(arg),

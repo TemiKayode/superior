@@ -262,6 +262,22 @@ fn fadt(rsdp: u64) {
     if a_evt != 0 && a_cnt != 0 && evt_len >= 4 && facs_ok {
         PM1.call_once(|| (a_evt, b_evt, evt_len, a_cnt, b_cnt, facs));
     }
+    // DAY_ALRM and MON_ALRM: CMOS registers where the RTC also matches the
+    // day of the month and the month of its alarm (0: there are none).
+    if len >= 109 {
+        let [day, month] = read::<2>(f + 106);
+        RTC_ALARM_DATE.store(day as u32 | (month as u32) << 8, Ordering::Relaxed);
+    }
+}
+
+/// The FADT's DAY_ALRM and MON_ALRM CMOS indices (bits 0-7 and 8-15).
+static RTC_ALARM_DATE: AtomicU32 = AtomicU32::new(0);
+
+/// The CMOS registers holding the RTC alarm's day of the month and month,
+/// where the chipset has them (Intel's PCHs: the day at 0x0d), or 0.
+pub fn rtc_alarm_date() -> (u8, u8) {
+    let v = RTC_ALARM_DATE.load(Ordering::Relaxed);
+    (v as u8, (v >> 8) as u8)
 }
 
 /// The structures of `table` (`len` bytes) after its 36-byte header and

@@ -206,6 +206,16 @@ fn main() -> ExitCode {
         Some("console-image") => {
             image_with(false, arch, "console").map(|i| println!("image: {}", i.path.display()))
         }
+        Some("insecure-usb-image") => insecure_image(arch, "insecure-usb").map(|i| {
+            println!("image: {}", i.path.display());
+            println!(
+                "WARNING: this image lets every PCI device it drives DMA anywhere in memory (no IOMMU).\n\
+                 Use it only to bring drivers up on a machine without VT-d. Never ship it."
+            );
+        }),
+        Some("insecure-usb-test") => insecure_usb_test(),
+        Some("vbox-run") => vbox_run(),
+        Some("console-uefi-image") => uefi_image(arch, "console").map(|i| println!("image: {}", i.path.display())),
         Some("console-run") => image_with(false, arch, "console").and_then(|img| boot(&img, false)),
         Some("console-shell-test") => console_shell_test(),
         Some("run") => image(false, arch).and_then(|img| boot(&img, false)),
@@ -280,6 +290,9 @@ fn main() -> ExitCode {
             "long_simulated_runs_on_every_cpu",
         ])),
         Some("shell-test") => image(false, arch).and_then(|img| shell_session(&img)),
+        // The shell under VirtualBox: a second emulator beside QEMU, with
+        // its own firmware, ACPI tables and devices (BIOS and EFI).
+        Some("vbox-test") => vbox_test(),
         Some("el2-test") => el2_test(),
         Some("layout-test") => layout_test(),
         Some("uefi-test") => uefi_test(arch),
@@ -328,7 +341,7 @@ fn main() -> ExitCode {
         }
         Some("bench") => image(false, Arch::X86_64).and_then(|img| bench(&img)),
         _ => Err(
-            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | bench | sel4-test> [x86_64 | aarch64]"
+            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | vbox-test | cm-test | supervise-test | drivers-test | memory-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | console-image | console-uefi-image | insecure-usb-image | insecure-usb-test | vbox-run | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | bench | sel4-test> [x86_64 | aarch64]"
                 .into(),
         ),
     });
@@ -2234,6 +2247,51 @@ fn sign(mut bundle: Vec<u8>, version: u64, key: &ed25519_dalek::SigningKey) -> V
     bundle
 }
 
+/// Set only by [`insecure_image`]: builds the kernel with
+/// `insecure-dma` (DMA without an IOMMU, for driver bring-up on a machine
+/// with no VT-d) and names the image so.
+static INSECURE_DMA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `manifest`'s image with a kernel built with `insecure-dma`, x86 only.
+fn insecure_image(arch: Arch, manifest: &str) -> Result<Image, String> {
+    if arch != Arch::X86_64 {
+        return Err("insecure-dma images are for x86 machines without VT-d".into());
+    }
+    INSECURE_DMA.store(true, std::sync::atomic::Ordering::Relaxed);
+    let img = image_with(false, arch, manifest);
+    INSECURE_DMA.store(false, std::sync::atomic::Ordering::Relaxed);
+    img
+}
+
+/// The insecure-DMA image under QEMU with no IOMMU: the kernel and the
+/// shell warn, the bus server binds the xHCI controller in passthrough,
+/// and the driver reads the USB keyboard on its port through DMA.
+fn insecure_usb_test() -> Result<(), String> {
+    let img = insecure_image(Arch::X86_64, "insecure-usb")?;
+    println!("== insecure-DMA USB test on {}", img.path.display());
+    let script = [
+        ("log INSECURE", "!!! INSECURE DMA: no IOMMU"),
+        ("log xhci: port", "device 0627:0001"),
+    ];
+    let out = drive_shell(
+        &img,
+        &["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0"],
+        &script,
+    )?;
+    check_log(
+        "insecure-DMA USB test",
+        &out,
+        &[
+            "IOMMU: none, passthrough (insecure-dma)",
+            "!!! INSECURE DMA image: no IOMMU protection",
+            "xhci: ready:",
+            "device 0627:0001 class",
+        ],
+    )?;
+    println!("== insecure-DMA USB test passed");
+    Ok(())
+}
+
 fn image(selftest: bool, arch: Arch) -> Result<Image, String> {
     image_with(selftest, arch, "shell")
 }
@@ -2372,9 +2430,13 @@ fn image_sealed(
         "--target",
         arch.target(),
     ]);
-    if selftest {
-        build.args(["--features", "selftest"]);
-    }
+    let insecure = INSECURE_DMA.load(std::sync::atomic::Ordering::Relaxed);
+    match (selftest, insecure) {
+        (true, true) => build.args(["--features", "selftest,insecure-dma"]),
+        (true, false) => build.args(["--features", "selftest"]),
+        (false, true) => build.args(["--features", "insecure-dma"]),
+        (false, false) => &mut build,
+    };
     run(&mut build)?;
 
     let target = root().join("target");
@@ -2382,7 +2444,10 @@ fn image_sealed(
         .join(arch.target())
         .join("release")
         .join("superior-kernel");
-    let suffix = if selftest {
+    let suffix = if insecure {
+        // Named so it is never mistaken for a normal image.
+        format!("-{manifest}-INSECURE-DMA")
+    } else if selftest {
         "-selftest".to_string()
     } else if manifest == "shell" {
         String::new()
@@ -9217,6 +9282,311 @@ fn drive_shell_at(
         code => Err(format!(
             "shell did not power off cleanly (QEMU exit {code:?})"
         )),
+    }
+}
+
+/// The VirtualBox machine the VirtualBox test makes (and remakes each run),
+/// and the local port its COM1 is served on.
+const VBOX_VM: &str = "superior-test";
+const VBOX_SERIAL_PORT: u16 = 47031;
+/// How a session that failed under Hyper-V (VirtualBox's NEM) begins.
+const VBOX_NEM: &str = "VirtualBox ran on Hyper-V (NEM), and its EFI firmware faulted in its own code (CpuDxe)";
+
+/// VirtualBox's command-line tool: where its Windows installer says
+/// (`VBOX_MSI_INSTALL_PATH`), its usual place, or on the PATH.
+fn vboxmanage() -> PathBuf {
+    if let Ok(dir) = env::var("VBOX_MSI_INSTALL_PATH") {
+        let p = Path::new(&dir).join("VBoxManage.exe");
+        if p.exists() {
+            return p;
+        }
+    }
+    let usual = PathBuf::from(r"C:\Program Files\Oracle\VirtualBox\VBoxManage.exe");
+    if cfg!(windows) && usual.exists() {
+        return usual;
+    }
+    PathBuf::from("VBoxManage")
+}
+
+/// Runs `VBoxManage` with `args`; its output, or why it failed.
+fn vbox(args: &[&str]) -> Result<String, String> {
+    let out = Command::new(vboxmanage())
+        .args(args)
+        .output()
+        .map_err(|e| format!("could not run VBoxManage ({}): {e} (is VirtualBox installed?)", vboxmanage().display()))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(format!(
+            "VBoxManage {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Powers the test machine off and removes it with its disk, if it is
+/// there (from this run or one cut short).
+fn vbox_remove(vdi: &Path) {
+    if vbox(&["controlvm", VBOX_VM, "poweroff"]).is_ok() {
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    let _ = vbox(&["unregistervm", VBOX_VM, "--delete"]);
+    let _ = vbox(&["closemedium", "disk", &vdi.to_string_lossy(), "--delete"]);
+    let _ = std::fs::remove_file(vdi);
+}
+
+/// The log's lines saying how VirtualBox ran the machine: its own
+/// hypervisor (VT-x or AMD-V) or Hyper-V's, and how the guest's TSC
+/// reads, which the `ipc` timings depend on.
+fn vbox_engine() {
+    let Ok(info) = vbox(&["showvminfo", VBOX_VM, "--machinereadable"]) else { return };
+    let Some(cfg) = info.lines().find_map(|l| l.strip_prefix("CfgFile=")).map(|v| v.trim_matches('"').to_string()) else {
+        return;
+    };
+    let Ok(text) = std::fs::read(Path::new(&cfg).with_file_name("Logs").join("VBox.log")) else { return };
+    let text = String::from_utf8_lossy(&text);
+    for line in text.lines().filter(|l| l.contains("HMR3Init") || l.contains("fall back to NEM") || l.contains("TM: TSC mode")).take(6) {
+        println!("   vbox: {}", line.trim());
+    }
+}
+
+/// After a failed session: the lines of the machine's VirtualBox log that
+/// say how it ran (VirtualBox's own hypervisor, or Hyper-V underneath, as
+/// when WSL or Docker Desktop is on), what CPU it was shown, and its
+/// firmware's complaints.
+/// Returns whether VirtualBox ran the machine through Hyper-V (NEM).
+fn vbox_explain() -> bool {
+    let Ok(info) = vbox(&["showvminfo", VBOX_VM, "--machinereadable"]) else { return false };
+    let Some(cfg) = info.lines().find_map(|l| l.strip_prefix("CfgFile=")).map(|v| v.trim_matches('"').to_string()) else {
+        return false;
+    };
+    let log = Path::new(&cfg).with_file_name("Logs").join("VBox.log");
+    let Ok(text) = std::fs::read(&log) else { return false };
+    let text = String::from_utf8_lossy(&text);
+    println!("== from {}:", log.display());
+    let keys = ["NEM", "HM: HMR3Init", "Hyper-V", "CPUM: Physical", "MaxPhysAddr", "EFI:", "Guru", "VERR_", "Power off"];
+    for line in text.lines().filter(|l| keys.iter().any(|k| l.contains(k)) && !l.contains("NEM:  info")).take(24) {
+        println!("   {line}");
+    }
+    text.contains("fall back to NEM")
+}
+
+/// The shell under VirtualBox, from its BIOS and from its EFI firmware:
+/// the kernel must read VirtualBox's ACPI tables, start its CPUs and route
+/// COM1, and the shell must answer the usual session over the serial
+/// port, which VirtualBox serves on a local TCP port. The session's
+/// `ipc` round trips run under hardware virtualization, so their cycles
+/// are real ones; they are printed, not judged.
+fn vbox_test() -> Result<(), String> {
+    let version = vbox(&["--version"])?;
+    println!("== VirtualBox {}", version.trim());
+    // SUPERIOR_VBOX=bios or efi runs one firmware alone.
+    let only = env::var("SUPERIOR_VBOX").ok();
+    let wants = |f: &str| only.as_deref().is_none_or(|o| o == f);
+    if wants("bios") {
+        vbox_session(&image(false, Arch::X86_64)?, "bios")?;
+    }
+    if wants("efi") {
+        // VirtualBox's EFI firmware faults in its own CpuDxe (setting the
+        // cache types) when VirtualBox runs on Hyper-V, as it must while
+        // WSL 2 or Docker Desktop has it on.
+        match vbox_session(&uefi_image(Arch::X86_64, "shell")?, "efi") {
+            Err(e) if e.starts_with(VBOX_NEM) => {
+                println!("== VirtualBox EFI session SKIPPED: {e}");
+                println!("== (turn Hyper-V off to run it: bcdedit /set hypervisorlaunchtype off, then restart)");
+            }
+            r => r?,
+        }
+    }
+    println!("== VirtualBox test passed (BIOS and EFI)");
+    Ok(())
+}
+
+fn vbox_session(img: &Image, firmware: &str) -> Result<(), String> {
+    let vdi = img.path.with_extension(format!("{firmware}.vdi"));
+    vbox_remove(&vdi);
+    println!("== VirtualBox shell session ({firmware}) on {}", img.path.display());
+    let (raw, disk) = (img.path.to_string_lossy().into_owned(), vdi.to_string_lossy().into_owned());
+    vbox(&["convertfromraw", &raw, &disk, "--format", "VDI"])?;
+    let port = VBOX_SERIAL_PORT.to_string();
+    let made = vbox(&["createvm", "--name", VBOX_VM, "--ostype", "Other_64", "--register"])
+        .and_then(|_| {
+            vbox(&[
+                "modifyvm", VBOX_VM, "--memory", "1024", "--cpus", "2", "--ioapic", "on", "--firmware", firmware,
+                "--uart1", "0x3F8", "4", "--uartmode1", "tcpserver", &port, "--nic1", "none", "--boot1", "disk",
+            ])
+        })
+        .and_then(|_| vbox(&["storagectl", VBOX_VM, "--name", "SATA", "--add", "sata", "--controller", "IntelAhci"]))
+        .and_then(|_| {
+            vbox(&["storageattach", VBOX_VM, "--storagectl", "SATA", "--port", "0", "--device", "0", "--type", "hdd", "--medium", &disk])
+        })
+        // The guest reads the host's TSC with an offset, not through an
+        // exit to VirtualBox on every `rdtsc` (which would add thousands
+        // of cycles to each of the shell's timings).
+        .and_then(|_| vbox(&["setextradata", VBOX_VM, "VBoxInternal/TM/TSCMode", "RealTSCOffset"]))
+        .and_then(|_| vbox(&["startvm", VBOX_VM, "--type", "headless"]));
+    if let Err(e) = made {
+        vbox_remove(&vdi);
+        return Err(e);
+    }
+    let result = vbox_drive(&port).and_then(|out| {
+        check_log(
+            &format!("VirtualBox shell session ({firmware})"),
+            &out,
+            &["Superior microkernel", "[ok] ACPI: ", " online", "superior> ", "20000 round trips to another thread"],
+        )
+    });
+    vbox_engine();
+    if let Err(e) = result {
+        let nem = vbox_explain();
+        vbox_remove(&vdi);
+        return Err(if nem && firmware == "efi" { format!("{VBOX_NEM} ({e})") } else { e });
+    }
+    vbox_remove(&vdi);
+    println!("== VirtualBox shell session passed ({firmware})");
+    return Ok(());
+
+    /// Connects to the machine's COM1 and drives the shell session; what
+    /// it printed.
+    fn vbox_drive(port: &str) -> Result<String, String> {
+        use std::net::TcpStream;
+        let addr = format!("127.0.0.1:{port}");
+        let deadline = Instant::now() + scaled(Duration::from_secs(30));
+        let stream = loop {
+            match TcpStream::connect(&addr) {
+                Ok(s) => break s,
+                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
+                Err(e) => return Err(format!("VirtualBox's COM1 at {addr}: {e}")),
+            }
+        };
+        let mut reader = stream.try_clone().map_err(|e| e.to_string())?;
+        let mut writer = stream;
+        let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let _ = std::io::stdout().write_all(&buf[..n]);
+                let _ = std::io::stdout().flush();
+                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        let expect = |want: &str, from: usize| -> Result<usize, String> {
+            let deadline = Instant::now() + scaled(Duration::from_secs(90));
+            loop {
+                {
+                    let out = seen.lock().unwrap();
+                    let text = String::from_utf8_lossy(&out[from.min(out.len())..]).into_owned();
+                    if let Some(i) = text.find(want) {
+                        return Ok(from + text[..i].len() + want.len());
+                    }
+                }
+                if Instant::now() > deadline {
+                    return Err(format!("VirtualBox shell session: timed out waiting for {want:?}"));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let prompt = "superior> ";
+        let mut at = expect(prompt, 0)?;
+        let script: Vec<(&str, &str)> =
+            SHELL_SCRIPT.iter().copied().chain([("ipc 100000", "100000 round trips to another thread")]).collect();
+        for (typed, want) in script {
+            for b in typed.bytes().chain(*b"\r") {
+                writer.write_all(&[b]).map_err(|e| e.to_string())?;
+                writer.flush().map_err(|e| e.to_string())?;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            at = expect(want, at).and_then(|p| expect(prompt, p))?;
+        }
+        println!();
+        Ok(String::from_utf8_lossy(&seen.lock().unwrap()).into_owned())
+    }
+}
+
+/// The machine `vbox-run` makes, apart from the test's and any made by
+/// hand.
+const VBOX_RUN_VM: &str = "superior-console";
+
+/// The screen console in a VirtualBox window, to use by hand: builds the
+/// console image, makes (again) a machine for it as `vbox-test` does but
+/// with a window, starts it, and after a minute copies what it printed
+/// on COM1 and VirtualBox's log into `target/` (`vbox-console-serial.txt`,
+/// `vbox-console-VBox.log`), so a machine that shows nothing can be
+/// looked into. The machine keeps running; the next run replaces it.
+fn vbox_run() -> Result<(), String> {
+    let version = vbox(&["--version"])?;
+    println!("== VirtualBox {}", version.trim());
+    let img = image_with(false, Arch::X86_64, "console")?;
+    let target = root().join("target");
+    let vdi = target.join("vbox-console.vdi");
+    let serial = target.join("vbox-console-serial.txt");
+    let log_copy = target.join("vbox-console-VBox.log");
+    // The last run's machine and disk.
+    if vbox(&["controlvm", VBOX_RUN_VM, "poweroff"]).is_ok() {
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    let _ = vbox(&["unregistervm", VBOX_RUN_VM, "--delete"]);
+    let _ = vbox(&["closemedium", "disk", &vdi.to_string_lossy(), "--delete"]);
+    let _ = std::fs::remove_file(&vdi);
+    let _ = std::fs::remove_file(&serial);
+    let (raw, disk) = (img.path.to_string_lossy().into_owned(), vdi.to_string_lossy().into_owned());
+    let serial_s = serial.to_string_lossy().into_owned();
+    println!("== converting {} to {}", raw, disk);
+    vbox(&["convertfromraw", &raw, &disk, "--format", "VDI"])?;
+    vbox(&["createvm", "--name", VBOX_RUN_VM, "--ostype", "Other_64", "--register"])?;
+    vbox(&[
+        "modifyvm", VBOX_RUN_VM, "--memory", "1024", "--cpus", "2", "--ioapic", "on", "--firmware", "bios",
+        "--graphicscontroller", "vboxvga", "--vram", "16", "--uart1", "0x3F8", "4", "--uartmode1", "file", &serial_s,
+        "--nic1", "none", "--boot1", "disk", "--boot2", "none", "--boot3", "none",
+        "--boot4", "none",
+    ])?;
+    vbox(&["storagectl", VBOX_RUN_VM, "--name", "SATA", "--add", "sata", "--controller", "IntelAhci"])?;
+    vbox(&["storageattach", VBOX_RUN_VM, "--storagectl", "SATA", "--port", "0", "--device", "0", "--type", "hdd", "--medium", &disk])?;
+    vbox(&["setextradata", VBOX_RUN_VM, "VBoxInternal/TM/TSCMode", "RealTSCOffset"])?;
+    println!("== starting {VBOX_RUN_VM} in a window");
+    vbox(&["startvm", VBOX_RUN_VM, "--type", "gui"])?;
+    println!("== waiting a minute for it to boot, then saving its logs");
+    std::thread::sleep(Duration::from_secs(60));
+    let state = vbox(&["showvminfo", VBOX_RUN_VM, "--machinereadable"]).unwrap_or_default();
+    let line = |key: &str| state.lines().find_map(|l| l.strip_prefix(key)).unwrap_or("?").trim_matches('"').to_string();
+    println!("== state: {}", line("VMState="));
+    let cfg = line("CfgFile=");
+    let log = Path::new(&cfg).with_file_name("Logs").join("VBox.log");
+    match std::fs::copy(&log, &log_copy) {
+        Ok(_) => println!("== VirtualBox's log copied to {}", log_copy.display()),
+        Err(e) => println!("== could not copy {}: {e}", log.display()),
+    }
+    match std::fs::read(&serial) {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out);
+            println!("== COM1 ({} bytes, in {}); its last lines:", out.len(), serial.display());
+            for l in text.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
+                println!("   {l}");
+            }
+        }
+        Err(e) => println!("== nothing on COM1 ({e})"),
+    }
+    vbox_engine_of(VBOX_RUN_VM);
+    println!("== {VBOX_RUN_VM} keeps running: type in its window (right Ctrl releases the keyboard)");
+    Ok(())
+}
+
+/// [`vbox_engine`] for another machine.
+fn vbox_engine_of(vm: &str) {
+    let Ok(info) = vbox(&["showvminfo", vm, "--machinereadable"]) else { return };
+    let Some(cfg) = info.lines().find_map(|l| l.strip_prefix("CfgFile=")).map(|v| v.trim_matches('"').to_string()) else {
+        return;
+    };
+    let Ok(text) = std::fs::read(Path::new(&cfg).with_file_name("Logs").join("VBox.log")) else { return };
+    let text = String::from_utf8_lossy(&text);
+    let keys = ["HMR3Init", "fall back to NEM", "TM: TSC mode", "Guru", "VERR_", "Power off", "Triple fault", "ACPI: Power"];
+    for line in text.lines().filter(|l| keys.iter().any(|k| l.contains(k))).take(16) {
+        println!("   vbox: {}", line.trim());
     }
 }
 

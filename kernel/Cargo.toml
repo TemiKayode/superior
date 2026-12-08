@@ -16,6 +16,11 @@ bench = false
 [features]
 # Run the boot self-tests, then exit QEMU with a pass/fail code.
 selftest = []
+# DEVELOPMENT ONLY: on an x86 machine with no VT-d, let PCI devices do DMA
+# untranslated, so DMA drivers can be brought up there. Nothing confines a
+# device then; the kernel and the shell warn on every boot. Never in a
+# normal image: only `cargo xtask insecure-console-image` turns it on.
+insecure-dma = []
 
 [dependencies]
 superior-objects = { path = "../crates/objects" }

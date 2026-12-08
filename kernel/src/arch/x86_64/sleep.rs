@@ -157,6 +157,16 @@ fn set_alarm(seconds: u64) -> Result<(), &'static str> {
     set_cmos(0x01, enc(s));
     set_cmos(0x03, enc(m));
     set_cmos(0x05, hour);
+    // Where the RTC also matches a date (the FADT names the registers),
+    // 0 makes the date a don't-care: else a day the firmware left there
+    // (from its own wake-on-alarm setting) would keep the alarm from ever
+    // going off.
+    let (day, month) = acpi::rtc_alarm_date();
+    for reg in [day, month] {
+        if (0x0d..0x80).contains(&reg) {
+            set_cmos(reg, 0);
+        }
+    }
     cmos(0x0c); // clears any flag already raised
     set_cmos(0x0b, b | 0x20);
     Ok(())
@@ -291,13 +301,24 @@ pub fn suspend(seconds: u64) -> Result<Wake, &'static str> {
     interrupts::resume(masks);
     ioapic::restore();
     iommu::resume();
+    let video = smp::wake_video(page);
     smp::wake_done(page);
+    beep();
     let status = inw(s.pm1a_event) | if s.pm1b_event != 0 { inw(s.pm1b_event) } else { 0 };
     for evt in [s.pm1a_event, s.pm1b_event].into_iter().filter(|&p| p != 0) {
         outw(evt + half, inw(evt + half) & !RTC);
         outw(evt, 0xffff);
     }
     clear_alarm();
+    match video {
+        Some((4, 0x4f, mode)) => kprintln!("[power] S3: video BIOS started again, VESA mode {mode:#x} set"),
+        Some((4, s, mode)) => kprintln!("[power] S3: video BIOS started again, VESA mode {mode:#x} refused ({s:#x})"),
+        Some((3, ..)) => kprintln!("[power] S3: video BIOS started again, but no VESA mode matches the screen"),
+        Some((2, ..)) => kprintln!("[power] S3: video BIOS started again; VBE did not answer"),
+        Some((1, ..)) => kprintln!("[power] S3: no video BIOS at C000:0000"),
+        Some((s, ..)) => kprintln!("[power] S3: video steps did not run ({s})"),
+        None => {}
+    }
     Ok(if status & RTC != 0 {
         Wake::Alarm
     } else if status & PWRBTN != 0 {
@@ -305,6 +326,27 @@ pub fn suspend(seconds: u64) -> Result<Wake, &'static str> {
     } else {
         Wake::Other
     })
+}
+
+/// A short beep on the PC speaker (PIT channel 2), so a wake is heard
+/// even if the screen stays dark. Port 0x80 writes time it (about a
+/// microsecond each).
+fn beep() {
+    // SAFETY: the PIT's channel 2 and the speaker gate (port 0x61), which
+    // nothing else uses; port 0x80 is the POST code port.
+    unsafe {
+        let divisor: u16 = (1_193_182 / 880) as u16;
+        Port::<u8>::new(0x43).write(0xb6);
+        Port::<u8>::new(0x42).write(divisor as u8);
+        Port::<u8>::new(0x42).write((divisor >> 8) as u8);
+        let mut gate = Port::<u8>::new(0x61);
+        let was = gate.read();
+        gate.write(was | 3);
+        for _ in 0..150_000 {
+            Port::<u8>::new(0x80).write(0);
+        }
+        gate.write(was & !3);
+    }
 }
 
 /// Starts the CPUs that were online before the suspend (`before`) again.

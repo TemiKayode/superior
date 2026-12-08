@@ -176,6 +176,8 @@ fn kernel_start(untyped_caps: usize) -> ! {
     // controller: the log over USB ends here.
     dbc::close("the IOMMU comes on next, then user space takes the controller");
     match arch::iommu_init() {
+        #[cfg(all(feature = "insecure-dma", target_arch = "x86_64"))]
+        Some(arch::iommu::PASSTHROUGH_NAME) => insecure_dma_warning(),
         Some(name) => kprintln!("[ok] IOMMU: {name}, all DMA blocked until bound"),
         None => kprintln!("[ok] no IOMMU"),
     }
@@ -633,4 +635,16 @@ fn panic(info: &PanicInfo) -> ! {
     arch::qemu_exit(false);
     #[allow(unreachable_code)]
     arch::halt_forever()
+}
+
+/// The insecure-DMA passthrough's warning, loud on every boot. The shell
+/// finds "INSECURE DMA" in this log and repeats it after clearing the
+/// screen.
+#[cfg(all(feature = "insecure-dma", target_arch = "x86_64"))]
+fn insecure_dma_warning() {
+    kprintln!("[warn] IOMMU: {}", arch::iommu::PASSTHROUGH_NAME);
+    for _ in 0..3 {
+        kprintln!("[warn] !!! INSECURE DMA: no IOMMU; devices may read and write ALL memory !!!");
+    }
+    kprintln!("[warn] this kernel was built with insecure-dma for driver bring-up only; do not use it for anything else");
 }

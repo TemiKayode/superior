@@ -19,6 +19,14 @@ pub fn startup_page(regions: &MemoryRegions) -> Option<u64> {
         })
 }
 
+/// Whether the bootloader came from a BIOS: its map then has the E820
+/// kinds it does not know (as `UnknownBios`), and none of UEFI's.
+pub fn from_bios(regions: &MemoryRegions) -> bool {
+    let bios = regions.iter().any(|r| matches!(r.kind, MemoryRegionKind::UnknownBios(_)));
+    let uefi = regions.iter().any(|r| matches!(r.kind, MemoryRegionKind::UnknownUefi(_)));
+    bios && !uefi
+}
+
 pub fn init(regions: &MemoryRegions) -> Summary {
     let mut s = Summary::default();
     for r in regions

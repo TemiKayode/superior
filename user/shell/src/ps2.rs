@@ -237,6 +237,18 @@ mod imp {
                 self.write(self.status, STATUS, RESET_CPU);
             }
         }
+
+        /// Sets the keyboard's lights: bit 0 Scroll Lock, 1 Num Lock, 2
+        /// Caps Lock. Each byte is acknowledged (0xfa), read here.
+        pub fn leds(&self, mask: u8) {
+            for b in [0xed, mask as u64 & 7] {
+                if !self.ready_to_write() {
+                    return;
+                }
+                self.write(self.data, DATA, b);
+                let _ = self.read_reply();
+            }
+        }
     }
 }
 
@@ -263,6 +275,8 @@ mod imp {
         }
 
         pub fn reset_machine(&self) {}
+
+        pub fn leds(&self, _mask: u8) {}
     }
 }
 

@@ -2476,6 +2476,7 @@ cargo xtask run            # boot the shell in QEMU (x86-64), its console on thi
 cargo xtask run aarch64    # the same on QEMU's AArch64 virt machine
 cargo xtask console-test   # the kernel's log on the boot framebuffer, from a BIOS and from UEFI, checked by screenshot
 cargo xtask console-image  # a USB-stick image whose shell is a console on the screen and the PS/2 keyboard
+cargo xtask console-uefi-image x86_64 # the same console as a GPT/UEFI disk image
 cargo xtask console-shell-test  # type on QEMU's PS/2 keyboard; the screen console checked pixel by pixel
 cargo xtask uefi-test      # x86-64 booted by UEFI firmware (OVMF): the shell session and the driver test
 cargo xtask uefi-test aarch64  # AArch64 booted by UEFI firmware (edk2) through loader/, from its device tree and from ACPI: the shell session and the driver test

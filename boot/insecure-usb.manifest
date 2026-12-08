@@ -1,0 +1,45 @@
+# DEVELOPMENT ONLY: `cargo xtask insecure-usb-image`, with a kernel built
+# with `insecure-dma`. For a PC with no VT-d (the Acer Aspire 4830TG): the
+# screen console of console.manifest, plus the PCI bus server and the
+# xHCI driver, whose DMA nothing confines here. It shows that DMA drivers
+# run on such a machine (the controller comes up and the devices on its
+# ports are read) before a network or Wi-Fi driver is brought up the same
+# way. No disk driver: nothing here writes to any disk.
+
+component shell
+  image shell
+  memory 21
+  vspace 18
+  device uart 0
+  device uart-irq 1
+  notification 2
+  device timer 3
+  untyped 16 4
+  device exit 5
+  device ps2 10
+  device framebuffer 12
+  device ps2-irq 14
+  control 15
+  power-control
+
+component pcibus
+  image pcibus
+  priority 12
+  cspace 7
+  provides pci 0
+  device pci-config 1
+  device pci-mmio 2
+  device pci-io 88
+  device msi 3
+  device iommu 11
+  untyped 18 12
+  device intx 80
+
+component xhci
+  image xhci
+  priority 11
+  uses pci 0
+  provides usb 1
+  notification 2
+  # 256 KiB: room for a real controller's scratchpad buffers.
+  untyped 18 3

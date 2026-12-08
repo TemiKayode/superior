@@ -49,6 +49,11 @@ const DEVICE_PAGES: u64 = LISTENER + MAX_DEVICES as u64;
 const PAGES_PER_DEVICE: u64 = 5;
 const BAR_SLOTS: u64 = DEVICE_PAGES + PAGES_PER_DEVICE * MAX_DEVICES as u64;
 const MAX_BAR_PAGES: u64 = 8;
+/// The scratchpad buffer array, then the buffers, for controllers that
+/// want them (real ones often do; QEMU's does not).
+const SCRATCHPAD_ARRAY: u64 = BAR_SLOTS + MAX_BAR_PAGES;
+const SCRATCHPAD_PAGES: u64 = SCRATCHPAD_ARRAY + 1;
+const MAX_SCRATCHPADS: u32 = 8;
 
 const BAR_VA: u64 = USER_BASE + 0x4000_0000;
 const DMA_VA: u64 = USER_BASE + 0x5000_0000;
@@ -284,6 +289,46 @@ impl Bars {
     }
 }
 
+/// USB legacy support: the extended capabilities from `xecp`, for ID 1,
+/// where the OS asks for the controller and waits (up to a second) for
+/// the firmware to let go, then turns off the firmware's SMIs.
+fn handoff(bars: &mut Bars, mut xecp: u64) -> Result<(), Failure> {
+    const LEGACY: u32 = 1;
+    const BIOS_OWNED: u32 = 1 << 16;
+    const OS_OWNED: u32 = 1 << 24;
+    // Bounded: a broken list must not loop.
+    for _ in 0..64 {
+        let regs = Mmio { base: bars.map(0, xecp, 8)? };
+        let cap = regs.read32(0);
+        if cap & 0xff == LEGACY {
+            if cap & BIOS_OWNED != 0 {
+                regs.write32(0, cap | OS_OWNED);
+                let start = ticks();
+                while regs.read32(0) & BIOS_OWNED != 0 {
+                    if ticks() > start + 100 {
+                        say!("the firmware kept the controller; taking it anyway");
+                        regs.write32(0, (regs.read32(0) & !BIOS_OWNED) | OS_OWNED);
+                        break;
+                    }
+                    syscall(Syscall::Yield, 0, [0; 4]);
+                }
+                say!("taken from the firmware (USB legacy support)");
+            }
+            // SMI enables off (bits 0, 4, 13-15); the status bits
+            // (29-31) are write 1 to clear.
+            let ctl = regs.read32(4);
+            regs.write32(4, (ctl & !(1 | 1 << 4 | 7 << 13)) | 7 << 29);
+            return Ok(());
+        }
+        let next = (cap >> 8 & 0xff) as u64 * 4;
+        if next == 0 {
+            break;
+        }
+        xecp += next;
+    }
+    Ok(())
+}
+
 fn wait_for(what: &'static str, mut done: impl FnMut() -> bool) -> Result<(), Failure> {
     let start = ticks();
     while !done() {
@@ -312,8 +357,8 @@ fn start() -> Result<Hc, Failure> {
     let hcc1 = cap.read32(HCCPARAMS1);
     let (max_slots, max_ports) = (hcs1 & 0xff, hcs1 >> 24);
     let scratchpads = (hcs2 >> 27 & 0x1f) | (hcs2 >> 21 & 0x1f) << 5;
-    if scratchpads != 0 {
-        return Err(("the controller wants scratchpad buffers", scratchpads as u64));
+    if scratchpads > MAX_SCRATCHPADS {
+        return Err(("the controller wants too many scratchpad buffers", scratchpads as u64));
     }
     let csz = if hcc1 & 1 << 2 != 0 { 64 } else { 32 };
     let dboff = cap.read32(DBOFF) as u64 & !3;
@@ -327,6 +372,13 @@ fn start() -> Result<Hc, Failure> {
     let db = Mmio {
         base: bars.map(0, dboff, 4 * (max_slots as u64 + 1))?,
     };
+
+    // Take the controller from the firmware, if it drives it (USB legacy
+    // support: the BIOS's keyboard emulation), before stopping it.
+    let xecp = (hcc1 >> 16) as u64 * 4;
+    if xecp != 0 {
+        handoff(&mut bars, xecp)?;
+    }
 
     // Stop and reset the controller.
     op.write32(USBCMD, op.read32(USBCMD) & !CMD_RUN);
@@ -345,6 +397,20 @@ fn start() -> Result<Hc, Failure> {
     let cmd = Ring::new(CMD_RING)?;
     let events = dma_page(EVENT_RING)?;
     let scratch = dma_page(SCRATCH)?;
+    if scratchpads != 0 {
+        // Context array entry 0: the scratchpad buffer array, an entry
+        // per buffer (each a page the controller keeps to itself).
+        let array = dma_page(SCRATCHPAD_ARRAY)?;
+        for i in 0..scratchpads as u64 {
+            let page = dma_page(SCRATCHPAD_PAGES + i)?;
+            // SAFETY: the array's page is mapped; entry i of 512.
+            unsafe { ((array.va + 8 * i) as *mut u64).write_volatile(page.dma) };
+        }
+        // SAFETY: the context array's page is mapped.
+        unsafe { (dcbaa.va as *mut u64).write_volatile(array.dma) };
+        dma_barrier();
+        say!("{scratchpads} scratchpad buffers");
+    }
     let slots = max_slots.min(MAX_DEVICES as u32 * 2);
     op.write32(CONFIG, slots);
     op.write32(DCBAAP, dcbaa.dma as u32);

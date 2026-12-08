@@ -178,7 +178,7 @@ pub fn init() -> Option<&'static str> {
         remap &= ecap & ECAP_QI != 0 && ecap & ECAP_IR != 0;
     }
     if units().next().is_none() {
-        return None;
+        return passthrough();
     }
     for u in units() {
         start(u, remap)?;
@@ -401,8 +401,28 @@ fn unroute(sid: u16) {
 }
 
 pub fn present() -> bool {
-    units().next().is_some()
+    units().next().is_some() || PASSTHROUGH.load(Ordering::Relaxed)
 }
+
+/// Set (only in a kernel built with `insecure-dma`, on a machine with no
+/// unit) when devices are let do DMA untranslated: I/O spaces exist so
+/// drivers run, but mapping in one confines nothing, since a device can
+/// reach all of memory. For bringing drivers up on a machine without
+/// VT-d; never in an image anyone relies on.
+static PASSTHROUGH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// With no unit: in an `insecure-dma` kernel, passthrough (see
+/// [`PASSTHROUGH`]); otherwise no IOMMU.
+fn passthrough() -> Option<&'static str> {
+    if !cfg!(feature = "insecure-dma") {
+        return None;
+    }
+    PASSTHROUGH.store(true, Ordering::Relaxed);
+    Some(PASSTHROUGH_NAME)
+}
+
+/// What [`init`] calls passthrough; the kernel's log warns on it.
+pub const PASSTHROUGH_NAME: &str = "none, passthrough (insecure-dma)";
 
 pub fn levels() -> usize {
     3
@@ -464,7 +484,8 @@ fn context_entry(sid: u16) -> Option<(*mut u64, usize)> {
 /// Whether requester ID `sid` can be bound: on a bus the tables reach,
 /// and under a unit the kernel drives (from ACPI's DMAR).
 pub fn valid_sid(sid: u16) -> bool {
-    ((sid >> 8) as u64) < PCI_BUSES && unit_of(sid).is_some()
+    ((sid >> 8) as u64) < PCI_BUSES
+        && (unit_of(sid).is_some() || PASSTHROUGH.load(Ordering::Relaxed))
 }
 
 /// Translates requester `sid`'s DMA through the tables under `root`.
