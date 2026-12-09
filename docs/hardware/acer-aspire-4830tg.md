@@ -32,7 +32,7 @@ it is also the Windows build PC.
 | Keyboard interrupt | yes: IRQ 1 → GSI 1; the shell sleeps until a key is pressed | `log PS/2` |
 | IPC round trip | median 1,656 cycles at first (2,080 before the fast path); 2026-11-20: median 1,792, p99 1,808, max 4,308, min 1,760 | `ipc 100000` |
 | Timer wake-up jitter | 2026-11-20, 1,000 ticks: p50 0.0 µs, p99 0.1 µs, max 2,209 µs (one wake 2.2 ms early, none late by more than 0.1 µs); the cycle counter runs at 2,493 MHz | `latency 1000` |
-| S3 sleep | `\_S3_` found (SLP_TYP 5, PM1a control at 0x404, FACS at 0x96f6d000). First try: the laptop slept, but neither a key nor 10 s brought it back. Since then: the RTC's day alarm is cleared, the video BIOS is run again on wake, and a wake beeps and flashes the keyboard lights | `suspend 10`, then `log power` |
+| S3 sleep | `\_S3_` found (SLP_TYP 5, PM1a control at 0x404, FACS at 0x96f6d000). **Open: sleeps, never wakes.** The laptop sleeps. On wake the BIOS jumps back to Superior's wake entry, which beeps, but nothing after it is seen: the screen stays dark and the keyboard does nothing. `_PTS` was decoded and is not the cause. See [docs/issues/acer-s3-wake.md](../issues/acer-s3-wake.md) | `suspend 10`, then `log power` |
 | Reboot / power off | yes | `reboot`, `shutdown` |
 | DMA without an IOMMU | not tried yet | the `insecure-usb` image, below |
 
