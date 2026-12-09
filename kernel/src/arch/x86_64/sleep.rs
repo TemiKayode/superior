@@ -280,7 +280,7 @@ pub fn suspend(seconds: u64) -> Result<Wake, &'static str> {
     let page = smp::prepare_wake(sup_s3_wake as *const () as u64, stack).ok_or("no start-up page to resume through")?;
     // A beep on the way down too: on a laptop whose PC speaker is not
     // wired through, none of the wake beeps can be heard either.
-    beep();
+    beep(440);
     let mode = enter_acpi_mode(s.pm1a_control);
     kprintln!(
         "[power] S3: {mode}; SLP_TYP {}/{}, PM1a control {:#x}, event {:#x}",
@@ -319,8 +319,10 @@ pub fn suspend(seconds: u64) -> Result<Wake, &'static str> {
     };
     let a = control(s.pm1a_control, s.s3.0);
     let b = if s.pm1b_control != 0 { control(s.pm1b_control, s.s3.1) } else { 0 };
-    // A second beep: everything before the sleep command went through.
-    beep();
+    // A second, higher beep half a second later: everything before the
+    // sleep command went through.
+    apic::delay_us(500_000);
+    beep(660);
     // SAFETY: saves the callee-saved registers and stack, and writes the
     // sleep command; the machine wakes into `sup_s3_wake`, which returns
     // here with them.
@@ -345,7 +347,7 @@ pub fn suspend(seconds: u64) -> Result<Wake, &'static str> {
     iommu::resume();
     let video = smp::wake_video(page);
     smp::wake_done(page);
-    beep();
+    beep(880);
     let status = inw(s.pm1a_event) | if s.pm1b_event != 0 { inw(s.pm1b_event) } else { 0 };
     for evt in [s.pm1a_event, s.pm1b_event].into_iter().filter(|&p| p != 0) {
         outw(evt + half, inw(evt + half) & !RTC);
@@ -373,11 +375,11 @@ pub fn suspend(seconds: u64) -> Result<Wake, &'static str> {
 /// A short beep on the PC speaker (PIT channel 2), so a wake is heard
 /// even if the screen stays dark. Port 0x80 writes time it (about a
 /// microsecond each).
-fn beep() {
+fn beep(hz: u32) {
     // SAFETY: the PIT's channel 2 and the speaker gate (port 0x61), which
     // nothing else uses; port 0x80 is the POST code port.
     unsafe {
-        let divisor: u16 = (1_193_182 / 880) as u16;
+        let divisor: u16 = (1_193_182 / hz) as u16;
         Port::<u8>::new(0x43).write(0xb6);
         Port::<u8>::new(0x42).write(divisor as u8);
         Port::<u8>::new(0x42).write((divisor >> 8) as u8);
