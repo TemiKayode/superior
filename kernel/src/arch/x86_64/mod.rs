@@ -63,6 +63,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     smp::BIOS_BOOT.store(boot_memory::from_bios(&boot_info.memory_regions), core::sync::atomic::Ordering::Relaxed);
     if let Some(page) = boot_memory::startup_page(&boot_info.memory_regions) {
         smp::STARTUP_PAGE.store(page, core::sync::atomic::Ordering::Relaxed);
+        kprintln!("[ok] start-up page (other CPUs, S3 wake) at {page:#x}");
     }
     let mem = boot_memory::init(&boot_info.memory_regions);
     crate::report_memory(&mem);
