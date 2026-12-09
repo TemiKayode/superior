@@ -50,7 +50,10 @@ core::arch::global_asm!(
     "    mov $0xff0, %sp",
     "    mov %ax, %es",
     "    movb $1, 0x604",
-    // Heard with no screen: a low beep (440 Hz), the wake reached here.
+    // Seen and heard with no screen: Caps Lock's light and a low beep
+    // (440 Hz), the wake reached here.
+    "    mov $4, %bl",
+    "    call sup_ap_leds",
     "    mov $2712, %bx",
     "    call sup_ap_beep",
     "    push %ds",
@@ -68,7 +71,10 @@ core::arch::global_asm!(
     "    mov %ax, %ss",
     "    mov $0xff0, %sp",
     "    movb $2, 0x604",
-    // A middle beep (660 Hz): the video BIOS's start-up came back.
+    // Num Lock's light too and a middle beep (660 Hz): the video BIOS's
+    // start-up came back.
+    "    mov $6, %bl",
+    "    call sup_ap_leds",
     "    mov $1808, %bx",
     "    call sup_ap_beep",
     "    cmpw $0, sup_ap_vw - sup_ap_start",
@@ -154,6 +160,25 @@ core::arch::global_asm!(
     "    in $0x61, %al",
     "    and $0xfc, %al",
     "    out %al, $0x61",
+    "    ret",
+    // The keyboard's lights to %bl (bit 0 Scroll, 1 Num, 2 Caps Lock):
+    // command 0xed, then the mask, each once the controller's input
+    // buffer is empty, and each answer read (or given up on).
+    "sup_ap_leds:",
+    "    mov $0xed, %ah",
+    "    call 7f",
+    "    mov %bl, %ah",
+    "7:  mov $0xffff, %cx",
+    "8:  in $0x64, %al",
+    "    test $2, %al",
+    "    loopnz 8b",
+    "    mov %ah, %al",
+    "    out %al, $0x60",
+    "    mov $0xffff, %cx",
+    "5:  in $0x64, %al",
+    "    test $1, %al",
+    "    loopz 5b",
+    "    in $0x60, %al",
     "    ret",
     "9:  cli",
     "    cld",

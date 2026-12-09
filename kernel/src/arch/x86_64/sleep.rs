@@ -278,6 +278,9 @@ pub fn suspend(seconds: u64) -> Result<Wake, &'static str> {
     let s = acpi::sleep().ok_or("no S3 in the firmware's tables")?;
     let stack = gdt::kernel_stack_top(0) - 4096;
     let page = smp::prepare_wake(sup_s3_wake as *const () as u64, stack).ok_or("no start-up page to resume through")?;
+    // A beep on the way down too: on a laptop whose PC speaker is not
+    // wired through, none of the wake beeps can be heard either.
+    beep();
     let mode = enter_acpi_mode(s.pm1a_control);
     kprintln!(
         "[power] S3: {mode}; SLP_TYP {}/{}, PM1a control {:#x}, event {:#x}",
