@@ -765,3 +765,24 @@ pub fn sleep_type(d: &[u8], name: [u8; 4]) -> Option<(u8, u8)> {
         _ => Some((a as u8 & 7, aml.integer(next)?.0 as u8 & 7)),
     }
 }
+
+/// The bytecode of the method `name` (as `*b"_PTS"`), found by searching
+/// the DSDT `d` for `Method (name, ...)`: the bytes after its flags, to
+/// its end. Read, not run: for the boot log, to see what the firmware
+/// does on the way to sleep.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+pub fn method_body(d: &[u8], name: [u8; 4]) -> Option<&[u8]> {
+    let aml = Aml::new(d);
+    (36..d.len().saturating_sub(8)).find_map(|i| {
+        if d[i] != 0x14 {
+            return None;
+        }
+        let (_, end) = aml.package(i + 1)?;
+        let (_, used) = aml.pkg_len(i + 1)?;
+        let mut at = i + 1 + used;
+        if d.get(at) == Some(&b'\\') {
+            at += 1;
+        }
+        (d.get(at..at + 4) == Some(&name[..])).then(|| d.get(at + 5..end)).flatten()
+    })
+}

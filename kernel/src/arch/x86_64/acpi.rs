@@ -693,6 +693,25 @@ fn dsdt(rsdp: u64) {
     };
     // SAFETY: the DSDT lies in RAM the kernel maps whole; read only.
     let bytes = unsafe { core::slice::from_raw_parts(phys_ptr(d) as *const u8, len as usize) };
+    // What the firmware's own way to sleep does, which the kernel does not
+    // run: its bytecode, for `log _PTS`.
+    match aml::method_body(bytes, *b"_PTS") {
+        Some(body) => {
+            kprintln!("[ok] ACPI _PTS: {} bytes of bytecode", body.len());
+            for (i, line) in body.chunks(20).take(24).enumerate() {
+                let mut hex = [0u8; 60];
+                for (j, b) in line.iter().enumerate() {
+                    let digits = b"0123456789abcdef";
+                    hex[j * 3] = digits[(b >> 4) as usize];
+                    hex[j * 3 + 1] = digits[(b & 15) as usize];
+                    hex[j * 3 + 2] = b' ';
+                }
+                let text = core::str::from_utf8(&hex[..line.len() * 3]).unwrap_or("");
+                kprintln!("     _PTS {:03x}: {text}", i * 20);
+            }
+        }
+        None => kprintln!("[ok] ACPI: no _PTS method found in the DSDT"),
+    }
     match (PM1.get(), aml::sleep_type(bytes, *b"_S3_")) {
         (Some(&(pm1a_event, pm1b_event, pm1_event_len, pm1a_control, pm1b_control, facs)), Some(s3)) => {
             SLEEP.call_once(|| Sleep { pm1a_event, pm1b_event, pm1_event_len, pm1a_control, pm1b_control, facs, s3 });
