@@ -253,10 +253,61 @@ core::arch::global_asm!(
     "    in $0x61, %al",
     "    and $0xfc, %al",
     "    out %al, $0x61",
+    // Whether this code is being read as 16- or 32-bit (a BIOS may leave
+    // CS's cache 32-bit): as 16-bit these bytes are `mov $0, %ax` and a
+    // short jump to the 16-bit way; as 32-bit, one `mov` and on into the
+    // 32-bit way. Either way, as Linux does: DS onto this page, the wake
+    // GDT, protected mode, and a far jump to its 16-bit code segment, so
+    // every segment cache is loaded whole.
+    "    .byte 0xb8, 0, 0, 0xeb, 4f - 5f",
+    "5:",
+    ".code32",
+    "    .byte 0x66, 0xb8",
+    ".global sup_wake_ds32",
+    "sup_wake_ds32: .word 0",
+    "    mov %ax, %ds",
+    "    lgdtl sup_wake_gdtr - sup_ap_start",
+    "    mov %cr0, %eax",
+    "    or $1, %al",
+    "    mov %eax, %cr0",
+    "    ljmpw $0x08, $(6f - sup_ap_start)",
+    ".code16",
+    "4:  .byte 0xb8",
+    ".global sup_wake_ds16",
+    "sup_wake_ds16: .word 0",
+    "    mov %ax, %ds",
+    "    lgdtl sup_wake_gdtr - sup_ap_start",
+    "    mov %cr0, %eax",
+    "    or $1, %al",
+    "    mov %eax, %cr0",
+    "    ljmpw $0x08, $(6f - sup_ap_start)",
+    // 16-bit protected mode, segments based at this page: the data
+    // segments loaded, then back to real mode at the page's start.
+    "6:  mov $0x10, %ax",
+    "    mov %ax, %ds",
+    "    mov %ax, %es",
+    "    mov %ax, %ss",
+    "    mov %ax, %fs",
+    "    mov %ax, %gs",
+    "    mov %cr0, %eax",
+    "    and $0xfe, %al",
+    "    mov %eax, %cr0",
     "    .byte 0xea",
     "    .word 0",
     ".global sup_wake_seg",
     "sup_wake_seg: .word 0",
+    // The wake GDT: 16-bit code (0x08) and data (0x10) of 64 KiB, their
+    // base the page (patched in).
+    ".balign 8",
+    ".global sup_wake_gdt",
+    "sup_wake_gdt:",
+    "    .quad 0",
+    "    .quad 0x00009a000000ffff",
+    "    .quad 0x000092000000ffff",
+    ".global sup_wake_gdtr",
+    "sup_wake_gdtr:",
+    "    .word 23",
+    "    .long 0",
     ".balign 8",
     "sup_ap_gdt:",
     "    .quad 0",
@@ -330,6 +381,10 @@ extern "C" {
     static sup_ap_gdt_at: u64;
     static sup_wake_start: u8;
     static sup_wake_seg: u8;
+    static sup_wake_ds16: u8;
+    static sup_wake_ds32: u8;
+    static sup_wake_gdt: u8;
+    static sup_wake_gdtr: u8;
 }
 
 /// Where `sym` lands in the copy at `page`.
@@ -443,8 +498,24 @@ fn set_start(page: u64, stack: u64, cpu: usize) {
 pub fn prepare_wake(entry: u64, stack: u64) -> Option<u64> {
     let page = install(entry)?;
     set_start(page, stack, 0);
-    // SAFETY: a field inside the trampoline's copy; no CPU is in it.
-    unsafe { (at(page, &raw const sup_wake_seg) as *mut u16).write_unaligned((page >> 4) as u16) };
+    // The wake entry's segment, and its GDT's 16-bit segments based at
+    // the page (base bits 0-23 at bytes 2-4; the page is below 1 MiB).
+    // SAFETY: fields inside the trampoline's copy; no CPU is in it.
+    unsafe {
+        let seg = (page >> 4) as u16;
+        for field in [&raw const sup_wake_seg, &raw const sup_wake_ds16, &raw const sup_wake_ds32] {
+            (at(page, field) as *mut u16).write_unaligned(seg);
+        }
+        let gdt = at(page, &raw const sup_wake_gdt);
+        for desc in 1..3 {
+            let base = gdt.add(desc * 8 + 2);
+            base.write(page as u8);
+            base.add(1).write((page >> 8) as u8);
+            base.add(2).write((page >> 16) as u8);
+        }
+        let gdt_at = page + ((&raw const sup_wake_gdt) as u64 - (&raw const sup_ap_start) as u64);
+        (at(page, &raw const sup_wake_gdtr).add(2) as *mut u32).write_unaligned(gdt_at as u32);
+    }
     // A BIOS machine's screen: started again by its video BIOS on the way
     // through, in the mode it had (see the trampoline).
     // The VBE blocks and stack are in the page from 0x300: the code must
