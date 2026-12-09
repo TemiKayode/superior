@@ -42,14 +42,14 @@ core::arch::global_asm!(
     // (`acpi_sleep=s3_bios,s3_mode`): run the video BIOS's start-up at
     // C000:0003, then find the VESA mode with the screen's size and depth
     // that has a linear framebuffer, and set it. With the VBE blocks at
-    // 0x300 and 0x500 in this page, past the code, and the stack above,
-    // about 2.5 KiB (video BIOSes want a deep one).
+    // 0x400 and 0x600 in this page, past the code, and the stack above,
+    // about 2 KiB (video BIOSes want a deep one).
     "    cmpb $0, sup_ap_video - sup_ap_start",
     "    je 9f",
     "    mov %ax, %ss",
     "    movl $0xff0, %esp",
     "    mov %ax, %es",
-    "    movb $1, 0x604",
+    "    movb $1, 0x704",
     // Seen and heard with no screen: Caps Lock's light and a low beep
     // (440 Hz), the wake reached here.
     "    mov $4, %bl",
@@ -73,7 +73,7 @@ core::arch::global_asm!(
     "    mov %ax, %es",
     "    mov %ax, %ss",
     "    movl $0xff0, %esp",
-    "    movb $2, 0x604",
+    "    movb $2, 0x704",
     // Num Lock's light too and a middle beep (660 Hz): the video BIOS's
     // start-up came back.
     "    mov $6, %bl",
@@ -82,9 +82,9 @@ core::arch::global_asm!(
     "    call sup_ap_beep",
     "    cmpw $0, sup_ap_vw - sup_ap_start",
     "    je 9f",
-    "    movl $0x32454256, 0x300", // "VBE2"
+    "    movl $0x32454256, 0x400", // "VBE2"
     "    mov $0x4f00, %ax",
-    "    mov $0x300, %di",
+    "    mov $0x400, %di",
     "    int $0x10",
     "    cli",
     "    cld",
@@ -93,22 +93,22 @@ core::arch::global_asm!(
     "    mov %bx, %es",
     "    cmp $0x4f, %ax",
     "    jne 9f",
-    "    movb $3, 0x604",
+    "    movb $3, 0x704",
     // The mode list (a far pointer at 14), at most 256 modes.
-    "    movw $256, 0x600",
-    "    mov 0x30e, %si",
-    "    mov 0x310, %ax",
+    "    movw $256, 0x700",
+    "    mov 0x40e, %si",
+    "    mov 0x410, %ax",
     "    mov %ax, %fs",
     "3:  mov %fs:(%si), %cx",
     "    cmp $0xffff, %cx",
     "    je 9f",
-    "    decw 0x600",
+    "    decw 0x700",
     "    jz 9f",
     "    push %fs",
     "    push %si",
     "    push %cx",
     "    mov $0x4f01, %ax",
-    "    mov $0x500, %di",
+    "    mov $0x600, %di",
     "    int $0x10",
     "    cli",
     "    cld",
@@ -121,32 +121,38 @@ core::arch::global_asm!(
     "    cmp $0x4f, %ax",
     "    jne 4f",
     // A linear framebuffer, the width, the height, the bits per pixel.
-    "    testb $0x80, 0x500",
+    "    testb $0x80, 0x600",
     "    jz 4f",
-    "    mov 0x512, %ax",
+    "    mov 0x612, %ax",
     "    cmp sup_ap_vw - sup_ap_start, %ax",
     "    jne 4f",
-    "    mov 0x514, %ax",
+    "    mov 0x614, %ax",
     "    cmp sup_ap_vh - sup_ap_start, %ax",
     "    jne 4f",
-    "    movb 0x519, %al",
+    "    movb 0x619, %al",
     "    cmpb sup_ap_vbpp - sup_ap_start, %al",
     "    jne 4f",
-    "    mov %cx, 0x606",
+    "    mov %cx, 0x706",
     "    mov %cx, %bx",
     "    or $0x4000, %bx",
     "    mov $0x4f02, %ax",
     "    int $0x10",
     "    mov %cs, %bx",
     "    mov %bx, %ds",
-    "    mov %ax, 0x602",
-    "    movb $4, 0x604",
+    "    mov %ax, 0x702",
+    "    movb $4, 0x704",
     "    jmp 9f",
     "4:  add $2, %si",
     "    jmp 3b",
     // A beep of about 0.15 s on the PC speaker, PIT divisor in %bx; the
     // length timed by port 0x80 writes (about a microsecond each).
+    // Silence first, as long again, so beeps in a row can be counted.
     "sup_ap_beep:",
+    "    mov $0xffff, %cx",
+    "7:  out %al, $0x80",
+    "    out %al, $0x80",
+    "    out %al, $0x80",
+    "    loop 7b",
     "    mov $0xb6, %al",
     "    out %al, $0x43",
     "    mov %bl, %al",
@@ -519,10 +525,10 @@ pub fn prepare_wake(entry: u64, stack: u64) -> Option<u64> {
     }
     // A BIOS machine's screen: started again by its video BIOS on the way
     // through, in the mode it had (see the trampoline).
-    // The VBE blocks and stack are in the page from 0x300: the code must
+    // The VBE blocks and stack are in the page from 0x400: the code must
     // end before.
     let len = (&raw const sup_ap_end) as usize - (&raw const sup_ap_start) as usize;
-    if len <= 0x300 {
+    if len <= 0x400 {
         // 1: any S3 wake (the lights and beep on the way through); 2: a
         // BIOS machine, the video steps too.
         let bios = BIOS_BOOT.load(Ordering::Relaxed);
@@ -551,7 +557,7 @@ pub fn wake_vector(page: u64) -> u32 {
 /// Where in the start-up page the S3 wake's video steps record how far
 /// they got (1 in, 2 the video BIOS started, 3 VBE answered, 4 a mode
 /// set), then VBE's answer to setting the mode and the mode.
-const WAKE_STEP: u64 = 0x604;
+const WAKE_STEP: u64 = 0x704;
 
 /// After an S3 wake, before [`wake_done`]: how far the video steps got
 /// on the way through the trampoline, VBE's status and the mode.
@@ -562,8 +568,8 @@ pub fn wake_video(page: u64) -> Option<(u8, u16, u16)> {
     // SAFETY: the start-up page, still mapped; nothing else writes it.
     unsafe {
         let step = vm::phys_ptr(page + WAKE_STEP).read_volatile();
-        let status = (vm::phys_ptr(page + 0x602) as *const u16).read_unaligned();
-        let mode = (vm::phys_ptr(page + 0x606) as *const u16).read_unaligned();
+        let status = (vm::phys_ptr(page + 0x702) as *const u16).read_unaligned();
+        let mode = (vm::phys_ptr(page + 0x706) as *const u16).read_unaligned();
         Some((step, status, mode))
     }
 }
