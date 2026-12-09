@@ -298,13 +298,13 @@ pub fn suspend(seconds: u64) -> Result<Wake, &'static str> {
     let masks = interrupts::pic_masks();
     let chipset = save_chipset();
     ioapic::save();
-    // Where the firmware resumes: the start-up page, as a real-mode
-    // address (it jumps to page/16:0); the 64-bit vector unused.
+    // Where the firmware resumes: the wake's own entry in the start-up
+    // page, as a real-mode address; the 64-bit vector unused.
     let facs = super::vm::phys_ptr(s.facs);
     // SAFETY: the FACS, in memory the firmware set aside for it (checked
     // in `acpi::fadt`: signature and at least 32 bytes long).
     unsafe {
-        (facs.add(12) as *mut u32).write_volatile(page as u32);
+        (facs.add(12) as *mut u32).write_volatile(smp::wake_vector(page));
         (facs.add(24) as *mut u64).write_volatile(0);
     }
     // Status cleared (each bit by writing it), the RTC enabled to wake.

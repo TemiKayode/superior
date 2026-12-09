@@ -47,7 +47,7 @@ core::arch::global_asm!(
     "    cmpb $0, sup_ap_video - sup_ap_start",
     "    je 9f",
     "    mov %ax, %ss",
-    "    mov $0xff0, %sp",
+    "    movl $0xff0, %esp",
     "    mov %ax, %es",
     "    movb $1, 0x604",
     // Seen and heard with no screen: Caps Lock's light and a low beep
@@ -72,7 +72,7 @@ core::arch::global_asm!(
     "    mov %ax, %ds",
     "    mov %ax, %es",
     "    mov %ax, %ss",
-    "    mov $0xff0, %sp",
+    "    movl $0xff0, %esp",
     "    movb $2, 0x604",
     // Num Lock's light too and a middle beep (660 Hz): the video BIOS's
     // start-up came back.
@@ -220,6 +220,43 @@ core::arch::global_asm!(
     "    movq (sup_ap_cpu - sup_ap_start)(%rsi), %rdi",
     "    movq (sup_ap_entry - sup_ap_start)(%rsi), %rax",
     "    jmpq *%rax",
+    // The S3 wake's own entry (the FACS waking vector points here, not
+    // at the start). A BIOS may come here from protected mode with its own
+    // CS:IP split of the address and odd segment caches, as Linux's
+    // wakeup code warns: first a very low beep (220 Hz, about 0.25 s)
+    // with no memory or stack, in instructions that mean the same in
+    // 16- and 32-bit code; then a far jump to the page's own segment and
+    // the start, where the stack pointer is set whole.
+    ".code16",
+    ".global sup_wake_start",
+    "sup_wake_start:",
+    "    cli",
+    "    mov $0xb6, %al",
+    "    out %al, $0x43",
+    "    mov $0x30, %al",
+    "    out %al, $0x42",
+    "    mov $0x15, %al",
+    "    out %al, $0x42",
+    "    in $0x61, %al",
+    "    or $3, %al",
+    "    out %al, $0x61",
+    "    mov $4, %ch",
+    "1:  mov $0, %dh",
+    "2:  mov $0, %dl",
+    "3:  out %al, $0x80",
+    "    dec %dl",
+    "    jnz 3b",
+    "    dec %dh",
+    "    jnz 2b",
+    "    dec %ch",
+    "    jnz 1b",
+    "    in $0x61, %al",
+    "    and $0xfc, %al",
+    "    out %al, $0x61",
+    "    .byte 0xea",
+    "    .word 0",
+    ".global sup_wake_seg",
+    "sup_wake_seg: .word 0",
     ".balign 8",
     "sup_ap_gdt:",
     "    .quad 0",
@@ -291,6 +328,8 @@ extern "C" {
     static sup_ap_pm32_at: u64;
     static sup_ap_lm64_at: u64;
     static sup_ap_gdt_at: u64;
+    static sup_wake_start: u8;
+    static sup_wake_seg: u8;
 }
 
 /// Where `sym` lands in the copy at `page`.
@@ -404,6 +443,8 @@ fn set_start(page: u64, stack: u64, cpu: usize) {
 pub fn prepare_wake(entry: u64, stack: u64) -> Option<u64> {
     let page = install(entry)?;
     set_start(page, stack, 0);
+    // SAFETY: a field inside the trampoline's copy; no CPU is in it.
+    unsafe { (at(page, &raw const sup_wake_seg) as *mut u16).write_unaligned((page >> 4) as u16) };
     // A BIOS machine's screen: started again by its video BIOS on the way
     // through, in the mode it had (see the trampoline).
     // The VBE blocks and stack are in the page from 0x300: the code must
@@ -426,6 +467,13 @@ pub fn prepare_wake(entry: u64, stack: u64) -> Option<u64> {
         }
     }
     Some(page)
+}
+
+/// The real-mode address the firmware resumes at, for the FACS: the
+/// wake's own entry in the start-up page `page` from [`prepare_wake`].
+pub fn wake_vector(page: u64) -> u32 {
+    let off = (&raw const sup_wake_start) as usize - (&raw const sup_ap_start) as usize;
+    (page as usize + off) as u32
 }
 
 /// Where in the start-up page the S3 wake's video steps record how far
