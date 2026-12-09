@@ -357,6 +357,7 @@ core::arch::global_asm!(
     "sup_ap_gdt_at: .quad sup_ap_gdt - sup_ap_start",
     ".global sup_ap_end",
     "sup_ap_end:",
+    ".code64",
     ".popsection",
     options(att_syntax)
 );
