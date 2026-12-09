@@ -2057,6 +2057,7 @@ const FIXED_ADDRESS: &[&str] = &["superior-linux-mmaptest"];
 fn user_program(package: &str, arch: Arch) -> Result<PathBuf, String> {
     println!("== building {package} ({})", arch.name());
     let mut build = cargo();
+    build.args(["build", "--quiet"]);
     // The updater pins the update server's TLS key.
     build.env("SUPERIOR_UPDATE_KEY", update_key()?.1);
     // Loaders read only program headers: leave debug information out, so
@@ -2081,10 +2082,17 @@ fn user_program(package: &str, arch: Arch) -> Result<PathBuf, String> {
             "CARGO_TARGET_AARCH64_UNKNOWN_NONE_SOFTFLOAT_RUSTFLAGS",
             "-C relocation-model=pie -C link-arg=-pie -C link-arg=--no-dynamic-linker -C link-arg=-zmax-page-size=4096",
         );
+        // The target's prebuilt core is built static: LLVM puts its tables
+        // of pointers in read-only .rodata with absolute relocations, which
+        // a PIE cannot relocate (rust-lld: "R_AARCH64_ABS64 cannot be used
+        // against local symbol"). Build core with the flags above, so those
+        // tables go to .data.rel.ro and become RELATIVE relocations.
+        build.args([
+            "-Zbuild-std=core,compiler_builtins",
+            "-Zbuild-std-features=compiler-builtins-mem",
+        ]);
     }
     run(build.args([
-        "build",
-        "--quiet",
         "-p",
         package,
         "--release",
