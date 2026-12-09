@@ -319,6 +319,8 @@ pub fn suspend(seconds: u64) -> Result<Wake, &'static str> {
     };
     let a = control(s.pm1a_control, s.s3.0);
     let b = if s.pm1b_control != 0 { control(s.pm1b_control, s.s3.1) } else { 0 };
+    // A second beep: everything before the sleep command went through.
+    beep();
     // SAFETY: saves the callee-saved registers and stack, and writes the
     // sleep command; the machine wakes into `sup_s3_wake`, which returns
     // here with them.

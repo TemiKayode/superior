@@ -56,6 +56,9 @@ core::arch::global_asm!(
     "    call sup_ap_leds",
     "    mov $2712, %bx",
     "    call sup_ap_beep",
+    // The video steps only on a BIOS machine (2); any S3 wake gets here.
+    "    cmpb $2, sup_ap_video - sup_ap_start",
+    "    jne 9f",
     "    push %ds",
     "    mov $0xc000, %bx",
     "    mov %bx, %ds",
@@ -406,13 +409,16 @@ pub fn prepare_wake(entry: u64, stack: u64) -> Option<u64> {
     // The VBE blocks and stack are in the page from 0x300: the code must
     // end before.
     let len = (&raw const sup_ap_end) as usize - (&raw const sup_ap_start) as usize;
-    if BIOS_BOOT.load(Ordering::Relaxed) && len <= 0x300 {
+    if len <= 0x300 {
+        // 1: any S3 wake (the lights and beep on the way through); 2: a
+        // BIOS machine, the video steps too.
+        let bios = BIOS_BOOT.load(Ordering::Relaxed);
         let mode = super::fbcon::screen()
             .map(|(_, _, g)| (g.width as u16, g.height as u16, (g.bytes_per_pixel * 8) as u8))
             .unwrap_or((0, 0, 0));
         // SAFETY: fields inside the trampoline's copy; no CPU is in it.
         unsafe {
-            at(page, &raw const sup_ap_video).write(1);
+            at(page, &raw const sup_ap_video).write(1 + bios as u8);
             vm::phys_ptr(page + WAKE_STEP).write(0);
             at(page, &raw const sup_ap_vbpp).write(mode.2);
             (at(page, &raw const sup_ap_vw) as *mut u16).write_unaligned(mode.0);
