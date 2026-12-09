@@ -162,7 +162,7 @@ const PHASES = [
       { t: "Scheduler Policy Service with HFI", s: "open" },
       { t: "RIE with guardrails", s: "open" }, { t: "Sentinel", s: "open" },
       { t: "Kernel proofs of capability and IPC invariants", s: "open" },
-      { t: "IPC-interface fuzzing", s: "open" },
+      { t: "IPC-interface fuzzing", s: "part", ev: "First slice done (<code>e059c21</code>): <code>cargo xtask fuzz-test</code> boots the Memory Server, counter, echo, the PCI bus server, virtio-blk and the Component Manager's control interface with a fuzzer that makes 6,000 calls through the real kernel: every operation and numbers past them, edge and random argument words, frames, endpoints and empty slots lent where they do not belong, replies taken into full slots. No server may crash or hang, every reply must carry a status its interface defines, and every 40 calls each server is checked against a model (echo's answer, counter's sum and journal, the Memory Server's pages in use within quota, the driver's device still its own, the disk's size). The seed is fixed; <code>SUPERIOR_FUZZ_SEED</code> picks another. Clean on x86-64 at the default seed and seeds 1, 2, 3 and 7; part of <code>cargo xtask test</code>. Still to do: the filesystem, network and resolver servers, the display and input interfaces, and AArch64 (its user programs do not link with the current nightly)." },
       { t: "External red team and bug bounty", s: "open" },
     ]}]},
   { id: "P5", name: "Preview readiness", months: "Months 30–36",
