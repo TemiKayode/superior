@@ -1931,14 +1931,15 @@ fn linux_try(arch: Arch) -> Result<(), String> {
     }
     let mut img = image_with(false, arch, "linux")?;
     img.try_http = true;
-    let disk = linux_disk();
+    let disk = linux_disk(arch);
     std::fs::File::create(&disk)
         .and_then(|f| f.set_len(1 << 30))
         .map_err(|e| format!("writing {}: {e}", disk.display()))?;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let http = std::net::TcpListener::bind(("127.0.0.1", LINUX_TRY_HTTP_PORT))
+    let port = linux_try_http_port(arch);
+    let http = std::net::TcpListener::bind(("127.0.0.1", port))
         .and_then(|h| h.set_nonblocking(true).map(|()| h))
-        .map_err(|e| format!("binding the try run's HTTP port {LINUX_TRY_HTTP_PORT}: {e}"))?;
+        .map_err(|e| format!("binding the try run's HTTP port {port}: {e}"))?;
     let servers = [linux_http(stop.clone(), vec![http], disk_packages(arch)?)];
     let mut child = qemu_command(&img)
         .args(["-display", "none"])
@@ -1965,7 +1966,7 @@ fn linux_try(arch: Arch) -> Result<(), String> {
 fn linux_test(img: &Image) -> Result<(), String> {
     use std::sync::atomic::{AtomicBool, Ordering};
     println!("== Linux personality test on {}", img.path.display());
-    let disk = linux_disk();
+    let disk = linux_disk(img.arch);
     // 1 GiB, the most the filesystem takes (Firefox alone unpacks to some
     // 210 MB): made empty, its length set rather than written.
     std::fs::File::create(&disk)
@@ -2344,8 +2345,14 @@ fn linux_test(img: &Image) -> Result<(), String> {
 /// from (on the gateway, which QEMU passes to the host's loopback).
 const LINUX_HTTP_PORT: u16 = 47081;
 /// Where a try run's package server listens ([`linux_try`]): its
-/// personality asks for 10.0.3.2:47181 where the runs say 10.0.3.2:47081.
-const LINUX_TRY_HTTP_PORT: u16 = 47181;
+/// personality asks for 10.0.3.2:47181 (x86-64) or 47182 (AArch64) where
+/// the runs say 10.0.3.2:47081, so a try run of each may run at once.
+fn linux_try_http_port(arch: Arch) -> u16 {
+    match arch {
+        Arch::X86_64 => 47181,
+        Arch::Aarch64 => 47182,
+    }
+}
 /// The port the Linux test's browser fetches the same page from over
 /// HTTPS (TLS 1.3, with a certificate the test's own CA signed).
 const LINUX_HTTPS_PORT: u16 = 47443;
@@ -3191,7 +3198,7 @@ fn image_sealed(
     } else if fs {
         Some(fs_disk())
     } else if manifest.starts_with("linux") {
-        Some(linux_disk())
+        Some(linux_disk(arch))
     } else if manifest == "ab" {
         Some(ab_disk(arch))
     } else if manifest == "update" {
@@ -3891,7 +3898,7 @@ fn qemu_command(img: &Image) -> Command {
             // only).
             // A try run (`linux-try`) shares the machine with a full
             // test: nothing forwarded in (its personality asks for the
-            // packages on another port, see LINUX_TRY_HTTP_PORT).
+            // packages on another port, see linux_try_http_port).
             if img.try_http {
                 "user,id=n0,net=10.0.3.0/24,dhcpstart=10.0.3.30,ipv6-net=fd00:3::/64"
             } else {
@@ -4389,8 +4396,8 @@ fn fs_disk() -> PathBuf {
 
 /// The Linux personality test's disk, under its `/home`: made empty
 /// before the first boot, read back by the second.
-fn linux_disk() -> PathBuf {
-    root().join("target").join("linux-test-disk.img")
+fn linux_disk(arch: Arch) -> PathBuf {
+    root().join("target").join(format!("linux-test-disk-{}.img", arch.name()))
 }
 
 /// The filesystem server, in two boots of one fresh disk:

@@ -6475,8 +6475,9 @@ const SESSION: &[&str] = &["sh"];
 const TRY: Option<&str> = option_env!("SUPERIOR_LINUX_TRY");
 
 /// A try build's run with the package server's port changed: its server
-/// is at 10.0.3.2:47181, so that it may share the machine with a full
-/// test's, at 47081. In a buffer of its own a run at a time (runs are made
+/// is at 10.0.3.2:47181 (47182 on AArch64), so that it may share the
+/// machine with a full test's, at 47081, and with a try run on the other
+/// architecture. In a buffer of its own a run at a time (runs are made
 /// one after another).
 fn try_ports(argv: &'static [&'static str]) -> &'static [&'static str] {
     static mut BYTES: [u8; 32768] = [0; 32768];
@@ -6484,7 +6485,8 @@ fn try_ports(argv: &'static [&'static str]) -> &'static [&'static str] {
     // SAFETY: one run at a time, from `_start`'s loop alone; the last
     // run's arguments are done with before the next is made.
     let (bytes, args) = unsafe { (&mut *core::ptr::addr_of_mut!(BYTES), &mut *core::ptr::addr_of_mut!(ARGS)) };
-    let (from, to) = (b"10.0.3.2:47081", b"10.0.3.2:47181");
+    let to = if cfg!(target_arch = "aarch64") { b"10.0.3.2:47182" } else { b"10.0.3.2:47181" };
+    let from = b"10.0.3.2:47081";
     let mut at = 0;
     let mut spans = [(0, 0); 8];
     for (k, a) in argv.iter().enumerate().take(8) {
