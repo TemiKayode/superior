@@ -71,7 +71,7 @@ use superior_objects::ipc::{Ipc, Tid};
 /// Table sizes. Self-test builds keep them small: the self-test fills
 /// each table to prove that freeing objects frees their entries.
 #[cfg(not(feature = "selftest"))]
-pub const MAX_THREADS: usize = 32;
+pub const MAX_THREADS: usize = 128;
 #[cfg(feature = "selftest")]
 pub const MAX_THREADS: usize = 9;
 const _: () = assert!(arch::TICK_HZ as u64 == superior_objects::abi::TICK_HZ);

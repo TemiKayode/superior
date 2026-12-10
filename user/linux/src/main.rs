@@ -134,7 +134,7 @@ const SPARE_BITS: u64 = 22;
 const SPARES: usize = 192;
 /// The block this server's state is in, from the rest of RAM.
 const STATE_BLOCK: u64 = 1100;
-const STATE_BLOCK_BITS: u64 = 21;
+const STATE_BLOCK_BITS: u64 = 22;
 /// The notification this server's thread is bound to (so `Recv` also
 /// returns when it is signalled), and two badged copies of it: the UART's
 /// interrupt (bit 0) and the timer for sleepers (bit 1).
@@ -226,7 +226,7 @@ const LEAF_SCRATCH: u64 = 65535;
 /// the files' (the pool), after links'; then the shared pages, the exec
 /// buffer and the framebuffer.
 const STATE_SLOTS: u64 = 23552;
-const STATE_PAGES: u64 = 512;
+const STATE_PAGES: u64 = 768;
 const POOL_SLOTS: u64 = STATE_SLOTS + STATE_PAGES;
 const _: () = assert!(LINKS_END <= STATE_SLOTS);
 /// The signal restorer's page ([`signal::TRAMPOLINE`]).
@@ -244,19 +244,22 @@ const EXE_MAX: usize = 160;
 /// The size of a process's address space object, which holds its page
 /// tables: 2 MiB, from a spare block (a process's own is 1 MiB).
 const SPACE_BITS: u64 = 21;
-/// Threads, in all processes.
-const MAX_TASKS: usize = 16;
+/// Threads, in all processes (Firefox's parent alone has some 20 before
+/// it starts a child).
+const MAX_TASKS: usize = 64;
 const FS_BLOCK: u64 = BLOCKS + MAX_PROCS as u64;
 const OP_SHUTDOWN: u64 = 2;
 const ALL: u64 = 0x1f;
 const WRITE_RIGHT: u64 = 1 << 1;
 const PAGE: u64 = 4096;
-const MAX_FDS: usize = 32;
+/// Descriptors a process may have (Firefox holds over 32 open at once).
+const MAX_FDS: usize = 128;
 
 /// Where things are mapped here.
 const INTERP_VA: u64 = USER_BASE + 0x1_0000_0000;
 const PROGRAM_VA: u64 = USER_BASE + 0x1_1000_0000;
 const STATE_VA: u64 = USER_BASE + 0x1_2000_0000;
+const _: () = assert!(core::mem::size_of::<State>() <= (STATE_PAGES * PAGE) as usize);
 const POOL_VA: u64 = USER_BASE + 0x1_3000_0000;
 const TRAMPOLINE_VA: u64 = USER_BASE + 0x1_4000_0000;
 const PIGZ_VA: u64 = USER_BASE + 0x1_5000_0000;
@@ -326,12 +329,13 @@ const _: () = assert!(MISC_SPAN % (1 << LEAF_BITS) == 0 && PROC_SLOTS % (1 << LE
 /// A memory file holds a run of them, which the processes that map it
 /// share ([`Shm`]).
 const SHM_BLOCK: u64 = POOL_SLOTS + fs::POOL_PAGES as u64;
-const SHM_BLOCK_BITS: u64 = 21;
+const SHM_BLOCK_BITS: u64 = 24;
 const SHM_SLOTS: u64 = SHM_BLOCK + 1;
 const SHM_PAGES: u64 = 1 << (SHM_BLOCK_BITS - 12);
 const SHM_VA: u64 = USER_BASE + 0x1_9c00_0000;
-const MAX_SHM: usize = 16;
+const MAX_SHM: usize = 64;
 const _: () = assert!(SHM_SLOTS + SHM_PAGES <= LIBWAYLAND_FILE && FB_VA + FB_PAGES * PAGE <= SHM_VA);
+const _: () = assert!(SHM_VA + SHM_PAGES * PAGE <= LIBWAYLAND_VA && FB_SLOTS + FB_PAGES <= SPARE_BLOCKS);
 /// The page cache ([`Cache`]): pages of the disk's files that processes
 /// map (libraries' code and read-only data, fonts), each read once and
 /// shared by every process that maps it. Its frames are cut from spare
@@ -359,7 +363,9 @@ const _: () = assert!(MIRROR + MAX_PROCS as u64 * SPAN <= CACHE_VA && CACHE_BLOC
 #[derive(Clone, Copy)]
 struct Shm {
     used: bool,
-    open: bool,
+    /// Open files on it (a memfd, and its reopenings through
+    /// `/proc/self/fd`).
+    opens: u16,
     first: u16,
     pages: u16,
     size: u64,
@@ -544,6 +550,8 @@ enum Sys {
     Sigaction,
     Sigprocmask,
     Sigpending,
+    Getpriority,
+    Setpriority,
     Sigsuspend,
     Sigreturn,
     Pause,
@@ -663,6 +671,8 @@ fn decode(nr: u64, a: [u64; 6]) -> (Sys, [u64; 6]) {
         40 => Sys::Sendfile,
         56 => Sys::Clone,
         57 => Sys::Fork,
+        140 => Sys::Getpriority,
+        141 => Sys::Setpriority,
         58 => Sys::Vfork,
         59 => Sys::Execve,
         60 => Sys::ExitThread,
@@ -741,6 +751,8 @@ fn decode(nr: u64, a: [u64; 6]) -> (Sys, [u64; 6]) {
         38 | 276 => Sys::Renameat,
         46 => Sys::Ftruncate,
         82 | 83 | 213 => Sys::Fsync,
+        141 => Sys::Getpriority,
+        140 => Sys::Setpriority,
         48 | 439 => Sys::Faccessat,
         49 => Sys::Chdir,
         50 => Sys::Fchdir,
@@ -936,7 +948,7 @@ struct Proc {
     exe_len: u8,
     /// Open-file description + 1, per descriptor.
     fds: [u8; MAX_FDS],
-    cloexec: u32,
+    cloexec: u128,
     brk_start: u64,
     brk: u64,
     /// Its own pages (mapped in the mirror too).
@@ -2384,7 +2396,7 @@ impl State {
     /// Gives back the pages of memory files closed and no longer mapped.
     fn shm_sweep(&mut self) {
         for k in 0..MAX_SHM {
-            if self.shm[k].used && !self.shm[k].open && !self.shm_mapped(k) {
+            if self.shm[k].used && self.shm[k].opens == 0 && !self.shm_mapped(k) {
                 let s = self.shm[k];
                 self.shm_take(s.first as u64, s.pages as u64, false);
                 self.shm[k].used = false;
@@ -2524,7 +2536,7 @@ impl State {
                 FileKind::Epoll => self.epolls[k].used = false,
                 FileKind::Unix => self.unix_close(k),
                 FileKind::Shm => {
-                    self.shm[k].open = false;
+                    self.shm[k].opens = self.shm[k].opens.saturating_sub(1);
                     self.shm_sweep();
                 }
                 _ => {}
@@ -2742,6 +2754,10 @@ fn answer(st: &mut State, t: usize, call: Sys, a: [u64; 6]) -> Out {
         Sys::Ioctl => r(ioctl(st, i, a[0], a[1], a[2])),
         Sys::Sigaction => r(st.sigaction(i, a[0], a[1], a[2])),
         Sys::Sigprocmask => r(st.sigprocmask(t, a[0], a[1], a[2])),
+        // Every process at the one priority there is: nice 0 (the call
+        // answers 20 - nice), and asking for another changes nothing.
+        Sys::Getpriority => Ret(20),
+        Sys::Setpriority => Ret(0),
         Sys::Sigpending => {
             let pending = (st.procs[i].pending | st.tasks[t].pending) & st.tasks[t].mask;
             r(st.put(i, a[0], &pending.to_le_bytes()))
@@ -3020,12 +3036,44 @@ fn path_op(st: &mut State, i: usize, dirfd: u64, path: u64, op: impl FnOnce(&mut
     op(&mut st.fs, dir, name)
 }
 
+/// `/proc/self/fd/<fd>` opened with `flags`: a new open file on what
+/// descriptor `fd` has, a memfd or a file (anything else is refused).
+fn reopen(st: &mut State, i: usize, fd: &[u8], flags: u32) -> Result<u64, u64> {
+    let mut n = 0u64;
+    for &d in fd {
+        if !d.is_ascii_digit() || n > 0xffff {
+            return Err(ENOENT);
+        }
+        n = n * 10 + (d - b'0') as u64;
+    }
+    let o = st.files[st.file(i, n).ok_or(ENOENT)?];
+    let access = flags & O_ACCMODE;
+    if access != 0 && o.flags & O_ACCMODE == 0 {
+        return Err(EACCES);
+    }
+    let f = match o.kind {
+        FileKind::Shm => {
+            let f = st.new_file(FileKind::Shm, 0, o.pipe, access).ok_or(ENFILE)?;
+            st.shm[o.pipe as usize].opens += 1;
+            f
+        }
+        FileKind::Node => st.new_file(FileKind::Node, o.ino, 0, access).ok_or(ENFILE)?,
+        _ => return Err(ENXIO),
+    };
+    st.new_fd(i, f, 0, flags & O_CLOEXEC != 0).inspect_err(|_| st.release(f))
+}
+
 fn openat(st: &mut State, i: usize, a: [u64; 6]) -> Result<u64, u64> {
     let base = st.dir_of(i, a[0])?;
     let mut p = [0u8; 256];
     let n = st.cstr(i, a[1], &mut p)?;
     let path = &p[..n];
     let flags = a[2] as u32;
+    // A descriptor's file opened again, with its own offset and access:
+    // Firefox makes a memfd's read-only copy so.
+    if let Some(fd) = path.strip_prefix(b"/proc/self/fd/") {
+        return reopen(st, i, fd, flags);
+    }
     let ino = if flags & O_CREAT != 0 {
         let (dir, name) = st.fs.parent_of(base, path)?;
         match st.fs.lookup(dir, name) {
@@ -3221,6 +3269,13 @@ fn fcntl(st: &mut State, i: usize, fd: u64, cmd: u64, arg: u64) -> Result<u64, u
         // F_ADD_SEALS, F_GET_SEALS: a memory file's seals are taken and
         // not kept.
         1033 | 1034 if st.files[f].kind == FileKind::Shm => Ok(0),
+        // F_SETLK, F_SETLKW and their open-file forms: a record lock is
+        // always had (SQLite, which IndexedDB and Firefox's profile are
+        // kept in, gives up without one). Nothing else shares the disk,
+        // and the processes here that lock a file mean to have it.
+        6 | 7 | 37 | 38 => Ok(0),
+        // F_GETLK, F_OFD_GETLK: nobody holds one (l_type F_UNLCK).
+        5 | 36 => st.put(i, arg, &2u16.to_le_bytes()).map(|_| 0),
         4 => {
             let keep = O_APPEND | O_NONBLOCK;
             let o = &mut st.files[f];
@@ -3752,7 +3807,7 @@ fn memfd_create(st: &mut State, i: usize, flags: u64) -> Result<u64, u64> {
     st.shm_sweep();
     let k = st.shm.iter().position(|s| !s.used).ok_or(ENFILE)?;
     let f = st.new_file(FileKind::Shm, 0, k as u8, O_RDWR).ok_or(ENFILE)?;
-    st.shm[k] = Shm { used: true, open: true, first: 0, pages: 0, size: 0 };
+    st.shm[k] = Shm { used: true, opens: 1, first: 0, pages: 0, size: 0 };
     st.new_fd(i, f, 0, flags & 1 != 0).inspect_err(|_| st.release(f))
 }
 
@@ -4005,6 +4060,9 @@ fn fork_on(st: &mut State, t: usize, sp: u64, borrow: bool) -> Result<u64, u64> 
         return Err(EAGAIN);
     };
     let fail = |st: &mut State, e| {
+        if TRY.is_some() {
+            say!("linux: fork into proc {c} failed: {e}");
+        }
         st.unmake_space(c);
         st.procs[c].used = false;
         st.tasks[ct].used = false;
@@ -4599,10 +4657,29 @@ fn run(st: &mut State, argv: &[&str], env: &[&str], interactive: bool) -> Result
             wake(st);
             continue;
         }
+        // A receive that failed brings no message: what is in the words
+        // and badge is left from before, and must not be taken for a fault.
+        if r.status != 0 {
+            if TRY.is_some() {
+                say!("linux: receive failed: status {}, badge {}", r.status, r.badge);
+            }
+            continue;
+        }
         let [kind, nr, pc, _] = r.msg;
         let Some(t) = (r.badge as usize).checked_sub(1).filter(|&t| t < MAX_TASKS && st.tasks[t].used) else {
             continue;
         };
+        if TRY.is_some() {
+            static mut SEEN: u64 = 0;
+            // SAFETY: this server's one thread.
+            let n = unsafe {
+                SEEN += 1;
+                SEEN
+            };
+            if n % (1 << 18) == 0 {
+                say!("linux: busy: {n} handled; pid {} kind {kind} nr {nr:#x} pc {pc:#x}", st.procs[st.tasks[t].proc as usize].pid);
+            }
+        }
         let i = st.tasks[t].proc as usize;
         // A first touch of an anonymous mapping's page: made, and the
         // access tried again; or another thread made it first.
@@ -4638,6 +4715,24 @@ fn run(st: &mut State, argv: &[&str], env: &[&str], interactive: bool) -> Result
             // at the faulting instruction (OpenSSL tries instructions so,
             // catching SIGILL, to learn the CPU's features).
             let handler = st.procs[i].actions[signal as usize - 1].handler;
+            // A try build says where, as programs that catch faults (as
+            // Firefox does) may say nothing useful about them.
+            if TRY.is_some() {
+                let p = &st.procs[st.mem(i)];
+                let run = p.shared[..p.nshared].iter().find(|s| (s.start..s.end).contains(&pc));
+                let (rs, re, fp) = run.map_or((0, 0, 0), |s| (s.start, s.end, s.fpage));
+                say!("linux: pid {} {what} at pc {pc:#x} (in {rs:#x}..{re:#x}, file page {fp}), address {nr:#x}", st.procs[i].pid);
+                // A deliberate crash (Firefox's MOZ_CRASH writes to 0 with
+                // its reason in the first argument register): the reason.
+                if nr < PAGE {
+                    let th = st.tasks[t].thread;
+                    let x = sys(Syscall::ThreadRegisters, th, [REGS_SYSCALL, 0, 0, 0]).unwrap_or([0; 4]);
+                    let mut why = [0u8; 200];
+                    if let Ok(n) = st.cstr(i, x[1], &mut why) {
+                        say!("linux: pid {} first argument {:#x}: {}", st.procs[i].pid, x[1], core::str::from_utf8(&why[..n]).unwrap_or("?"));
+                    }
+                }
+            }
             if handler > signal::SIG_IGN && st.tasks[t].mask & signal::bit(signal) == 0 {
                 if let Some((at, v)) = st.enter_handler(t, signal, pc, None) {
                     syscall(Syscall::Reply, 0, [FaultReply::ResumeAt as u64, at, v, 0]);
@@ -4650,7 +4745,7 @@ fn run(st: &mut State, argv: &[&str], env: &[&str], interactive: bool) -> Result
                 let pages: u32 = st.procs[m].present.iter().map(|w| w.count_ones()).sum();
                 say!("linux: pid {} killed: out of memory at pc {pc:#x}, address {nr:#x} ({pages} pages its own)", st.procs[i].pid);
             } else {
-                say!("linux: pid {} killed: {what} at pc {pc:#x}, address {nr:#x}", st.procs[i].pid);
+                say!("linux: pid {} killed: {what} at pc {pc:#x}, address {nr:#x} (task {t}, thread {})", st.procs[i].pid, st.tasks[t].tid);
             }
             st.exit(i, signal);
             wake(st);
@@ -4661,12 +4756,27 @@ fn run(st: &mut State, argv: &[&str], env: &[&str], interactive: bool) -> Result
         let y = sys(Syscall::ThreadRegisters, th, [REGS_SYSCALL_MORE, 0, 0, 0]).unwrap_or([0; 4]);
         let (call, args) = decode(nr, [x[1], x[2], x[3], y[0], y[1], y[2]]);
         match answer(st, t, call, args) {
+            // A try build says what failed, but for errors a program
+            // looks for: not there, there already, try again, and
+            // sendfile's refusal (BusyBox then copies by reading).
+            Out::Ret(v)
+                if TRY.is_some()
+                    && v > -4096i64 as u64
+                    && ![ENOENT, EEXIST, EAGAIN].contains(&v.wrapping_neg())
+                    && call != Sys::Sendfile =>
+            {
+                say!("linux: pid {} call {nr} ({:#x}, {:#x}, {:#x}, {:#x}) failed: {}", st.procs[i].pid, args[0], args[1], args[2], args[3], v.wrapping_neg());
+                finish(st, t, pc, v, None)
+            }
             // The task may be gone (its process killed meanwhile).
             Out::Ret(v) => finish(st, t, pc, v, None),
             Out::Resume { pc, value } => finish(st, t, pc, value, None),
             Out::Block(_) if !st.tasks[t].used => {}
             Out::Block(b) => {
                 let saved = syscall(Syscall::ReplySave, 0, [0; 4]);
+                if saved.status != 0 {
+                    say!("linux: pid {} blocked, but no room to set its call aside", st.procs[i].pid);
+                }
                 let task = &mut st.tasks[t];
                 task.blocked = b;
                 task.place = saved.msg[0];
@@ -5585,6 +5695,8 @@ fn unix_call(st: &mut State, i: usize, f: usize, call: Sys, a: [u64; 6]) -> Out 
         Sys::Getsockopt => {
             const SOL_SOCKET: u64 = 1;
             const SO_TYPE: u64 = 3;
+            const SO_SNDBUF: u64 = 7;
+            const SO_RCVBUF: u64 = 8;
             const SO_PEERCRED: u64 = 17;
             const SO_ACCEPTCONN: u64 = 30;
             let mut b = [0u8; 12];
@@ -5599,6 +5711,12 @@ fn unix_call(st: &mut State, i: usize, f: usize, call: Sys, a: [u64; 6]) -> Out 
                 }
                 (SOL_SOCKET, SO_ACCEPTCONN) => {
                     b[0] = (phase == Phase::Listening) as u8;
+                    4
+                }
+                // The buffer's bytes, both ways (Firefox's IPC requires a
+                // size, and writes no more than that at a time).
+                (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => {
+                    b[..4].copy_from_slice(&(unix::BUF as u32).to_le_bytes());
                     4
                 }
                 _ => 4,
@@ -6291,7 +6409,19 @@ const RUNS: &[(&[&str], u32)] = &[
         &[
             "sh",
             "-c",
-            r#"for p in alsa-lib-1.2.9-r1 dbus-glib-0.112-r5 libstdc++-12.2.1_git20220924-r10 icu-libs-73.2-r2 nspr-4.35-r2 sqlite-libs-3.41.2-r4 nss-3.94-r0 libvpx-1.13.0-r2; do wget -q -O - http://10.0.3.2:47081/apk/$p.apk | tar -xzf - -C /opt/alpine usr/lib || exit 1; done; wget -q -O - http://10.0.3.2:47081/apk/firefox-esr-115.22.0-r0.apk | tar -xzf - -C /opt/alpine usr/lib/firefox-esr || exit 1; LD_LIBRARY_PATH=/opt/alpine/usr/lib/firefox-esr /opt/alpine/usr/lib/firefox-esr/firefox-esr --version; s=$?; rm -r /opt /etc/ld-musl-$(uname -m).path; exit $s"#,
+            r#"for p in alsa-lib-1.2.9-r1 dbus-glib-0.112-r5 libstdc++-12.2.1_git20220924-r10 icu-libs-73.2-r2 nspr-4.35-r2 sqlite-libs-3.41.2-r4 nss-3.94-r0 libvpx-1.13.0-r2; do wget -q -O - http://10.0.3.2:47081/apk/$p.apk | tar -xzf - -C /opt/alpine usr/lib || exit 1; done; wget -q -O - http://10.0.3.2:47081/apk/firefox-esr-115.22.0-r0.apk | tar -xzf - -C /opt/alpine usr/lib/firefox-esr || exit 1; wget -q -O - http://10.0.3.2:47081/apk/icu-data-en-73.2-r2.apk | tar -xzf - -C /opt/alpine usr/share/icu || exit 1; LD_LIBRARY_PATH=/opt/alpine/usr/lib/firefox-esr /opt/alpine/usr/lib/firefox-esr/firefox-esr --version || exit 1; mkdir -p /home/ff/p && printf 'user_pref("browser.dom.window.dump.enabled", true);\nuser_pref("devtools.console.stdout.chrome", true);\n' > /home/ff/p/user.js && printf '<html><body style="margin:0;background:#3060c0"><h1 style="color:#fff;font:bold 40px DejaVu Sans">Hello from Firefox on Superior</h1></body></html>' > /home/ff/page.html && HOME=/home/ff XDG_RUNTIME_DIR=/tmp FONTCONFIG_FILE=/opt/alpine/fonts/fonts.conf MOZ_HEADLESS=1 MOZ_LOG=DocumentLoader:5 JIT_OPTION_disableJitBackend=true ICU_DATA=/opt/alpine/usr/share/icu/73.2 MOZ_FORCE_DISABLE_E10S=1 MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_CRASHREPORTER_DISABLE=1 LD_LIBRARY_PATH=/opt/alpine/usr/lib/firefox-esr /opt/alpine/usr/lib/firefox-esr/firefox-esr --headless --no-remote --profile /home/ff/p --window-size 400,200 --screenshot /home/ff/shot.png file:///home/ff/page.html; echo firefox: exited $?, screenshot $(wc -c < /home/ff/shot.png) bytes, header $(od -An -tu1 -N24 /home/ff/shot.png); [ -s /home/ff/shot.png ]; s=$?; rm -rf /home/ff; exit $s"#,
+        ],
+        0,
+    ),
+    // Chromium beside it, with the libraries it adds (its own, the media
+    // ones it links to and two that are x86-64's alone), asked for its
+    // version and to draw the same kind of page headless. Then the
+    // packages are removed, so the second boot sees the disk as before.
+    (
+        &[
+            "sh",
+            "-c",
+            r#"x86=""; [ $(uname -m) = x86_64 ] && x86="libpciaccess-0.17-r2 onevpl-libs-2023.2.1-r0"; for p in aom-libs-3.6.1-r0 cjson-1.7.17-r0 ffmpeg-libavcodec-6.0.1-r0 ffmpeg-libavformat-6.0.1-r0 ffmpeg-libavutil-6.0.1-r0 ffmpeg-libswresample-6.0.1-r0 flac-libs-1.4.3-r0 harfbuzz-subset-7.3.0-r0 jsoncpp-1.9.5-r0 lame-libs-3.100-r5 lcms2-2.15-r2 libasyncns-0.8-r1 libatomic-12.2.1_git20220924-r10 libbluray-1.3.4-r0 libdav1d-1.2.1-r0 libdrm-2.4.115-r4 libgcrypt-1.10.2-r1 libgomp-12.2.1_git20220924-r10 libgpg-error-1.47-r1 libhwy-1.0.4-r1 libjxl-0.8.2-r0 libltdl-2.4.7-r2 libogg-1.3.5-r4 libopenmpt-0.7.2-r0 libpulse-16.1-r10 librist-0.2.7-r0 libsndfile-1.2.2-r1 libsodium-1.0.18-r3 libsrt-1.5.2-r0 libssh-0.10.5-r0 libtheora-1.1.1-r17 libva-2.18.0-r1 libvdpau-1.5-r1 libvorbis-1.3.7-r1 libwoff2common-1.0.2-r2 libwoff2enc-1.0.2-r2 libxslt-1.1.38-r1 libzmq-4.3.4-r4 mbedtls-2.28.10-r0 mesa-gbm-23.0.4-r0 minizip-1.2.13-r1 mpg123-libs-1.31.3-r1 numactl-2.0.16-r4 opus-1.4-r0 orc-0.4.39-r0 pipewire-libs-0.3.70-r1 snappy-1.1.10-r1 soxr-0.1.3-r5 speexdsp-1.2.1-r1 svt-av1-libs-1.6.0-r0 tdb-libs-1.4.8-r1 wayland-libs-server-1.22.0-r2 x264-libs-0.164_git20220602-r1 x265-libs-3.5-r4 xvidcore-1.3.7-r1 $x86; do wget -q -O - http://10.0.3.2:47081/apk/$p.apk | tar -xzf - -C /opt/alpine usr/lib || exit 1; done; wget -q -O - http://10.0.3.2:47081/apk/eudev-libs-3.2.11-r8.apk | tar -xzf - -C /opt/alpine/usr lib || exit 1; wget -q -O - http://10.0.3.2:47081/apk/chromium-119.0.6045.159-r0.apk | tar -xzf - -C /opt/alpine usr/lib/chromium || exit 1; /opt/alpine/usr/lib/chromium/chromium --version || exit 1; mkdir -p /home/cr && printf '<html><body style="margin:0;background:#3060c0"><h1 style="color:#fff;font:bold 40px DejaVu Sans">Hello from Chromium on Superior</h1></body></html>' > /home/cr/page.html && HOME=/home/cr XDG_RUNTIME_DIR=/tmp FONTCONFIG_FILE=/opt/alpine/fonts/fonts.conf ICU_DATA=/opt/alpine/usr/share/icu/73.2 /opt/alpine/usr/lib/chromium/chromium --headless=new --no-sandbox --disable-gpu --no-zygote --user-data-dir=/home/cr/p --window-size=400,200 --screenshot=/home/cr/shot.png file:///home/cr/page.html; echo chromium: exited $?, screenshot $(wc -c < /home/cr/shot.png) bytes, header $(od -An -tu1 -N24 /home/cr/shot.png); [ -s /home/cr/shot.png ]; s=$?; rm -rf /home/cr; rm -r /opt /etc/ld-musl-$(uname -m).path; exit $s"#,
         ],
         0,
     ),
@@ -6340,6 +6470,43 @@ const VERIFY_RUNS: &[(&[&str], u32)] = &[
 
 /// Then a shell on the terminal, until it exits (the test types into it).
 const SESSION: &[&str] = &["sh"];
+/// The runs a try build makes (see `_start`), from the build's
+/// environment: none set, a normal build.
+const TRY: Option<&str> = option_env!("SUPERIOR_LINUX_TRY");
+
+/// A try build's run with the package server's port changed: its server
+/// is at 10.0.3.2:47181, so that it may share the machine with a full
+/// test's, at 47081. In a buffer of its own a run at a time (runs are made
+/// one after another).
+fn try_ports(argv: &'static [&'static str]) -> &'static [&'static str] {
+    static mut BYTES: [u8; 32768] = [0; 32768];
+    static mut ARGS: [&str; 8] = [""; 8];
+    // SAFETY: one run at a time, from `_start`'s loop alone; the last
+    // run's arguments are done with before the next is made.
+    let (bytes, args) = unsafe { (&mut *core::ptr::addr_of_mut!(BYTES), &mut *core::ptr::addr_of_mut!(ARGS)) };
+    let (from, to) = (b"10.0.3.2:47081", b"10.0.3.2:47181");
+    let mut at = 0;
+    let mut spans = [(0, 0); 8];
+    for (k, a) in argv.iter().enumerate().take(8) {
+        let start = at;
+        let a = a.as_bytes();
+        let mut j = 0;
+        while j < a.len() && at < bytes.len() {
+            let hit = a.len() - j >= from.len() && &a[j..j + from.len()] == from;
+            let piece: &[u8] = if hit { to } else { &a[j..j + 1] };
+            let n = piece.len().min(bytes.len() - at);
+            bytes[at..at + n].copy_from_slice(&piece[..n]);
+            at += n;
+            j += if hit { from.len() } else { 1 };
+        }
+        spans[k] = (start, at);
+    }
+    let bytes: &'static [u8] = bytes;
+    for (k, &(s, e)) in spans.iter().enumerate().take(argv.len().min(8)) {
+        args[k] = core::str::from_utf8(&bytes[s..e]).unwrap_or("");
+    }
+    &args[..argv.len().min(8)]
+}
 const SESSION_ENV: &[&str] = &["PATH=/usr/bin:/bin", "HOME=/home", "PS1=linux$ "];
 
 #[unsafe(no_mangle)]
@@ -6353,7 +6520,22 @@ pub extern "C" fn _start(arg: u64) -> ! {
             let mut failures = 0;
             let (batch, session): (_, &[_]) = if arg == 1 { (VERIFY_RUNS, &[]) } else { (RUNS, &[(SESSION, 0, true)]) };
             let translated = if arg == 1 { &[][..] } else { TRANSLATED_RUNS };
-            let runs = batch.iter().chain(translated).map(|&(argv, want)| (argv, want, false)).chain(session.iter().copied());
+            // A try build (`cargo xtask linux-try`): only the runs with
+            // one of the pieces of text named in an argument, and no
+            // session.
+            let tried = |argv: &[&str]| {
+                // A byte search: `str::contains` would bring in libcore's
+                // searcher, whose tables need relocations not made here.
+                let has = |a: &str, w: &str| a.as_bytes().windows(w.len().max(1)).any(|x| x == w.as_bytes());
+                TRY.is_none_or(|t| t.split(',').any(|w| argv.iter().any(|a| has(a, w))))
+            };
+            let session = if TRY.is_some() { &[] } else { session };
+            let runs = batch
+                .iter()
+                .chain(translated)
+                .filter(|&&(argv, _)| arg == 1 || tried(argv))
+                .map(|&(argv, want)| (if TRY.is_some() { try_ports(argv) } else { argv }, want, false))
+                .chain(session.iter().copied());
             for (argv, want, interactive) in runs {
                 let line = Joined(argv);
                 let env: &[&str] = if interactive { SESSION_ENV } else { &["PATH=/usr/bin:/bin", "HOME=/home"] };
