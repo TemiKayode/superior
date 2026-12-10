@@ -586,6 +586,9 @@ enum Sys {
     MemfdCreate,
     EventFd,
     EventFd2,
+    /// Protections are not kept (pages stay as they were made), but for
+    /// spans made both writable and executable ([`Proc::jit`]).
+    Mprotect,
     Unsupported(u64),
 }
 
@@ -606,7 +609,8 @@ fn decode(nr: u64, a: [u64; 6]) -> (Sys, [u64; 6]) {
         8 => Sys::Lseek,
         17 => Sys::Pread,
         9 => Sys::Mmap,
-        10 | 28 | 131 | 273 | 90..=94 | 268 | 260 | 280 | 105 | 106 | 24 => Sys::Zero,
+        28 | 131 | 273 | 90..=94 | 268 | 260 | 280 | 105 | 106 | 24 => Sys::Zero,
+        10 => Sys::Mprotect,
         7 => Sys::Poll,
         271 => Sys::Ppoll,
         13 => Sys::Sigaction,
@@ -795,7 +799,8 @@ fn decode(nr: u64, a: [u64; 6]) -> (Sys, [u64; 6]) {
         166 => Sys::Umask,
         169 => Sys::Gettimeofday,
         173 => Sys::Getppid,
-        174..=177 | 99 | 124 | 132 | 144 | 146 | 52..=55 | 88 | 226 | 233 => Sys::Zero,
+        174..=177 | 99 | 124 | 132 | 144 | 146 | 52..=55 | 88 | 233 => Sys::Zero,
+        226 => Sys::Mprotect,
         101 => return (Sys::Nanosleep, [0, 0, a[0], a[1], 0, 0]),
         115 => Sys::Nanosleep,
         73 => Sys::Ppoll,
@@ -965,6 +970,12 @@ struct Proc {
     /// and the ticks between one and the next (0: once).
     alarm: u64,
     alarm_every: u64,
+    /// Spans it asked to be both written and run (`mmap` or `mprotect`
+    /// with `PROT_WRITE | PROT_EXEC`: a JIT's code buffer, QEMU's). The
+    /// kernel maps no page both, so a page there is writable until code
+    /// in it is run, then executable until it is written ([`State::flip_jit`]).
+    jit: [(u64, u64); 4],
+    njit: usize,
 }
 
 /// A thread: Linux's task. Every process has one or more; they share its
@@ -1455,6 +1466,64 @@ impl State {
             return false;
         }
         self.set_reserved(i, page, false);
+        true
+    }
+
+    /// Marks [`start`, `end`) of process `i` as a span to be both written
+    /// and run ([`Proc::jit`]), or not: what was marked there before is
+    /// cut out first.
+    fn set_jit(&mut self, i: usize, start: u64, end: u64, on: bool) {
+        let i = self.mem(i);
+        let p = &mut self.procs[i];
+        let mut kept = [(0, 0); 9];
+        let mut n = 0;
+        for &(s, e) in &p.jit[..p.njit] {
+            for (a, b) in [(s, e.min(start)), (s.max(end), e)] {
+                if a < b {
+                    kept[n] = (a, b);
+                    n += 1;
+                }
+            }
+        }
+        if on {
+            kept[n] = (start, end);
+            n += 1;
+        }
+        // A fifth span is dropped (so far a JIT keeps one).
+        p.njit = n.min(p.jit.len());
+        p.jit[..p.njit].copy_from_slice(&kept[..p.njit]);
+    }
+
+    /// A fault at `va` in process `i` (x86-64's error `code`: bit 1 a
+    /// write, bit 4 an instruction fetch) on a page of its own in a span
+    /// both written and run: the page remapped executable (not writable)
+    /// for a fetch, writable (not executable) for a write. Whether it was.
+    /// What it wrote is in the frame, and the instruction cache is the
+    /// program's to keep in step, as on Linux (QEMU cleans and
+    /// invalidates the lines it writes).
+    fn flip_jit(&mut self, i: usize, va: u64, code: u64) -> bool {
+        let i = self.mem(i);
+        let page = va & !(PAGE - 1);
+        if !(CHILD..CHILD_END).contains(&page) || !self.is_present(i, page) {
+            return false;
+        }
+        let p = &self.procs[i];
+        if !p.jit[..p.njit].iter().any(|&(s, e)| (s..e).contains(&page)) {
+            return false;
+        }
+        let (fetch, write, exec) = (code & 1 << 4 != 0, code & 1 << 1 != 0, self.is_code(i, page));
+        if !(fetch && !exec || write && exec) {
+            return false;
+        }
+        let k = ((page - CHILD) / PAGE) as usize;
+        let slot = page_slot(i, k);
+        let _ = syscall(Syscall::FrameUnmap, slot, [0; 4]);
+        let flags = if fetch { MAP_EXEC } else { MAP_WRITE };
+        if sys(Syscall::FrameMapInto, slot, [page, flags, space_slot(i), 0]).is_err() {
+            return false;
+        }
+        let w = &mut self.procs[i].code[k / 64];
+        if fetch { *w |= 1 << (k % 64) } else { *w &= !(1 << (k % 64)) }
         true
     }
 
@@ -1970,6 +2039,7 @@ impl State {
         p.parked = [0; CHILD_PAGES / 64];
         p.nparked = 0;
         (p.alarm, p.alarm_every) = (0, 0);
+        p.njit = 0;
         (p.pgid, p.sid) = (pid, pid);
         p.pending = 0;
         p.actions = [Action { handler: 0, flags: 0, restorer: 0, mask: 0 }; 64];
@@ -2108,7 +2178,7 @@ impl State {
         self.make_space(i, t)?;
         let tramp = self.trampoline;
         let p = &mut self.procs[i];
-        (p.shared[0], p.nshared, p.nlibs) = (tramp, 1, 0);
+        (p.shared[0], p.nshared, p.nlibs, p.njit) = (tramp, 1, 0, 0);
         let src = match image {
             Prog::Image(k) => Src::Bundle { bytes: self.images[k].bytes, slot: self.images[k].slot },
             // SAFETY: the file's first bytes, read into the buffer at
@@ -2562,6 +2632,16 @@ fn stat_bytes(mode: u32, ino: u64, size: u64) -> [u8; 144] {
 
 const STAT_LEN: usize = if cfg!(target_arch = "x86_64") { 144 } else { 128 };
 
+/// A file's mode. Modes are not kept, so a regular file is executable if
+/// it is a program (an ELF image, or a script), as tar would have left it
+/// (QEMU loads only a file with an execute bit).
+fn node_mode(st: &mut State, ino: u16) -> u32 {
+    let kind = st.fs.kind(ino);
+    let mut head = [0u8; 4];
+    let program = kind == Kind::File && st.fs.read(ino, 0, &mut head) == 4 && (head == *b"ELF" || head[..2] == *b"#!");
+    if program { 0o100755 } else { mode_of(kind) }
+}
+
 fn mode_of(kind: Kind) -> u32 {
     match kind {
         Kind::Dir => 0o40755,
@@ -2846,6 +2926,7 @@ fn answer(st: &mut State, t: usize, call: Sys, a: [u64; 6]) -> Out {
         Sys::Brk => Ret(brk(st, i, a[0])),
         Sys::Mmap => r(mmap(st, i, a)),
         Sys::Munmap => r(munmap(st, i, a[0], a[1])),
+        Sys::Mprotect => r(mprotect(st, i, a[0], a[1], a[2])),
         Sys::Uname => {
             let mut u = [0u8; 6 * 65];
             for (k, f) in ["Linux", "superior", "6.1.0-superior", "#1 Superior", PLATFORM, ""].iter().enumerate() {
@@ -2989,7 +3070,7 @@ fn fstat(st: &mut State, i: usize, fd: u64, buf: u64) -> Result<u64, u64> {
     let f = st.file(i, fd).ok_or(EBADF)?;
     let o = st.files[f];
     let s = match o.kind {
-        FileKind::Node => stat_bytes(mode_of(st.fs.kind(o.ino)), st.fs.number(o.ino), st.fs.size(o.ino)),
+        FileKind::Node => stat_bytes(node_mode(st, o.ino), st.fs.number(o.ino), st.fs.size(o.ino)),
         FileKind::Console | FileKind::Tty => stat_bytes(0o20620, 0, 0),
         FileKind::Socket | FileKind::Unix => stat_bytes(0o140777, 0, 0),
         FileKind::Shm => stat_bytes(0o100600, 0, st.shm[o.pipe as usize].size),
@@ -3007,7 +3088,7 @@ fn fstatat(st: &mut State, i: usize, a: [u64; 6]) -> Result<u64, u64> {
     }
     let base = st.dir_of(i, a[0])?;
     let ino = st.fs.resolve(base, &p[..n], a[3] & AT_SYMLINK_NOFOLLOW == 0)?;
-    let s = stat_bytes(mode_of(st.fs.kind(ino)), st.fs.number(ino), st.fs.size(ino));
+    let s = stat_bytes(node_mode(st, ino), st.fs.number(ino), st.fs.size(ino));
     st.put(i, a[2], &s[..STAT_LEN])
 }
 
@@ -3584,19 +3665,42 @@ fn mmap(st: &mut State, i: usize, a: [u64; 6]) -> Result<u64, u64> {
         return mmap_file(st, i, addr, len, a[2], flags & MAP_FIXED != 0, a[4], a[5]);
     }
     let i = st.mem(i);
-    let at = if flags & MAP_FIXED != 0 { addr } else { st.place(i, len)? };
+    // Where it is asked to go, as Linux does, if there is room there
+    // (QEMU reserves its guest's space so).
+    let room = addr % PAGE == 0
+        && addr >= CHILD
+        && addr.checked_add(len).is_some_and(|end| end <= STACK_TOP - STACK_PAGES * PAGE)
+        && (addr..addr + len).step_by(PAGE as usize).all(|va| !st.taken(i, va));
+    let at = if flags & MAP_FIXED != 0 || room { addr } else { st.place(i, len)? };
     if at % PAGE != 0 || at < CHILD || at + len > STACK_TOP - STACK_PAGES * PAGE {
         return Err(ENOMEM);
     }
-    // Pages made as they are first used; any already there zeroed.
+    // Pages made as they are first used; any already there zeroed (or,
+    // code, dropped).
     for p in (at..at + len).step_by(PAGE as usize) {
-        if st.is_present(i, p) {
+        if st.is_present(i, p) && !st.is_code(i, p) {
             st.copy_out(i, p, &[0; PAGE as usize]);
         } else {
+            st.unmap_private(i, p);
             st.set_reserved(i, p, true);
         }
     }
+    const PROT_WRITE_EXEC: u64 = 6;
+    st.set_jit(i, at, at + len, a[2] & PROT_WRITE_EXEC == PROT_WRITE_EXEC);
     Ok(at)
+}
+
+/// `mprotect`: protections are not kept (a page stays as it was made),
+/// but a span made both writable and executable is marked so, and one
+/// made otherwise no longer is ([`Proc::jit`]).
+fn mprotect(st: &mut State, i: usize, addr: u64, len: u64, prot: u64) -> Result<u64, u64> {
+    const PROT_WRITE_EXEC: u64 = 6;
+    if addr % PAGE != 0 {
+        return Err(EINVAL);
+    }
+    let end = addr.checked_add(len.next_multiple_of(PAGE)).ok_or(ENOMEM)?;
+    st.set_jit(i, addr, end, prot & PROT_WRITE_EXEC == PROT_WRITE_EXEC);
+    Ok(0)
 }
 
 /// `munmap`: process `i`'s own pages in [`addr`, `addr + len`) are
@@ -3609,6 +3713,7 @@ fn munmap(st: &mut State, i: usize, addr: u64, len: u64) -> Result<u64, u64> {
     }
     let end = addr.checked_add(len.next_multiple_of(PAGE)).ok_or(EINVAL)?;
     let i = st.mem(i);
+    st.set_jit(i, addr, end, false);
     for va in (addr.max(CHILD)..end.min(CHILD_END)).step_by(PAGE as usize) {
         st.set_reserved(i, va, false);
         st.unmap_private(i, va);
@@ -3941,6 +4046,7 @@ fn fork_on(st: &mut State, t: usize, sp: u64, borrow: bool) -> Result<u64, u64> 
         st.procs[c].reserved = st.procs[m].reserved;
         (st.procs[c].shared, st.procs[c].nshared) = (st.procs[m].shared, st.procs[m].nshared);
         (st.procs[c].libs, st.procs[c].nlibs) = (st.procs[m].libs, st.procs[m].nlibs);
+        (st.procs[c].jit, st.procs[c].njit) = (st.procs[m].jit, st.procs[m].njit);
     }
     let (fds, cloexec, cwd) = (st.procs[i].fds, st.procs[i].cloexec, st.procs[i].cwd);
     let (b0, b1) = (st.procs[m].brk_start, st.procs[m].brk);
@@ -4509,6 +4615,11 @@ fn run(st: &mut State, argv: &[&str], env: &[&str], interactive: bool) -> Result
         };
         // Or a shared run's page, mapped on its first touch (a second
         // fault there is the access refused).
+        // A page of a span both written and run, remapped for the access.
+        if page_fault && st.flip_jit(i, nr, r.msg[3]) {
+            syscall(Syscall::Reply, 0, [FaultReply::Retry as u64, 0, 0, 0]);
+            continue;
+        }
         if page_fault && (made(st) || st.take_reserved(i, nr) || st.tasks[t].last_fault != nr && st.take_shared(i, nr)) {
             st.tasks[t].last_fault = nr;
             syscall(Syscall::Reply, 0, [FaultReply::Retry as u64, 0, 0, 0]);
@@ -6200,6 +6311,25 @@ const RUNS: &[(&[&str], u32)] = &[
     ),
 ];
 
+/// Then, on AArch64, an x86-64 program run through a binary translator:
+/// QEMU's (user mode, `qemu-x86_64`, Alpine's, itself an AArch64
+/// program), translating Alpine's x86-64 BusyBox, both unmodified and
+/// fetched onto the disk as the packages above are. Its code buffer is
+/// written and run ([`Proc::jit`]); its guest's space starts at 16 MiB
+/// (`-B`: with no /proc/self/maps, QEMU cannot look for a place itself).
+/// Then removed, as the packages above are.
+#[cfg(target_arch = "aarch64")]
+const TRANSLATED_RUNS: &[(&[&str], u32)] = &[(
+    &[
+        "sh",
+        "-c",
+        "mkdir -p /opt/x86 && cd /opt/x86 && wget -q -O - http://10.0.3.2:47081/apk/qemu-x86_64-8.0.5-r0.apk | tar -xzf - usr/bin && wget -q -O - http://10.0.3.2:47081/apk/busybox-static-1.36.1-r7.apk | tar -xzf - bin && ./usr/bin/qemu-x86_64 -B 0x1000000 bin/busybox.static uname -m && ./usr/bin/qemu-x86_64 -B 0x1000000 bin/busybox.static sh -c 'echo x86-64 BusyBox, translated: $((6 * 7))'; s=$?; cd / && rm -r /opt; exit $s",
+    ],
+    0,
+)];
+#[cfg(not(target_arch = "aarch64"))]
+const TRANSLATED_RUNS: &[(&[&str], u32)] = &[];
+
 /// The second boot's runs (`arg 1`, boot/linux-verify.manifest): what the
 /// first left under /home, read back, and then removed.
 const VERIFY_RUNS: &[(&[&str], u32)] = &[
@@ -6222,7 +6352,8 @@ pub extern "C" fn _start(arg: u64) -> ! {
         |st| {
             let mut failures = 0;
             let (batch, session): (_, &[_]) = if arg == 1 { (VERIFY_RUNS, &[]) } else { (RUNS, &[(SESSION, 0, true)]) };
-            let runs = batch.iter().map(|&(argv, want)| (argv, want, false)).chain(session.iter().copied());
+            let translated = if arg == 1 { &[][..] } else { TRANSLATED_RUNS };
+            let runs = batch.iter().chain(translated).map(|&(argv, want)| (argv, want, false)).chain(session.iter().copied());
             for (argv, want, interactive) in runs {
                 let line = Joined(argv);
                 let env: &[&str] = if interactive { SESSION_ENV } else { &["PATH=/usr/bin:/bin", "HOME=/home"] };

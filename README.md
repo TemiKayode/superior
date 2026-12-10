@@ -2297,6 +2297,24 @@ holds the rest):
   client tries a call up to 200 times while the server restarts, up from
   50, which a few of 600 creates ran out of in one x86-64 run of some
   2,400 kills.
+- x86-64 programs on AArch64, through a binary translator: QEMU's user-mode
+  emulator (Alpine's `qemu-x86_64`, a static AArch64 program) runs on the
+  personality unmodified and translates x86-64 Linux programs as it goes.
+  Its code buffer is written and run, which the kernel never allows of one
+  page at once (it maps no page both writable and executable). So a span a
+  program maps or `mprotect`s with `PROT_WRITE | PROT_EXEC` is marked, and
+  each of its pages is writable until code in it is run, then executable
+  until it is written again: a fault each way, the frame remapped. The
+  program keeps the instruction cache in step, as it must on Linux. `mmap`
+  now puts a mapping where it is asked to if there is room, as Linux does:
+  QEMU reserves its guest's space that way. A regular file now reports an
+  execute bit if it is an ELF image or a script, as tar would have left it
+  (modes are not kept, and QEMU loads only a file with one). On AArch64
+  `linux-test` fetches QEMU and Alpine's x86-64 static BusyBox onto the disk.
+  QEMU then runs BusyBox's `uname -m`, which says `x86_64`, and its shell
+  doing arithmetic. The guest's space starts at 16 MiB (`-B`): with no
+  `/proc/self/maps`, QEMU cannot find a place for it itself. Proven under
+  QEMU's AArch64 machine; the Arm laptop comes later.
 - `exec` copies a program's arguments and environment to its stack a piece
   at a time. Before, one longer than 4 KiB (a long `sh -c` script) ran
   past the copy buffer and stopped the personality.

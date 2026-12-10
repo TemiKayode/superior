@@ -154,7 +154,7 @@ const PHASES = [
       { t: "Linux personality: VS Code", s: "open", ev: "Electron, so Chromium&#39;s graphics path first (see the browsers), then Node&#39;s threads and file watching." },
       { t: "VMM with Linux and Android guests", s: "open" },
       { t: "Wine with DXVK on the Linux personality", s: "open" },
-      { t: "x86-64 translator", s: "open", l2: "it runs x86-64 programs on Arm, so it is proven on the Arm laptop." },
+      { t: "x86-64 translator", s: "part", l2: "it runs x86-64 programs on Arm, so it is proven on the Arm laptop.", ev: "First slice done (<code>c29a204</code>): x86-64 Linux programs run on AArch64 through QEMU&#39;s user-mode translator (Alpine&#39;s static <code>qemu-x86_64</code> 8.0.5), unmodified, on the Linux personality; Alpine packages no box64 or FEX. A span mapped or mprotect&#39;ed writable and executable is a JIT span: each page is writable until code in it runs, then executable until it is written again, a fault each way, so no mapping is ever both. mmap honours an address hint where there is room, as QEMU reserves its guest&#39;s space that way. On AArch64, <code>cargo xtask linux-test</code> installs the translator and Alpine&#39;s x86-64 static BusyBox, and BusyBox&#39;s <code>uname -m</code> says x86_64 and its shell does arithmetic. Left: dynamically linked and graphical x86-64 programs, /proc/self/maps (the guest&#39;s space is placed at 16&nbsp;MiB with -B), speed, and the run on the Arm laptop." },
     ]}]},
   { id: "P4", name: "Intelligence and hardening", months: "Months 24–34",
     gate: "No open critical findings; RIE-off and RIE-on configurations both pass performance gates.",
