@@ -4635,7 +4635,7 @@ fn run(st: &mut State, argv: &[&str], env: &[&str], interactive: bool) -> Result
     let program = st.images[image.unwrap_or(0)].bytes;
     let interp = Elf::parse(program).ok().and_then(|e| e.interpreter()).unwrap_or(b"(none)");
     let interp = core::str::from_utf8(interp).unwrap_or("?");
-    say!("linux: running {} (pid {pid}, interpreter {interp})", Joined(argv));
+    say!("linux: running {} (pid {pid}, interpreter {interp})", Joined(argv, usize::MAX));
     while st.procs.iter().any(|p| p.used && !p.zombie) {
         // Remote inodes nothing needs go when inodes run short.
         if st.fs.free_inodes() < 32 {
@@ -6101,19 +6101,53 @@ impl ConcatInto for [&[u8]] {
     }
 }
 
-/// Joins words with spaces, for messages.
-struct Joined<'a>(&'a [&'a str]);
+/// Joins words with spaces, for messages: at most the second field's bytes
+/// of them, the last three "..." if there were more.
+struct Joined<'a>(&'a [&'a str], usize);
 
 impl core::fmt::Display for Joined<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let mut left = self.1;
         for (i, w) in self.0.iter().enumerate() {
-            if i > 0 {
-                f.write_str(" ")?;
+            let w = if i > 0 { [" ", w] } else { ["", w] };
+            for part in w {
+                if part.len() > left {
+                    let mut end = left.saturating_sub(3).min(part.len());
+                    while !part.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    f.write_str(&part[..end])?;
+                    return f.write_str("...");
+                }
+                f.write_str(part)?;
+                left -= part.len();
             }
-            f.write_str(w)?;
         }
         Ok(())
     }
+}
+
+/// A run's outcome, `how` (" exited with status 0"), after its arguments:
+/// as many of them as leave room for `how` on the console's line (200
+/// bytes with its end), so a long run's outcome is never cut off.
+fn ran(argv: &[&str], how: core::fmt::Arguments) {
+    struct Tail {
+        buf: [u8; 96],
+        len: usize,
+    }
+    impl core::fmt::Write for Tail {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let n = s.len().min(self.buf.len() - self.len);
+            self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+            self.len += n;
+            Ok(())
+        }
+    }
+    let mut t = Tail { buf: [0; 96], len: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut t, how);
+    let how = core::str::from_utf8(&t.buf[..t.len]).unwrap_or(" ?");
+    let room = 199 - "linux: ".len() - how.len();
+    say!("linux: {}{how}", Joined(argv, room));
 }
 
 /// The applets `/bin` links to BusyBox.
@@ -6539,20 +6573,19 @@ pub extern "C" fn _start(arg: u64) -> ! {
                 .map(|&(argv, want)| (if TRY.is_some() { try_ports(argv) } else { argv }, want, false))
                 .chain(session.iter().copied());
             for (argv, want, interactive) in runs {
-                let line = Joined(argv);
                 let env: &[&str] = if interactive { SESSION_ENV } else { &["PATH=/usr/bin:/bin", "HOME=/home"] };
                 match run(st, argv, env, interactive) {
                     Ok(status) if status & 0x7f == 0 => {
                         let code = status >> 8;
-                        say!("linux: {line} exited with status {code}");
+                        ran(argv, format_args!(" exited with status {code}"));
                         failures += (code != want) as u64;
                     }
                     Ok(status) => {
-                        say!("linux: {line} killed by signal {}", status & 0x7f);
+                        ran(argv, format_args!(" killed by signal {}", status & 0x7f));
                         failures += 1;
                     }
                     Err(why) => {
-                        say!("linux: {line} could not run: {why}");
+                        ran(argv, format_args!(" could not run: {why}"));
                         failures += 1;
                     }
                 }
