@@ -35,6 +35,11 @@
 //!                                  `boot/memory.manifest` (quotas, demand-zero
 //!                                  heaps, pages back on restart) and check
 //!                                  the log
+//!   cargo xtask fuzz-test [arch]       IPC-interface fuzzing: boot
+//!                                  `boot/fuzz.manifest`, where a fuzzer
+//!                                  calls six servers with malformed calls
+//!                                  (no crash, no hang, defined statuses,
+//!                                  each server still right by a model)
 //!   cargo xtask reboot-test [arch]     the fast reboot: boot
 //!                                  `boot/reboot.manifest`, fail the Memory
 //!                                  Server and then the Component Manager, and
@@ -222,6 +227,8 @@ fn main() -> ExitCode {
                         .and_then(|img| drivers_test(&img))
                         .and_then(|_| image_with(false, a, "memory"))
                         .and_then(|img| memory_test(&img))
+                        .and_then(|_| image_with(false, a, "fuzz"))
+                        .and_then(|img| fuzz_test(&img))
                         .and_then(|_| image_with(false, a, "reboot"))
                         .and_then(|img| reboot_test(&img))
                         .and_then(|_| fs_test(a, "virtio-blk"))
@@ -319,6 +326,7 @@ fn main() -> ExitCode {
         Some("ab-test") => ab_test(arch),
         Some("update-test") => update_test(arch),
         Some("packages-test") => packages_test(arch),
+        Some("fuzz-test") => image_with(false, arch, "fuzz").and_then(|img| fuzz_test(&img)),
         Some("memory-test") => {
             image_with(false, arch, "memory").and_then(|img| memory_test(&img))
         }
@@ -328,7 +336,7 @@ fn main() -> ExitCode {
         }
         Some("bench") => image(false, Arch::X86_64).and_then(|img| bench(&img)),
         _ => Err(
-            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | bench | sel4-test> [x86_64 | aarch64]"
+            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | bench | sel4-test> [x86_64 | aarch64]"
                 .into(),
         ),
     });
@@ -2049,6 +2057,7 @@ const FIXED_ADDRESS: &[&str] = &["superior-linux-mmaptest"];
 fn user_program(package: &str, arch: Arch) -> Result<PathBuf, String> {
     println!("== building {package} ({})", arch.name());
     let mut build = cargo();
+    build.args(["build", "--quiet"]);
     // The updater pins the update server's TLS key.
     build.env("SUPERIOR_UPDATE_KEY", update_key()?.1);
     // Loaders read only program headers: leave debug information out, so
@@ -2073,10 +2082,17 @@ fn user_program(package: &str, arch: Arch) -> Result<PathBuf, String> {
             "CARGO_TARGET_AARCH64_UNKNOWN_NONE_SOFTFLOAT_RUSTFLAGS",
             "-C relocation-model=pie -C link-arg=-pie -C link-arg=--no-dynamic-linker -C link-arg=-zmax-page-size=4096",
         );
+        // The target's prebuilt core is built static: LLVM puts its tables
+        // of pointers in read-only .rodata with absolute relocations, which
+        // a PIE cannot relocate (rust-lld: "R_AARCH64_ABS64 cannot be used
+        // against local symbol"). Build core with the flags above, so those
+        // tables go to .data.rel.ro and become RELATIVE relocations.
+        build.args([
+            "-Zbuild-std=core,compiler_builtins",
+            "-Zbuild-std-features=compiler-builtins-mem",
+        ]);
     }
     run(build.args([
-        "build",
-        "--quiet",
         "-p",
         package,
         "--release",
@@ -2407,7 +2423,7 @@ fn image_sealed(
         }
     };
     let fs = manifest.starts_with("fs");
-    let disk = if matches!(manifest, "drivers" | "suspend") {
+    let disk = if matches!(manifest, "drivers" | "suspend" | "fuzz") {
         Some(test_disk()?)
     } else if fs {
         Some(fs_disk())
@@ -2775,7 +2791,7 @@ fn uefi_image_aarch64(manifest: &str) -> Result<Image, String> {
     let kernel = std::fs::canonicalize(&img.path).map_err(|e| format!("{}: {e}", img.path.display()))?;
     // The driver test's loader carries a second IORT, with memory reserved
     // for its disk, to install when the kernel is to read ACPI.
-    let extra = if manifest == "drivers" {
+    let extra = if matches!(manifest, "drivers" | "fuzz") {
         let path = root().join("target").join("test-iort.bin");
         std::fs::write(&path, test_iort()).map_err(|e| format!("writing {}: {e}", path.display()))?;
         path.into_os_string()
@@ -8502,6 +8518,44 @@ fn memory_test(img: &Image) -> Result<(), String> {
         }
     }
     println!("== Memory Server test passed ({})", img.arch.name());
+    Ok(())
+}
+
+/// Boots `boot/fuzz.manifest`: the fuzzer (testclient arg 46) calls the
+/// Memory Server, counter, echo, the PCI bus server, the disk driver and
+/// the manager's control interface with malformed calls, and checks every
+/// server against a model as it goes. No server may crash (the manager's
+/// `faulted` line) or hang (the run times out), and the fuzzer must report
+/// no failure. `SUPERIOR_FUZZ_SEED` picks another seed (it reaches the
+/// fuzzer when it is built).
+fn fuzz_test(img: &Image) -> Result<(), String> {
+    println!("== IPC-interface fuzz test on {}", img.path.display());
+    let out = run_to_exit(img, Duration::from_secs(240))?;
+    let steps = [
+        "[cm] manifest: 6 components",
+        "fuzz: seed ",
+        "[pass] fuzz: echo answers before fuzzing",
+        "[pass] fuzz: the disk has ",
+        "fuzz: mem: ",
+        "fuzz: pci: ",
+        "fuzz: block: ",
+        "[pass] fuzz: 6000 calls to six interfaces: no server crashed or hung",
+        "fuzz: done (0 failed)",
+        "[cm] fuzzer asked to shut down (pass)",
+    ];
+    if let Err(step) = find_in_order(&out, &steps) {
+        let fails: Vec<&str> = out.lines().filter(|l| l.contains("[fail]") || l.contains("faulted")).take(20).collect();
+        return Err(format!("fuzz test: missing (in order) {step:?}; failures:\n{}", fails.join("\n")));
+    }
+    for bad in ["[fail]", "faulted", "panic", "restarting"] {
+        if let Some(line) = out.lines().find(|l| l.contains(bad)) {
+            return Err(format!("fuzz test: log contains {bad:?}: {line}"));
+        }
+    }
+    for line in out.lines().filter(|l| l.contains("fuzz: ") && l.contains(" calls")) {
+        println!("   {}", line.trim());
+    }
+    println!("== IPC-interface fuzz test passed ({})", img.arch.name());
     Ok(())
 }
 

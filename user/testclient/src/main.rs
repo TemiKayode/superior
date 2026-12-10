@@ -80,6 +80,8 @@ macro_rules! say {
     ($($t:tt)*) => { print_line(format_args!($($t)*)) };
 }
 
+mod fuzz;
+
 fn client() -> ! {
     let mut failures = 0;
     #[cfg(target_arch = "x86_64")]
@@ -6028,6 +6030,7 @@ pub extern "C" fn _start(role: u64) -> ! {
         41 => wifi_client(),
         42 => window_watcher("widgets", "the List window"),
         43 => window_watcher("notes", "the Notes window"),
+        46 => fuzz::fuzzer(),
         _ => probe(),
     }
 }

@@ -1,0 +1,65 @@
+# The IPC-interface fuzzer (cargo xtask fuzz-test).
+#
+# The fuzzer (testclient arg 46) calls six interfaces with calls no
+# well-behaved client makes: every operation and numbers past them, edge
+# and random argument words, frames, endpoints and empty slots lent where
+# they do not belong, replies taken into full slots. No server may crash
+# or hang, every reply must carry a status the interface defines, and
+# every few calls each server is checked against a model of what it
+# should hold. See user/testclient/src/fuzz.rs.
+
+component memserver
+  image memserver
+  priority 12
+  # Cannot be restarted in place (spec section 4).
+  restart never
+  memory 23
+  cspace 17
+  arg 17
+  provides mem 0
+  untyped 21 1
+  untyped spare 8
+
+component counter
+  image counter
+  provides counter 0
+  state 1
+
+component echo
+  image echo
+  provides echo 0
+
+component pcibus
+  image pcibus
+  priority 12
+  cspace 7
+  provides pci 0
+  device pci-config 1
+  device pci-mmio 2
+  device pci-io 88
+  device msi 3
+  device iommu 11
+  untyped 18 12
+
+# No fault injection here: a restart would only hide what the fuzzer did.
+component virtio-blk
+  image virtio-blk
+  arg 0
+  priority 11
+  uses pci 0
+  provides block 1
+  notification 2
+  untyped 17 3
+
+component fuzzer
+  image testclient
+  arg 46
+  priority 10
+  uses mem 0
+  uses counter 1
+  uses echo 2
+  uses pci 3
+  uses block 4
+  control 5
+  quota 16
+  heap 8
