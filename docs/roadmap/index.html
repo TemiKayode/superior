@@ -54,6 +54,15 @@ li .ev code { font-family: var(--mono); font-size: 0.8rem; color: var(--fg); }
 li .ev.l2 { color: var(--fg); }
 li .ev.l2 b { color: var(--l2); font-weight: 600; }
 .chip.hold { color: var(--open); background: transparent; outline: 1px dashed currentColor; outline-offset: -1px; }
+section.design .body { padding: 4px 20px 16px; display: grid; gap: 2px; }
+section.design h3 { font-size: 0.98rem; margin: 14px 0 2px; }
+section.design p, section.design ol, section.design ul.plain { margin: 4px 0; max-width: 72ch; }
+section.design ul.plain, section.design ol { padding-left: 20px; }
+section.design ul.plain { list-style: disc; }
+section.design ul.plain li, section.design ol li { display: list-item; padding: 2px 0; border: 0; }
+section.design .lease { border-left: 3px solid var(--accent); background: var(--bg); padding: 8px 12px; border-radius: 0 6px 6px 0; margin: 6px 0; font-size: 0.9rem; max-width: 72ch; }
+section.design .lease b { color: var(--accent); }
+section.design .note { font-size: 0.85rem; color: var(--muted); }
 footer { font-size: 0.85rem; color: var(--muted); }
 a { color: var(--accent); }
 @media (max-width: 520px) { li { grid-template-columns: 1fr; } li .ev { grid-column: 1; } h1 { font-size: 1.7rem; } }
@@ -73,13 +82,54 @@ a { color: var(--accent); }
     </div>
   </header>
   <div id="phases" style="display:grid;gap:28px"></div>
+  <section class="phase design" id="ai-design">
+    <div class="phase-head"><h2>Design note · AI in the operating system</h2><div class="months">Proposed 2026-12-11 · P4</div>
+      <p class="gate"><span>Principle</span>The assistant is an ordinary, unprivileged component that holds only the capabilities the user lends it, for one task, visibly and revocably. The system works fully without it.</p></div>
+    <div class="body">
+      <p>Other systems bolt assistants onto ambient authority, so the assistant either sees too much or must scrape the screen. Superior has no root and every right is a capability, so it can do what they cannot.</p>
+
+      <h3>1. Task leases: the assistant borrows rights, visibly</h3>
+      <p>For "make a PDF album from last summer's photos", the assistant gets no standing access to files. The Component Manager lends it a lease, shown before anything happens:</p>
+      <div class="lease"><b>Will read:</b> Photos/2026-07, Photos/2026-08 · <b>Will write:</b> a new file in Documents · <b>No network</b> · Ends when the task finishes · [Allow] [Adjust]</div>
+      <p>The lease is real capabilities, badged and revoked when the task ends: enforced, not a prompt.</p>
+
+      <h3>2. Preview, commit, undo</h3>
+      <p>The assistant works on a copy-on-write fork of the lent folders, so the system can show what would change ("3 files created, 1 renamed") before anything is real. Every assistant action goes in an activity log with a working Undo.</p>
+
+      <h3>3. "Why?" anywhere, answered from facts</h3>
+      <p>The capability graph, supervisor restarts and scheduler records answer "why can't this app see my photos", "what drained my battery" or "what did this app touch yesterday" from the system's own state, not from guesses.</p>
+
+      <h3>4. Repair, with consent</h3>
+      <p>When a supervised component keeps failing, the assistant reads its crash context and proposes a fix ("the Wi-Fi driver has crashed 6 times since the update; roll back to yesterday's?"), which A/B updates and signed packages carry out. It never changes the system silently.</p>
+
+      <h3>5. Apps expose actions, not just screens</h3>
+      <p>Native apps publish typed interfaces (the same IDL as the system servers), and the assistant chains them within the capabilities lent to it. Linux and Windows apps under the personalities can be launched and given files, not driven from inside.</p>
+
+      <h3>Hard rules</h3>
+      <ul class="plain">
+        <li>No AI on a critical path: it gives hints and plans; deterministic code decides and acts (the P4 gate: RIE-off and RIE-on both pass).</li>
+        <li>The model runs on the device and holds no network capability unless lent one.</li>
+        <li>Nothing always-on: no screen recording or background indexing without an explicit lease.</li>
+        <li>Sentinel records every lease, action and revocation, where the assistant cannot edit it.</li>
+      </ul>
+
+      <h3>First slice (tracked in P4)</h3>
+      <ol>
+        <li>An assistant component that receives a task lease from the Component Manager: one folder on the filesystem server, read-only, with an expiry.</li>
+        <li>A rule-based planner (no model yet) for one task, "copy these files here", run against a copy-on-write fork.</li>
+        <li>A preview card in the compositor, then commit or discard.</li>
+        <li>Revocation when the task ends, with a test that the assistant can no longer read the folder.</li>
+      </ol>
+      <p class="note">A model can replace the planner later without changing the security story: safety comes from capabilities and deterministic machinery, not from trusting the model. Not yet in the architectural specification.</p>
+    </div>
+  </section>
   <footer>
     Source: <a href="https://claude.ai/artifact/QKJS8qH5Dfbjzn58RStq1j">Superior OS Architectural Specification</a>, section 11. Code: <code>github.com/TemiKayode/superior</code> (private). Updated <span id="updated"></span>.
   </footer>
 </main>
 
 <script>
-const UPDATED = "2026-12-04";
+const UPDATED = "2026-12-11";
 // l2: what of the task must be proven on the second reference laptop (Arm, AArch64), if anything.
 // s: done | part | open | hold (paused, not counted). ev: the evidence (commit and test) for done items, or what is left.
 const PHASES = [
@@ -160,7 +210,9 @@ const PHASES = [
     gate: "No open critical findings; RIE-off and RIE-on configurations both pass performance gates.",
     groups: [{ name: "Deliverables", tasks: [
       { t: "Scheduler Policy Service with HFI", s: "open" },
-      { t: "RIE with guardrails", s: "open" }, { t: "Sentinel", s: "open" },
+      { t: "RIE with guardrails", s: "open", ev: "Shaped by the <a href=\"#ai-design\">AI design note</a> below: advisory only, off the control path, gated RIE-off and RIE-on." },
+      { t: "Sentinel", s: "open", ev: "Also keeps the assistant's record: every lease, action and revocation, where the assistant cannot edit it (see the <a href=\"#ai-design\">AI design note</a>)." },
+      { t: "Assistant with task-scoped capability leases", s: "open", ev: "Proposed 2026-12-11; the design is in the <a href=\"#ai-design\">AI design note</a> below. First slice: an assistant component the Component Manager lends one folder read-only with an expiry; a rule-based planner (no model yet) copies files into a copy-on-write fork of the target; the compositor shows a preview card to commit or discard; the lease is revoked when the task ends, and a test proves the assistant can no longer read the folder." },
       { t: "Kernel proofs of capability and IPC invariants", s: "open" },
       { t: "IPC-interface fuzzing", s: "part", ev: "First slice done (<code>e059c21</code>): <code>cargo xtask fuzz-test</code> boots the Memory Server, counter, echo, the PCI bus server, virtio-blk and the Component Manager's control interface with a fuzzer that makes 6,000 calls through the real kernel: every operation and numbers past them, edge and random argument words, frames, endpoints and empty slots lent where they do not belong, replies taken into full slots. No server may crash or hang, every reply must carry a status its interface defines, and every 40 calls each server is checked against a model (echo's answer, counter's sum and journal, the Memory Server's pages in use within quota, the driver's device still its own, the disk's size). The seed is fixed; <code>SUPERIOR_FUZZ_SEED</code> picks another. Clean on x86-64 at the default seed and seeds 1, 2, 3 and 7; part of <code>cargo xtask test</code>. Still to do: the filesystem, network and resolver servers, the display and input interfaces, and AArch64 (its user programs do not link with the current nightly)." },
       { t: "External red team and bug bounty", s: "open" },
