@@ -2318,6 +2318,93 @@ holds the rest):
 - `exec` copies a program's arguments and environment to its stack a piece
   at a time. Before, one longer than 4 KiB (a long `sh -c` script) ran
   past the copy buffer and stopped the personality.
+- Virtual machines, first step (Phase 3, `kernel/src/arch/aarch64/hyp.rs`,
+  `user/vmm`): on AArch64 entered at EL2, the kernel keeps EL2 for guests
+  and runs them at EL1 under stage-2 translation. Each CPU leaves EL2's
+  vectors, a small stack and an identity map of the kernel's RAM (EL2's MMU
+  on) before stepping down; the kernel itself stays at EL1. A guest space
+  (`ObjectType::GuestSpace`) is stage-2 tables for 39-bit guest-physical
+  addresses, built from the space's own memory like an address space's
+  (`superior_objects::stage2`, tested on the host); frames mapped into it
+  are the guest's RAM, writable and executable at once, cleaned to the point
+  of coherency since the guest starts with its MMU off. A thread put in one
+  is a vCPU: `ThreadConfigure` starts it at EL1 from reset, its general
+  registers are its frame and its EL1 system registers are kept beside it.
+  The scheduler runs a vCPU from the common exception exit by `hvc` to EL2,
+  which swaps every EL1 register with the host's, turns stage 2 on with a
+  VMID of the space's own and enters the guest; `hvc`, `smc`, `wfi`, an
+  access to an unmapped address and any physical interrupt bring it back.
+  An interrupt only takes the CPU away; anything else is a
+  `FaultKind::GuestExit` call to the vCPU's fault handler, the VMM, with the
+  syndrome and the guest-physical address, and its reply resumes the guest
+  (`FaultReply::Emulate` steps past an emulated load with its value). The
+  guest has the virtual timer; the host's deadline moves to EL2's timer
+  while a guest runs, so a guest that never exits is still preempted. A
+  vCPU's floating-point registers are kept like a foreign thread's. Entered
+  at EL1, the kernel has no EL2 to give, and a guest space cannot be made.
+- Virtual machines, a Linux guest (Phase 3, `kernel/src/arch/aarch64/hyp.rs`,
+  `user/vmm`, `superior_objects::vdev`, `superior_objects::fdt`): the VMM
+  boots Alpine's linux-virt kernel (6.1, pinned in xtask by its SHA-256,
+  its gzipped Image inflated once on the host) in a guest of 128 MiB, to an
+  initramfs whose init says hello and turns the machine off. Interrupts
+  reach a guest through the GICv3's virtual CPU interface: a vCPU's four
+  list registers, VMCR and active priorities are swapped with it, and at
+  each entry the interrupts pended for it go into free list registers; its
+  VMM pends one with `ThreadRegisters` `REGS_IRQ`, waking a vCPU asleep in
+  `wfi` or kicking one running on another CPU. The guest's own virtual
+  timer, its counter offset to start at 0 (`CNTVOFF_EL2`), is the kernel's
+  to deliver: when it is due its PPI goes into a list register tied to the
+  physical interrupt, which is kept active while the guest runs, so it does
+  not fire again until the guest's EOI deactivates it, and the guest's view
+  of its timer is never touched. A guest's `wfi` no longer reaches the VMM:
+  the kernel puts the vCPU to sleep until its timer is due (to the next
+  tick) or an interrupt is pended. A vCPU's MPIDR is its own (CPU 0 of its
+  machine). The VMM maps the Component Manager's pages of two bundle files
+  (`file` directives) straight into the guest, the Image where its header
+  says, the initramfs near the end of RAM, writes a device tree (one CPU,
+  PSCI over `hvc`, a GICv3, the architected timer, a PL011 and its clock)
+  and fills the rest of RAM from spare memory. It emulates the
+  distributor and redistributor (read back as written, enables tracked),
+  the PL011 (transmitting at once; its transmit interrupt pended when its
+  line rises, so the console's tty works, not only Linux's polled
+  console), SGIs a guest sends itself (trapped `ICC_SGI1R_EL1`) and PSCI
+  1.0. `cargo xtask vmm-test aarch64` checks Linux prints its version,
+  finds the redistributor and its timer, starts at EL1, unpacks the
+  initramfs and runs `/init`, whose `echo` comes out through the tty, then
+  powers off (some 27,000 exits, five seconds of guest time), and that
+  entered at EL1 the VMM is refused its guest space.
+- Virtual machines, two vCPUs, virtio, and an Android guest (Phase 3,
+  `user/vmm`, `superior_objects::vdev`, `boot/vmm-android.manifest`): a
+  guest now has two vCPUs. The second is started by the guest with PSCI
+  `CPU_ON`: the VMM makes another thread in the guest space, numbers it
+  (`ThreadRegisters` `REGS_VCPU_ID`, its MPIDR's affinity 0) and gives it
+  its own badged copy of the exit endpoint, so each exit says which vCPU
+  it is from. All of a machine's vCPUs share one counter offset, taken
+  when its guest space is made (with an offset per vCPU, Linux's two CPUs
+  disagreed about the time by hours and its timers never came due). The
+  emulated GIC has a redistributor per CPU, and an SGI written to
+  `ICC_SGI1R_EL1` is pended on each vCPU in its target list (or all but
+  the sender). Every guest page is also mapped into the VMM, for two
+  virtio-mmio devices (version 2, split virtqueues, `vdev::VirtioMmio`): a
+  block device on a third bundle file, `rootfs`, mapped writable into the
+  VMM, and a console. A one-page `guest` file tells the VMM which guest it
+  runs. `cargo xtask vmm-test aarch64` now boots Linux on both CPUs, to an
+  initramfs that loads Alpine's virtio-mmio, virtio-blk and romfs modules,
+  writes a sector past the root filesystem and reads it back (the VMM then
+  finds it on its disk), mounts the romfs xtask writes on `/dev/vda` and
+  switches to it, whose init speaks on `hvc0` and turns the machine off
+  (some 32,000 exits, 800 SGIs, 1,000 disk requests). Then it boots
+  Android 14's GKI kernel (6.1) with Android's generic ramdisk, both from
+  AOSP's arm64 emulator system image on Google's SDK repository: xtask
+  reads that zip's central directory by HTTP range and fetches only those
+  two members (14 MB of 705 MB), each pinned by its SHA-256. On two vCPUs,
+  Android's first-stage init starts, loads the image's virtio modules
+  (virtio-mmio finds the VMM's devices), finds no fstab (there is no
+  vendor ramdisk and no system image), and reboots, which ends the run.
+  Not yet: Android's second stage (it needs an fstab in the device tree, a
+  system image on a disk and dm-verity, or a vendor ramdisk), input to the
+  guest's consoles, a network device, more than one vCPU on the console's
+  interrupts (SPIs all go to vCPU 0), and VT-x on x86-64.
 - Interrupt and exception entries clear the direction flag. User code may be
   interrupted mid-way through a backward copy, with the flag set; the kernel's own
   copies need it clear, and without the `cld` they ran backwards, wrecking saved
@@ -2498,6 +2585,7 @@ cargo xtask console-shell-test  # type on QEMU's PS/2 keyboard; the screen conso
 cargo xtask uefi-test      # x86-64 booted by UEFI firmware (OVMF): the shell session and the driver test
 cargo xtask uefi-test aarch64  # AArch64 booted by UEFI firmware (edk2) through loader/, from its device tree and from ACPI: the shell session and the driver test
 cargo xtask el2-test       # AArch64 entered at EL2, from -kernel and from UEFI firmware: the shell session (and the driver test)
+cargo xtask vmm-test aarch64  # Linux on 2 vCPUs in a guest under the kernel's EL2, its root filesystem on a virtio disk; then Android's GKI kernel to its first-stage init (fetches Alpine's linux-virt and two members of AOSP's emulator image the first time); at EL1 no guest space
 cargo xtask layout-test    # AArch64 with ECAM moved above 256 GiB (highmem=on): the driver test from the device tree and from ACPI
 cargo xtask idl    # generate Rust from the interface descriptions in interfaces/
 cargo xtask image  # just build target/superior.img

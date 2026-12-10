@@ -1,0 +1,23 @@
+# The VMM test's Android guest (cargo xtask vmm-test aarch64), on a
+# kernel entered at EL2.
+#
+# The VMM boots Android 14's GKI kernel (from AOSP's arm64 emulator
+# image) on two vCPUs with Android's generic ramdisk, whose first-stage
+# init starts, finds no partitions to mount (there is no vendor ramdisk),
+# and reboots, which ends the run. The `guest` file says it is Android.
+
+component vmm
+  image vmm
+  priority 10
+  # The files' pages (31 MiB of kernel, 2 MiB of ramdisk), the CSpace and
+  # the objects below, inside 64 MiB.
+  memory 26
+  # As for the Linux guest (boot/vmm.manifest), without a disk.
+  cspace 17 9
+  vspace 20
+  untyped 21 0
+  control 1
+  untyped spare 16
+  file guest 15
+  file initramfs 9216
+  file linux-image 1024

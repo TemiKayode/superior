@@ -1,0 +1,17 @@
+[package]
+name = "superior-vmm"
+description = "A virtual machine monitor: runs a guest at EL1 under the kernel's EL2, emulating its devices."
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "superior-vmm"
+test = false
+bench = false
+
+[dependencies]
+superior-objects = { path = "../../crates/objects" }
+superior-sys = { path = "../../crates/sys" }

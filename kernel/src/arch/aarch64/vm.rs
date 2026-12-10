@@ -481,6 +481,20 @@ impl AddressSpace {
     }
 }
 
+/// Cleans the frame at `pa` to the point of coherency, for a reader that
+/// sees memory uncached (a guest with its MMU off), and drops what the
+/// instruction caches held of it.
+pub fn clean_to_poc(pa: u64) {
+    const LINE: u64 = 64;
+    let va = phys_ptr(pa) as u64;
+    for a in (va..va + PAGE).step_by(LINE as usize) {
+        // SAFETY: cleaning a cache line changes no memory contents.
+        unsafe { core::arch::asm!("dc cvac, {}", in(reg) a, options(nostack)) };
+    }
+    // SAFETY: as in `sync_icache`.
+    unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
+}
+
 /// Makes code just written to the frame at `pa` visible to instruction
 /// fetch: clean the data cache to the point of unification, then
 /// invalidate the instruction cache.

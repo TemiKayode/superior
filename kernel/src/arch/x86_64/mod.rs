@@ -5,6 +5,7 @@
 pub mod apic;
 mod boot_memory;
 pub mod gdt;
+pub mod hyp;
 pub mod interrupts;
 pub mod iommu;
 pub mod qemu;

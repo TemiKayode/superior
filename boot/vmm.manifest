@@ -1,0 +1,31 @@
+# The VMM test (cargo xtask vmm-test aarch64), on a kernel entered at EL2.
+#
+# The VMM makes a guest space and boots Linux in it on two vCPUs:
+# Alpine's linux-virt kernel and an initramfs that loads the virtio
+# drivers and switches to a root filesystem on the VMM's virtio disk,
+# whose init speaks on the virtio console and turns the machine off by
+# PSCI. Every guest exit the kernel does not handle itself is a call to
+# the VMM's endpoint. Then it shuts the machine down with pass or fail.
+
+component vmm
+  image vmm
+  priority 10
+  # The files' pages (22 MiB of kernel, 2 MiB of initramfs, the disk),
+  # the CSpace and the objects below, inside 64 MiB.
+  memory 26
+  # 2^17 slots in two levels: the files' pages from 1024, 9216 and 12800,
+  # the guest's other RAM pages from 16384 (up to 32768 of them), and a
+  # copy of every guest page from 65536.
+  cspace 17 9
+  # The guest's 128 MiB and the disk mapped here too: 1 MiB of tables.
+  vspace 20
+  # Its guest space (1 MiB of stage-2 tables), endpoint and vCPUs.
+  untyped 21 0
+  control 1
+  # The rest of RAM, for the guest's (slots 16 on).
+  untyped spare 16
+  file initramfs 9216
+  file linux-image 1024
+  file rootfs 12800
+  # Which guest: Linux.
+  file guest 15

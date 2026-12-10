@@ -244,6 +244,9 @@ core::arch::global_asm!(
     "    VENTRY {unexpected}, 15",
     ".global exception_return",
     "exception_return:",
+    // Into a guest instead, while the scheduler has chosen a vCPU (`hyp`).
+    "    mov x0, sp",
+    "    bl hyp_dispatch",
     "    ldp x22, x23, [sp, #256]",
     "    msr elr_el1, x22",
     "    msr spsr_el1, x23",
@@ -362,6 +365,10 @@ extern "C" fn irq(frame: &mut UserFrame, _kind: u64) {
         super::timer::rearm();
         super::gic::end_of_interrupt(id);
         crate::task::handle_timer(frame);
+    } else if id == super::hyp::TIMER_PPI {
+        // EL2's timer, which held the host's deadline while a guest ran:
+        // already off (the virtual timer has the deadline again).
+        super::gic::end_of_interrupt(id);
     } else if id == super::gic::KICK_SGI {
         super::gic::end_of_interrupt(id);
         crate::task::handle_kick(frame);
