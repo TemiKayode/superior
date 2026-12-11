@@ -4766,6 +4766,25 @@ fn run(st: &mut State, argv: &[&str], env: &[&str], interactive: bool) -> Result
                     && call != Sys::Sendfile =>
             {
                 say!("linux: pid {} call {nr} ({:#x}, {:#x}, {:#x}, {:#x}) failed: {}", st.procs[i].pid, args[0], args[1], args[2], args[3], v.wrapping_neg());
+                // A file call's paths, as their addresses say little.
+                let paths = match call {
+                    Sys::Openat | Sys::Fstatat | Sys::Faccessat | Sys::Mkdirat | Sys::Unlinkat | Sys::Readlinkat => [Some(args[1]), None],
+                    Sys::Renameat => [Some(args[1]), Some(args[3])],
+                    Sys::Symlinkat => [Some(args[0]), Some(args[2])],
+                    // x86-64's `link` (86) has no directories; `linkat` has.
+                    Sys::Link if nr == 86 && cfg!(target_arch = "x86_64") => [Some(args[0]), Some(args[1])],
+                    Sys::Link => [Some(args[1]), Some(args[3])],
+                    Sys::Chdir | Sys::Statfs | Sys::Execve => [Some(args[0]), None],
+                    _ => [None, None],
+                };
+                if let [Some(a), b] = paths {
+                    let (mut x, mut y) = ([0u8; 120], [0u8; 120]);
+                    let a = try_path(st, i, a, &mut x);
+                    match b {
+                        Some(b) => say!("linux: pid {} call {nr} paths \"{a}\", \"{}\"", st.procs[i].pid, try_path(st, i, b, &mut y)),
+                        None => say!("linux: pid {} call {nr} path \"{a}\"", st.procs[i].pid),
+                    }
+                }
                 finish(st, t, pc, v, None)
             }
             // The task may be gone (its process killed meanwhile).
@@ -6507,6 +6526,24 @@ const SESSION: &[&str] = &["sh"];
 /// The runs a try build makes (see `_start`), from the build's
 /// environment: none set, a normal build.
 const TRY: Option<&str> = option_env!("SUPERIOR_LINUX_TRY");
+
+/// The string at `va` in process `i` for a try build's report: as much as
+/// fits in `buf` (a longer one cut short), "?" if unreadable.
+fn try_path<'b>(st: &State, i: usize, va: u64, buf: &'b mut [u8]) -> &'b str {
+    let mut n = 0;
+    while n < buf.len() {
+        let mut b = [0];
+        if !st.copy_in(i, va + n as u64, &mut b) {
+            return if n == 0 { "?" } else { core::str::from_utf8(&buf[..n]).unwrap_or("?") };
+        }
+        if b[0] == 0 {
+            break;
+        }
+        buf[n] = b[0];
+        n += 1;
+    }
+    core::str::from_utf8(&buf[..n]).unwrap_or("?")
+}
 
 /// A try build's run with the package server's port changed: its server
 /// is at 10.0.3.2:47181 (47182 on AArch64), so that it may share the
