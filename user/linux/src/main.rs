@@ -55,14 +55,15 @@
 //! glibc's dynamic linker's from 8192, hello's from 8256, glibc's from
 //! 8320, the toolchain's from 8832 (tcc, make, libtcc, the archive of the
 //! rest), and binutils' from 9472 (as, ld and their libraries) (`file`
-//! in the manifest), up to 2^16. The CSpace is in two levels (2^22
-//! slots: a root CNode of 2^12, each slot a CNode of 2^10, a leaf); the
+//! in the manifest), up to 2^16. The CSpace is in two levels (2^23
+//! slots: a root CNode of 2^13, each slot a CNode of 2^10, a leaf); the
 //! manager makes the leaves for those slots, and this server the rest as
 //! a process needs them, from that process's memory, so they go when it
 //! does. Process `i` owns the slots from `PROC_SLOTS + i * MISC_SPAN`
 //! (65536 on, 4096 each) for its address space, then its threads (each
-//! with a badged fault endpoint), and two slots for each page of its
-//! 1 GiB window from `PAGE_SLOTS * (i + 1)` ([`page_slot`]): the page's frame
+//! with a badged fault endpoint), and two slots for each of its pages
+//! (its 1 GiB window's, then its far segments') from `PAGE_SLOTS * (i + 1)`
+//! ([`page_slot`]): the page's frame
 //! (or a file's page mapped there) and the mirror's copy. So its memory
 //! is bounded by its window and by RAM, not by slots. (What is lent to
 //! another server stays below 2^16, as a transfer names a slot in 16
@@ -213,10 +214,10 @@ const LIBFFI_FILE: u64 = 65392;
 const LIBXKBCOMMON_FILE: u64 = 65424;
 const WAYLAND_END: u64 = 65520;
 const _: () = assert!(LINKS_END <= LIBWAYLAND_FILE && WAYLAND_END <= ROOT_CNODE);
-/// The CSpace (`cspace 22 10 16` in the manifest): a root CNode of 2^12
+/// The CSpace (`cspace 23 10 16` in the manifest): a root CNode of 2^13
 /// slots, each a leaf CNode of 2^10; the manager makes the leaves for
 /// the slots below 2^16, this server the processes' ([`State::leaf`]).
-const CSPACE_BITS: u64 = 22;
+const CSPACE_BITS: u64 = 23;
 const LEAF_BITS: u64 = 10;
 /// The root CNode (`cnode` in the manifest), and where a leaf is made
 /// before it is put in the root.
@@ -226,7 +227,7 @@ const LEAF_SCRATCH: u64 = 65535;
 /// the files' (the pool), after links'; then the shared pages, the exec
 /// buffer and the framebuffer.
 const STATE_SLOTS: u64 = 23552;
-const STATE_PAGES: u64 = 768;
+const STATE_PAGES: u64 = 1024;
 const POOL_SLOTS: u64 = STATE_SLOTS + STATE_PAGES;
 const _: () = assert!(LINKS_END <= STATE_SLOTS);
 /// The signal restorer's page ([`signal::TRAMPOLINE`]).
@@ -235,9 +236,10 @@ const TRAMPOLINE_SLOT: u64 = 1000;
 /// manifest's: 4096 each.
 const PROC_SLOTS: u64 = 1 << 16;
 const MISC_SPAN: u64 = 1 << 12;
-/// Each process's page slots ([`page_slot`]): two for each page of its
-/// window, from `PAGE_SLOTS * (i + 1)`.
-const PAGE_SLOTS: u64 = 1 << 19;
+/// Each process's page slots ([`page_slot`]): two for each of its pages
+/// ([`page_index`]: its window's, then its far segments'), from
+/// `PAGE_SLOTS * (i + 1)`.
+const PAGE_SLOTS: u64 = 1 << 20;
 const MAX_PROCS: usize = 7;
 /// The longest program path `/proc/self/exe` gives.
 const EXE_MAX: usize = 160;
@@ -318,7 +320,7 @@ const FB_VA: u64 = USER_BASE + 0x1_9a00_0000;
 const FB_PERIOD: u64 = TICK_HZ / 25;
 const _: () = assert!(FB_PAGES << 12 <= 1 << FB_BLOCK_BITS && FB_SLOTS + FB_PAGES <= SPARE_BLOCKS);
 const _: () = assert!(SPARE_BLOCKS + SPARES as u64 <= LIBWAYLAND_FILE && SPARES < CACHE_OWNER as usize);
-const _: () = assert!(PAGE_SLOTS == 2 * CHILD_PAGES as u64);
+const _: () = assert!(PAGE_SLOTS == 2 * PAGES as u64);
 const _: () = assert!(PROC_SLOTS + MAX_PROCS as u64 * MISC_SPAN <= PAGE_SLOTS);
 const _: () = assert!(PAGE_SLOTS * (MAX_PROCS as u64 + 1) <= 1 << CSPACE_BITS);
 const _: () = assert!(MISC_SPAN % (1 << LEAF_BITS) == 0 && PROC_SLOTS % (1 << LEAF_BITS) == 0);
@@ -355,7 +357,7 @@ const CACHE_OWNER: u8 = 0xfe;
 /// the framebuffer (without one of those, a library is copied instead).
 const RUN_SPARE: usize = 32;
 const _: () = assert!(PROC_SLOTS + MAX_PROCS as u64 * MISC_SPAN <= CACHE_SLOTS && CACHE_SLOTS + CACHE_PAGES as u64 <= PAGE_SLOTS);
-const _: () = assert!(MIRROR + MAX_PROCS as u64 * SPAN <= CACHE_VA && CACHE_BLOCKS < SPARES);
+const _: () = assert!(MIRROR + MAX_PROCS as u64 * MIRROR_SPAN <= CACHE_VA && CACHE_BLOCKS < SPARES);
 
 /// A memory file: `size` bytes in the `pages` shared pages from `first`.
 /// Its pages are given back once it is closed and no process maps them
@@ -410,9 +412,56 @@ const MMAP_BASE: u64 = CHILD + 0x680_0000;
 const STACK_TOP: u64 = CHILD_END - 0x10_0000;
 const STACK_PAGES: u64 = 32;
 const BRK_MAX: u64 = 0x80_0000;
-/// Process `i`'s page at `va` is here at `va - CHILD + MIRROR + i * SPAN`.
+/// Process `i`'s page of index `k` ([`page_index`]) is here at
+/// [`mirror_va`]: `MIRROR + i * MIRROR_SPAN + k * PAGE`.
 const MIRROR: u64 = USER_BASE + 0x48_0000_0000;
+const MIRROR_SPAN: u64 = PAGES as u64 * PAGE;
 const CHILD_PAGES: usize = (SPAN / PAGE) as usize;
+/// Far segments: room for a reservation too big for the window, as a
+/// sandbox's heap is (Firefox's wasm2c sandboxes, expat among them, set
+/// aside 12 GiB to keep 8 GiB aligned to 4 GiB). Segment `j` is at
+/// `FAR_BASE + j * FAR_STRIDE` (4 GiB-aligned), a reservation of up to
+/// FAR_STRIDE bytes from there; its first FAR_PAGES pages can be made as
+/// the window's are (on first touch), past them a touch is a fault, as
+/// a sandbox's guard pages are.
+const FAR_SEGMENTS: usize = 8;
+const FAR_BASE: u64 = 32 << 30;
+const FAR_STRIDE: u64 = 32 << 30;
+const FAR_PAGES: usize = 1 << 15;
+/// A process's pages: its window's, then each far segment's.
+const PAGES: usize = CHILD_PAGES + FAR_SEGMENTS * FAR_PAGES;
+const _: () = assert!(FAR_BASE >= CHILD_END && FAR_BASE % (4 << 30) == 0 && FAR_STRIDE % (4 << 30) == 0);
+const _: () = assert!(FAR_BASE + FAR_SEGMENTS as u64 * FAR_STRIDE <= 1 << 39 && FAR_PAGES as u64 * PAGE <= FAR_STRIDE);
+
+/// The index of process memory's page at `va` (any address in it): a
+/// window page's, or a far segment's that can be made; or none.
+fn page_index(va: u64) -> Option<usize> {
+    if (CHILD..CHILD_END).contains(&va) {
+        return Some(((va - CHILD) / PAGE) as usize);
+    }
+    let off = va.checked_sub(FAR_BASE)?;
+    let (j, at) = ((off / FAR_STRIDE) as usize, off % FAR_STRIDE);
+    (j < FAR_SEGMENTS && at < FAR_PAGES as u64 * PAGE).then(|| CHILD_PAGES + j * FAR_PAGES + (at / PAGE) as usize)
+}
+
+/// The address of page index `k` ([`page_index`]).
+fn index_va(k: usize) -> u64 {
+    if k < CHILD_PAGES {
+        return CHILD + k as u64 * PAGE;
+    }
+    let f = k - CHILD_PAGES;
+    FAR_BASE + (f / FAR_PAGES) as u64 * FAR_STRIDE + (f % FAR_PAGES) as u64 * PAGE
+}
+
+/// Where process `i`'s page of index `k` is here (in the mirror).
+fn mirror_va(i: usize, k: usize) -> u64 {
+    MIRROR + i as u64 * MIRROR_SPAN + k as u64 * PAGE
+}
+
+/// Far segment `j`'s base.
+fn far_base(j: usize) -> u64 {
+    FAR_BASE + j as u64 * FAR_STRIDE
+}
 
 const MACHINE: Machine = if cfg!(target_arch = "x86_64") { Machine::X86_64 } else { Machine::Aarch64 };
 const PLATFORM: &str = if cfg!(target_arch = "x86_64") { "x86_64" } else { "aarch64" };
@@ -952,19 +1001,22 @@ struct Proc {
     brk_start: u64,
     brk: u64,
     /// Its own pages (mapped in the mirror too).
-    present: [u64; CHILD_PAGES / 64],
+    present: [u64; PAGES / 64],
     /// Pages whose slots ([`page_slot`]) hold a frame `munmap` gave back:
     /// in it no more, still mapped in the mirror, to be used again
     /// ([`State::map_page`]); and how many.
-    parked: [u64; CHILD_PAGES / 64],
+    parked: [u64; PAGES / 64],
     nparked: u32,
     /// Pages of anonymous mappings not yet touched: each becomes one of
     /// its own when first used (a page fault there, or a system call
     /// writing there).
-    reserved: [u64; CHILD_PAGES / 64],
+    reserved: [u64; PAGES / 64],
     /// Which of its own pages hold code (a program from a file of the
     /// tree, copied): executable, never writable, in its space.
-    code: [u64; CHILD_PAGES / 64],
+    code: [u64; PAGES / 64],
+    /// The end of each far segment's reservation ([`FAR_BASE`]), from its
+    /// base; 0 for a segment it does not use.
+    far: [u64; FAR_SEGMENTS],
     /// Which pages of its shared runs are mapped in its space so far
     /// ([`State::take_shared`]).
     mapped: [u64; CHILD_PAGES / 64],
@@ -1442,30 +1494,24 @@ impl State {
 
     fn is_present(&self, i: usize, va: u64) -> bool {
         let i = self.mem(i);
-        let k = ((va - CHILD) / PAGE) as usize;
-        self.procs[i].present[k / 64] & (1 << (k % 64)) != 0
+        page_index(va).is_some_and(|k| bit(&self.procs[i].present, k))
     }
 
     fn is_code(&self, i: usize, va: u64) -> bool {
         let i = self.mem(i);
-        let k = ((va - CHILD) / PAGE) as usize;
-        self.procs[i].code[k / 64] & (1 << (k % 64)) != 0
+        page_index(va).is_some_and(|k| bit(&self.procs[i].code, k))
     }
 
-    /// Whether `va` is in process `i`'s window, in an anonymous mapping's
+    /// Whether `va` is in process `i`'s pages, in an anonymous mapping's
     /// page not yet made (see [`Proc::reserved`]).
     fn is_reserved(&self, i: usize, va: u64) -> bool {
         let i = self.mem(i);
-        if !(CHILD..CHILD_END).contains(&va) {
-            return false;
-        }
-        let k = ((va - CHILD) / PAGE) as usize;
-        self.procs[i].reserved[k / 64] & (1 << (k % 64)) != 0
+        page_index(va).is_some_and(|k| bit(&self.procs[i].reserved, k))
     }
 
     fn set_reserved(&mut self, i: usize, va: u64, on: bool) {
         let i = self.mem(i);
-        let k = ((va - CHILD) / PAGE) as usize;
+        let Some(k) = page_index(va) else { return };
         let w = &mut self.procs[i].reserved[k / 64];
         if on { *w |= 1 << (k % 64) } else { *w &= !(1 << (k % 64)) }
     }
@@ -1516,9 +1562,9 @@ impl State {
     fn flip_jit(&mut self, i: usize, va: u64, code: u64) -> bool {
         let i = self.mem(i);
         let page = va & !(PAGE - 1);
-        if !(CHILD..CHILD_END).contains(&page) || !self.is_present(i, page) {
+        let Some(k) = page_index(page).filter(|_| self.is_present(i, page)) else {
             return false;
-        }
+        };
         let p = &self.procs[i];
         if !p.jit[..p.njit].iter().any(|&(s, e)| (s..e).contains(&page)) {
             return false;
@@ -1527,7 +1573,6 @@ impl State {
         if !(fetch && !exec || write && exec) {
             return false;
         }
-        let k = ((page - CHILD) / PAGE) as usize;
         let slot = page_slot(i, k);
         let _ = syscall(Syscall::FrameUnmap, slot, [0; 4]);
         let flags = if fetch { MAP_EXEC } else { MAP_WRITE };
@@ -1543,12 +1588,10 @@ impl State {
     /// whether it is the process's own (writable) page.
     fn locate(&self, i: usize, va: u64) -> Option<(*mut u8, bool)> {
         let i = self.mem(i);
-        if !(CHILD..CHILD_END).contains(&va) {
-            return None;
-        }
+        let k = page_index(va)?;
         if self.is_present(i, va) {
             // Code is not written, by the process or for it.
-            return Some(((va - CHILD + MIRROR + i as u64 * SPAN) as *mut u8, !self.is_code(i, va)));
+            return Some(((mirror_va(i, k) + va % PAGE) as *mut u8, !self.is_code(i, va)));
         }
         let s = self.run(i, va)?;
         let at = if s.file == 0 {
@@ -1592,7 +1635,7 @@ impl State {
         let mut done = 0;
         while done < data.len() {
             let at = va + done as u64;
-            if !self.is_present(i, at & !(PAGE - 1)) && CHILD <= at {
+            if !self.is_present(i, at & !(PAGE - 1)) {
                 self.take_reserved(i, at);
             }
             let Some((p, true)) = self.locate(i, at) else { return false };
@@ -1644,14 +1687,11 @@ impl State {
 
     fn map_page(&mut self, i: usize, va: u64, code: Option<&[u8]>) -> Result<(), u64> {
         let i = self.mem(i);
-        if !(CHILD..CHILD_END).contains(&va) {
-            return Err(EFAULT);
-        }
+        let Some(k) = page_index(va) else { return Err(EFAULT) };
         if self.is_present(i, va) {
             return Ok(());
         }
-        let k = ((va - CHILD) / PAGE) as usize;
-        let mirror = va - CHILD + MIRROR + i as u64 * SPAN;
+        let mirror = mirror_va(i, k);
         let slot = page_slot(i, k);
         self.leaf(i, slot)?;
         let p = &mut self.procs[i];
@@ -1719,10 +1759,9 @@ impl State {
     /// again ([`State::map_private`]).
     fn unmap_private(&mut self, i: usize, va: u64) {
         let i = self.mem(i);
-        if !self.is_present(i, va) {
+        let Some(k) = page_index(va).filter(|_| self.is_present(i, va)) else {
             return;
-        }
-        let k = ((va - CHILD) / PAGE) as usize;
+        };
         let p = &mut self.procs[i];
         let _ = syscall(Syscall::FrameUnmap, page_slot(i, k), [0; 4]);
         p.parked[k / 64] |= 1 << (k % 64);
@@ -2004,7 +2043,7 @@ impl State {
                 // them, as tcc does on AArch64): this one's bytes and zeros
                 // written into it, the rest kept.
                 let end = (page + PAGE).min(seg.vaddr + seg.mem_size);
-                let mirror = base + page - CHILD + MIRROR + i as u64 * SPAN;
+                let mirror = page_index(base + page).map_or(0, |k| mirror_va(i, k));
                 let at = (from - page) as usize;
                 // SAFETY: the page is mapped here, writable, at `mirror`;
                 // [at, end - page) is within it.
@@ -2044,11 +2083,12 @@ impl State {
         p.exe_len = 0;
         p.fds = [0; MAX_FDS];
         p.cloexec = 0;
-        p.present = [0; CHILD_PAGES / 64];
-        p.reserved = [0; CHILD_PAGES / 64];
-        p.code = [0; CHILD_PAGES / 64];
+        p.present = [0; PAGES / 64];
+        p.reserved = [0; PAGES / 64];
+        p.code = [0; PAGES / 64];
         p.mapped = [0; CHILD_PAGES / 64];
-        p.parked = [0; CHILD_PAGES / 64];
+        p.parked = [0; PAGES / 64];
+        p.far = [0; FAR_SEGMENTS];
         p.nparked = 0;
         (p.alarm, p.alarm_every) = (0, 0);
         p.njit = 0;
@@ -2170,11 +2210,12 @@ impl State {
         self.forget_leaves(page_slot(i, 0), PAGE_SLOTS);
         let p = &mut self.procs[i];
         p.cursor = 0;
-        p.present = [0; CHILD_PAGES / 64];
-        p.reserved = [0; CHILD_PAGES / 64];
-        p.code = [0; CHILD_PAGES / 64];
+        p.present = [0; PAGES / 64];
+        p.reserved = [0; PAGES / 64];
+        p.code = [0; PAGES / 64];
         p.mapped = [0; CHILD_PAGES / 64];
-        p.parked = [0; CHILD_PAGES / 64];
+        p.parked = [0; PAGES / 64];
+        p.far = [0; FAR_SEGMENTS];
         p.nparked = 0;
     }
 
@@ -3074,6 +3115,9 @@ fn openat(st: &mut State, i: usize, a: [u64; 6]) -> Result<u64, u64> {
     if let Some(fd) = path.strip_prefix(b"/proc/self/fd/") {
         return reopen(st, i, fd, flags);
     }
+    if path == b"/proc/self/maps" {
+        return open_maps(st, i, flags);
+    }
     let ino = if flags & O_CREAT != 0 {
         let (dir, name) = st.fs.parent_of(base, path)?;
         match st.fs.lookup(dir, name) {
@@ -3726,7 +3770,23 @@ fn mmap(st: &mut State, i: usize, a: [u64; 6]) -> Result<u64, u64> {
         && addr >= CHILD
         && addr.checked_add(len).is_some_and(|end| end <= STACK_TOP - STACK_PAGES * PAGE)
         && (addr..addr + len).step_by(PAGE as usize).all(|va| !st.taken(i, va));
-    let at = if flags & MAP_FIXED != 0 || room { addr } else { st.place(i, len)? };
+    let at = if flags & MAP_FIXED != 0 || room {
+        addr
+    } else if len > SPAN {
+        // Too big for the window, as a sandbox's heap set aside is: a far
+        // segment of its own.
+        return far_map(st, i, len).ok_or_else(|| {
+            if TRY.is_some() {
+                say!("linux: pid {} far: refused {len:#x} bytes", st.procs[i].pid);
+            }
+            ENOMEM
+        });
+    } else {
+        st.place(i, len)?
+    };
+    if flags & MAP_FIXED != 0 && at >= FAR_BASE {
+        return far_fixed(st, i, at, len, a[2]);
+    }
     if at % PAGE != 0 || at < CHILD || at + len > STACK_TOP - STACK_PAGES * PAGE {
         return Err(ENOMEM);
     }
@@ -3742,6 +3802,62 @@ fn mmap(st: &mut State, i: usize, a: [u64; 6]) -> Result<u64, u64> {
     }
     const PROT_WRITE_EXEC: u64 = 6;
     st.set_jit(i, at, at + len, a[2] & PROT_WRITE_EXEC == PROT_WRITE_EXEC);
+    Ok(at)
+}
+
+/// An anonymous mapping of `len` bytes too big for process `i`'s window,
+/// in a far segment it does not use: its pages that can be made
+/// ([`FAR_PAGES`]) reserved. Where, if a segment is free and it fits.
+fn far_map(st: &mut State, i: usize, len: u64) -> Option<u64> {
+    let m = st.mem(i);
+    if len > FAR_STRIDE {
+        return None;
+    }
+    let Some(j) = st.procs[m].far.iter().position(|&e| e == 0) else {
+        if TRY.is_some() {
+            say!("linux: pid {} far: no segment free for {len:#x} bytes", st.procs[i].pid);
+        }
+        return None;
+    };
+    let at = far_base(j);
+    st.procs[m].far[j] = at + len;
+    if TRY.is_some() {
+        say!("linux: pid {} far {j}: reserved {len:#x} bytes at {at:#x}", st.procs[i].pid);
+    }
+    for va in (at..at + len.min(FAR_PAGES as u64 * PAGE)).step_by(PAGE as usize) {
+        st.unmap_private(m, va);
+        st.set_reserved(m, va, true);
+    }
+    Some(at)
+}
+
+/// `mmap` with MAP_FIXED at `at` past the window: in a far segment, which
+/// it takes if free or grows (a sandbox maps its heap over what it set
+/// aside); pages there zeroed or reserved, as in the window.
+fn far_fixed(st: &mut State, i: usize, at: u64, len: u64, prot: u64) -> Result<u64, u64> {
+    let m = st.mem(i);
+    let j = (at - FAR_BASE) / FAR_STRIDE;
+    if at % PAGE != 0 || j >= FAR_SEGMENTS as u64 || at + len > far_base(j as usize) + FAR_STRIDE {
+        return Err(ENOMEM);
+    }
+    let far = &mut st.procs[m].far[j as usize];
+    *far = (*far).max(at + len);
+    if TRY.is_some() {
+        say!("linux: pid {} far {j}: mapped {len:#x} bytes at {at:#x}, prot {prot:#x}", st.procs[i].pid);
+    }
+    for va in (at..at + len).step_by(PAGE as usize) {
+        if page_index(va).is_none() {
+            break;
+        }
+        if st.is_present(m, va) && !st.is_code(m, va) {
+            st.copy_out(m, va, &[0; PAGE as usize]);
+        } else {
+            st.unmap_private(m, va);
+            st.set_reserved(m, va, true);
+        }
+    }
+    const PROT_WRITE_EXEC: u64 = 6;
+    st.set_jit(m, at, at + len, prot & PROT_WRITE_EXEC == PROT_WRITE_EXEC);
     Ok(at)
 }
 
@@ -3773,6 +3889,26 @@ fn munmap(st: &mut State, i: usize, addr: u64, len: u64) -> Result<u64, u64> {
         st.set_reserved(i, va, false);
         st.unmap_private(i, va);
     }
+    // A far segment's reservation: its pages in the span dropped; the
+    // reservation gone if all of it is, cut short if its end is (a
+    // sandbox trims what it set aside to what it keeps).
+    for j in 0..FAR_SEGMENTS {
+        let (base, far) = (far_base(j), st.procs[i].far[j]);
+        let (lo, hi) = (addr.max(base), end.min(far));
+        if lo >= hi {
+            continue;
+        }
+        for va in (lo..hi.min(base + FAR_PAGES as u64 * PAGE)).step_by(PAGE as usize) {
+            st.set_reserved(i, va, false);
+            st.unmap_private(i, va);
+        }
+        if hi == far {
+            st.procs[i].far[j] = if lo == base { 0 } else { lo };
+        }
+        if TRY.is_some() {
+            say!("linux: pid {} far {j}: unmapped [{lo:#x}, {hi:#x}), now ends {:#x}", st.procs[i].pid, st.procs[i].far[j]);
+        }
+    }
     Ok(0)
 }
 
@@ -3796,6 +3932,143 @@ fn map_run(st: &mut State, i: usize, addr: u64, len: u64, fixed: bool, ptr: u64,
     p.shared[p.nshared] = Shared { start: at, end: at + len, ptr, slot, flags, file: 0, fpage: 0 };
     p.nshared += 1;
     Ok(at)
+}
+
+/// `/proc/self/maps` opened: process `i`'s mappings as Linux lists them
+/// (start-end, permissions, then no offset, device, inode or name), in
+/// a new memory file read from its start. Its own pages and its
+/// anonymous mappings' (`rw-p`, code `r-xp`), its shared runs
+/// (`r-xp`, `rw-p` or `r--p`), libraries' spans between them (`r--p`),
+/// and its far reservations past what can be made (`---p`); what QEMU's
+/// user mode reads to find room for its guest. Protections are not kept
+/// ([`mprotect`]), so a mapping shows what it can be used for.
+fn open_maps(st: &mut State, i: usize, flags: u32) -> Result<u64, u64> {
+    const MAX: usize = 1024;
+    // SAFETY: this server's one thread; used only here, not held across
+    // a call.
+    let spans = unsafe { &mut *core::ptr::addr_of_mut!(MAPS) };
+    let mut n = 0;
+    let mut push = |s: u64, e: u64, rank: u8, perm: u8| {
+        if s < e && n < MAX {
+            spans[n] = (s, e, rank, perm);
+            n += 1;
+        }
+    };
+    let m = st.mem(i);
+    let p = &st.procs[m];
+    // Its pages: runs of consecutive ones of one kind.
+    let mut cur: Option<(u64, u64, u8)> = None;
+    let mut w = 0;
+    while w < PAGES / 64 {
+        let (on, code) = (p.present[w] | p.reserved[w], p.present[w] & p.code[w]);
+        if on == 0 {
+            if let Some((s, e, perm)) = cur.take() {
+                push(s, e, 3, perm);
+            }
+            w += 1;
+            continue;
+        }
+        for b in 0..64 {
+            let k = w * 64 + b;
+            let va = index_va(k);
+            let here = (on >> b & 1 != 0).then_some(if code >> b & 1 != 0 { 2 } else { 1 });
+            match (cur, here) {
+                (Some((s, e, perm)), Some(q)) if e == va && perm == q => cur = Some((s, va + PAGE, perm)),
+                (c, h) => {
+                    if let Some((s, e, perm)) = c {
+                        push(s, e, 3, perm);
+                    }
+                    cur = h.map(|q| (va, va + PAGE, q));
+                }
+            }
+        }
+        w += 1;
+    }
+    if let Some((s, e, perm)) = cur {
+        push(s, e, 3, perm);
+    }
+    for r in &p.shared[..p.nshared] {
+        let perm = if r.flags & MAP_EXEC != 0 { 2 } else if r.flags & MAP_WRITE != 0 { 1 } else { 3 };
+        push(r.start, r.end, 2, perm);
+    }
+    for &(s, e, _) in &p.libs[..p.nlibs] {
+        push(s, e, 1, 3);
+    }
+    for (j, &end) in p.far.iter().enumerate() {
+        push(far_base(j) + FAR_PAGES as u64 * PAGE, end, 3, 0);
+    }
+    // Painted: each piece between two edges takes the kind of the
+    // highest-ranked span over it.
+    // SAFETY: as above.
+    let edges = unsafe { &mut *core::ptr::addr_of_mut!(MAP_EDGES) };
+    let mut ne = 0;
+    for &(s, e, _, _) in &spans[..n] {
+        edges[ne] = s;
+        edges[ne + 1] = e;
+        ne += 2;
+    }
+    edges[..ne].sort_unstable();
+    let fd = memfd_create(st, i, if flags & O_CLOEXEC != 0 { 1 } else { 0 })?;
+    let f = st.file(i, fd).ok_or(EBADF)?;
+    let k = st.files[f].pipe as usize;
+    let mut out: Option<(u64, u64, u8)> = None;
+    let line = |st: &mut State, (s, e, perm): (u64, u64, u8)| -> Result<(), u64> {
+        let mut t = Text { buf: [0; 96], len: 0 };
+        let rwx = ["---p", "rw-p", "r-xp", "r--p"][perm as usize];
+        let _ = core::fmt::Write::write_fmt(&mut t, format_args!("{s:08x}-{e:08x} {rwx} 00000000 00:00 0\n"));
+        let at = st.shm[k].size;
+        st.shm_resize(k, at + t.len as u64)?;
+        // SAFETY: the file's pages, mapped here for this server's life;
+        // [at, at + len) lies within its new size.
+        unsafe { core::slice::from_raw_parts_mut((SHM_VA + st.shm[k].first as u64 * PAGE + at) as *mut u8, t.len) }
+            .copy_from_slice(&t.buf[..t.len]);
+        Ok(())
+    };
+    for x in 0..ne.saturating_sub(1) {
+        let (a, b) = (edges[x], edges[x + 1]);
+        if a == b {
+            continue;
+        }
+        let top = spans[..n].iter().filter(|&&(s, e, _, _)| s <= a && b <= e).max_by_key(|&&(_, _, r, _)| r);
+        let Some(&(_, _, _, perm)) = top else {
+            if let Some(o) = out.take() {
+                line(st, o)?;
+            }
+            continue;
+        };
+        out = match out {
+            Some((s, e, q)) if e == a && q == perm => Some((s, b, q)),
+            o => {
+                if let Some(o) = o {
+                    line(st, o)?;
+                }
+                Some((a, b, perm))
+            }
+        };
+    }
+    if let Some(o) = out {
+        line(st, o)?;
+    }
+    Ok(fd)
+}
+
+/// [`open_maps`]'s spans (start, end, rank, permissions) and their edges.
+static mut MAPS: [(u64, u64, u8, u8); 1024] = [(0, 0, 0, 0); 1024];
+static mut MAP_EDGES: [u64; 2048] = [0; 2048];
+
+/// A line of text made with `write!`.
+struct Text {
+    buf: [u8; 96],
+    len: usize,
+}
+
+impl core::fmt::Write for Text {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let n = s.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
 }
 
 /// `memfd_create(name, flags)`: an empty memory file (`MFD_CLOEXEC`
@@ -4079,12 +4352,12 @@ fn fork_on(st: &mut State, t: usize, sp: u64, borrow: bool) -> Result<u64, u64> 
     } else if st.make_space(c, ct).is_err() {
         return fail(st, ENOMEM);
     }
-    for k in 0..CHILD_PAGES {
+    for k in 0..PAGES {
         if borrow || st.procs[m].present[k / 64] & (1 << (k % 64)) == 0 {
             continue;
         }
-        let va = CHILD + k as u64 * PAGE;
-        let from = va - CHILD + MIRROR + m as u64 * SPAN;
+        let va = index_va(k);
+        let from = mirror_va(m, k);
         if st.is_code(m, va) {
             // SAFETY: a whole page mapped in the mirror.
             let bytes = unsafe { core::slice::from_raw_parts(from as *const u8, PAGE as usize) };
@@ -4096,12 +4369,13 @@ fn fork_on(st: &mut State, t: usize, sp: u64, borrow: bool) -> Result<u64, u64> 
         if st.map_private(c, va).is_err() {
             return fail(st, ENOMEM);
         }
-        let to = va - CHILD + MIRROR + c as u64 * SPAN;
+        let to = mirror_va(c, k);
         // SAFETY: both are whole pages mapped in the mirrors.
         unsafe { core::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, PAGE as usize) };
     }
     if !borrow {
         st.procs[c].reserved = st.procs[m].reserved;
+        st.procs[c].far = st.procs[m].far;
         (st.procs[c].shared, st.procs[c].nshared) = (st.procs[m].shared, st.procs[m].nshared);
         (st.procs[c].libs, st.procs[c].nlibs) = (st.procs[m].libs, st.procs[m].nlibs);
         (st.procs[c].jit, st.procs[c].njit) = (st.procs[m].jit, st.procs[m].njit);
@@ -4688,7 +4962,7 @@ fn run(st: &mut State, argv: &[&str], env: &[&str], interactive: bool) -> Result
         // then it is the access that is refused (say, running code in a
         // page of its own, which is never executable).
         let made = |st: &State| {
-            (CHILD..CHILD_END).contains(&nr) && st.is_present(i, nr & !(PAGE - 1)) && st.tasks[t].last_fault != nr
+            st.is_present(i, nr & !(PAGE - 1)) && st.tasks[t].last_fault != nr
         };
         // Or a shared run's page, mapped on its first touch (a second
         // fault there is the access refused).
@@ -6497,16 +6771,18 @@ const RUNS: &[(&[&str], u32)] = &[
 /// Then, on AArch64, an x86-64 program run through a binary translator:
 /// QEMU's (user mode, `qemu-x86_64`, Alpine's, itself an AArch64
 /// program), translating Alpine's x86-64 BusyBox, both unmodified and
-/// fetched onto the disk as the packages above are. Its code buffer is
-/// written and run ([`Proc::jit`]); its guest's space starts at 16 MiB
-/// (`-B`: with no /proc/self/maps, QEMU cannot look for a place itself).
+/// fetched onto the disk as the packages above are; then the dynamically
+/// linked BusyBox, with x86-64 musl as its dynamic linker and C library
+/// under /opt/x86 (`-L`, where QEMU looks for the guest's files). Its
+/// code buffer is written and run ([`Proc::jit`]); QEMU finds room for
+/// its guest's space itself, from /proc/self/maps ([`open_maps`]).
 /// Then removed, as the packages above are.
 #[cfg(target_arch = "aarch64")]
 const TRANSLATED_RUNS: &[(&[&str], u32)] = &[(
     &[
         "sh",
         "-c",
-        "mkdir -p /opt/x86 && cd /opt/x86 && wget -q -O - http://10.0.3.2:47081/apk/qemu-x86_64-8.0.5-r0.apk | tar -xzf - usr/bin && wget -q -O - http://10.0.3.2:47081/apk/busybox-static-1.36.1-r7.apk | tar -xzf - bin && ./usr/bin/qemu-x86_64 -B 0x1000000 bin/busybox.static uname -m && ./usr/bin/qemu-x86_64 -B 0x1000000 bin/busybox.static sh -c 'echo x86-64 BusyBox, translated: $((6 * 7))'; s=$?; cd / && rm -r /opt; exit $s",
+        "mkdir -p /opt/x86 && cd /opt/x86 && wget -q -O - http://10.0.3.2:47081/apk/qemu-x86_64-8.0.5-r0.apk | tar -xzf - usr/bin && for p in busybox-static-1.36.1-r7 busybox-1.36.1-r7 musl-1.2.4-r3; do wget -q -O - http://10.0.3.2:47081/apk/x86_64/$p.apk | tar -xzf - bin lib 2>/dev/null; done; ./usr/bin/qemu-x86_64 bin/busybox.static uname -m && ./usr/bin/qemu-x86_64 bin/busybox.static sh -c 'echo x86-64 BusyBox, translated: $((6 * 7))' && ./usr/bin/qemu-x86_64 -L /opt/x86 bin/busybox sh -c 'echo x86-64 BusyBox, dynamically linked, translated: $((6 * 7))'; s=$?; cd / && rm -r /opt; exit $s",
     ],
     0,
 )];

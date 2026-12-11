@@ -93,7 +93,7 @@ component net
 component linux
   image linux
   priority 10
-  # Its CSpace (2^22 slots in two levels: the files, glibc's from 8192, the
+  # Its CSpace (2^23 slots in two levels: the files, glibc's from 8192, the
   # toolchain's from 8832, binutils' from 9472, gcc's from 11072, links'
   # from 21552, the state's and files' pages from 23552, then the shared
   # pages, the exec buffer and the framebuffer's, the Wayland libraries'
@@ -103,7 +103,7 @@ component linux
   # memory, 128 MiB for them; its processes' memory is cut from the rest
   # of RAM).
   memory 27
-  cspace 22 10 16
+  cspace 23 10 16
   cnode 65534
   # 4 MiB of page tables: its own mappings and the mirror of every
   # process's pages (up to 768 MiB of them).

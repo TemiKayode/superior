@@ -1596,12 +1596,16 @@ const DISK_PACKAGES_AARCH64: &[DiskPackage] = &[
     ("v3.18/community", "xvidcore-1.3.7-r1", "141e5fe87630d11187cd85d354fad806549a660697f6fcc7aebe863b9bc785e0"),
 ];
 
-/// And on AArch64, a binary translator and an x86-64 program for it:
+/// And on AArch64, a binary translator and x86-64 programs for it:
 /// QEMU's user-mode x86-64 emulator, built for AArch64 (static), and
-/// BusyBox built for x86-64 (static), each with its ISA.
-const TRANSLATOR_PACKAGES: [(&str, &str, &str, &str); 2] = [
+/// BusyBox built for x86-64, static and dynamically linked (with musl,
+/// its C library and dynamic linker), each with its ISA. Another ISA's
+/// package is served under its ISA's name (`/apk/x86_64/...`).
+const TRANSLATOR_PACKAGES: [(&str, &str, &str, &str); 4] = [
     ("v3.18/community", "qemu-x86_64-8.0.5-r0", "aarch64", "e4177ca76d406b4100a0bfaab0c83bf8660a2b6e94223f27f77e597b9245b683"),
     ("v3.18/main", "busybox-static-1.36.1-r7", "x86_64", "37cfc28a48aef82f7bec59c99fba2eda68298e6d0be2a7b6ce0132cc4cc8244e"),
+    ("v3.18/main", "busybox-1.36.1-r7", "x86_64", "d2cdd10ad7dce8e8ed48e100679b182646344dab8e07c1ea972d9eb6f9d809d7"),
+    ("v3.18/main", "musl-1.2.4-r3", "x86_64", "466e1e985756113655b65f49a4c5fb0013fd4da682fbef3dac91ec44ae986f0a"),
 ];
 
 /// The disk packages for `arch`, each as (its request path, its bytes).
@@ -1615,10 +1619,11 @@ fn disk_packages(arch: Arch) -> Result<Vec<(String, Vec<u8>)>, String> {
         .iter()
         .map(|&(repo, package, sha256)| (repo, package, isa, sha256))
         .chain(translator.iter().copied())
-        .map(|(repo, package, isa, sha256)| {
-            let apk = alpine_apk(repo, package, sha256, isa)?;
+        .map(|(repo, package, from, sha256)| {
+            let apk = alpine_apk(repo, package, sha256, from)?;
             let bytes = std::fs::read(&apk).map_err(|e| format!("reading {}: {e}", apk.display()))?;
-            Ok((format!("/apk/{package}.apk"), bytes))
+            let dir = if from == isa { String::new() } else { format!("{from}/") };
+            Ok((format!("/apk/{dir}{package}.apk"), bytes))
         })
         .collect()
 }
@@ -2281,9 +2286,14 @@ fn linux_test(img: &Image) -> Result<(), String> {
         None => return Err("Linux personality test: missing the page cache's counts".into()),
     }
     // On AArch64, x86-64 BusyBox run through QEMU's binary translator: it
-    // says its machine is x86-64, and its shell does arithmetic (the run's
-    // status counts towards the pass below).
-    let translated = ["linux: > x86_64", "linux: > x86-64 BusyBox, translated: 42"];
+    // says its machine is x86-64, and its shell does arithmetic, static
+    // and then dynamically linked (the run's status counts towards the
+    // pass below).
+    let translated = [
+        "linux: > x86_64",
+        "linux: > x86-64 BusyBox, translated: 42",
+        "linux: > x86-64 BusyBox, dynamically linked, translated: 42",
+    ];
     if img.arch == Arch::Aarch64 {
         if let Err(step) = find_in_order(&out, &translated) {
             return Err(format!("Linux personality test: missing (in order) {step:?}"));
