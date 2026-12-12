@@ -206,6 +206,9 @@ pub fn print_line(args: core::fmt::Arguments) {
         len: 0,
     };
     let _ = core::fmt::Write::write_fmt(&mut l, args);
+    // A line too long for the buffer is cut, but keeps its end, so the
+    // next line starts on a line of its own.
+    l.len = l.len.min(l.buf.len() - 1);
     let _ = core::fmt::Write::write_str(&mut l, "\n");
     syscall(
         Syscall::DebugPutStr,

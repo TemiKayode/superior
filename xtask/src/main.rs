@@ -131,6 +131,10 @@ struct Image {
     /// A virtio network device on QEMU's user-mode network (the network
     /// test).
     net: bool,
+    /// A try run's network and monitor ([`linux_try`]): the package
+    /// server alone, on another port, and no monitor, so it may run
+    /// beside a full test.
+    try_http: bool,
     /// The network device is this one instead, for a Linux driver (the
     /// Linux Driver Environment tests).
     linux_nic: Option<&'static str>,
@@ -336,6 +340,7 @@ fn main() -> ExitCode {
             image_with(false, arch, "memory").and_then(|img| memory_test(&img))
         }
         Some("linux-test") => image_with(false, arch, "linux").and_then(|img| linux_test(&img)),
+        Some("linux-try") => linux_try(arch),
         Some("reboot-test") => {
             image_with(false, arch, "reboot").and_then(|img| reboot_test(&img))
         }
@@ -1394,11 +1399,72 @@ const DISK_PACKAGES_X86_64: &[DiskPackage] = &[
     ("v3.18/main", "dbus-glib-0.112-r5", "005d863f00003c066f851fc3d5f9843238dd29ccee8bd3a9ac401052110fcdb1"),
     ("v3.18/main", "libstdc++-12.2.1_git20220924-r10", "9f358c77cf1445db06c0cc45c541438bbba01922bb2ec0a521302ec8807cf017"),
     ("v3.18/main", "icu-libs-73.2-r2", "0be49b985f9e0be728b17e004202885cfc97b425aca6484596f8d19cd1693e52"),
+    ("v3.18/main", "icu-data-en-73.2-r2", "7ceac97eddc68d84cfac43e2996455d0bbfd228cb91415db0114e8b97aec288e"),
     ("v3.18/main", "nspr-4.35-r2", "2a8d87a851f1cf18e8df33922ebde9d601bee1f9b26344128ba4db123b4726fb"),
     ("v3.18/main", "sqlite-libs-3.41.2-r4", "422cd97efec8a4d3a14e2f68f29faf362a5c22178a91f691f45011c14fd35c0b"),
     ("v3.18/community", "nss-3.94-r0", "00c1bc488e4c7f269ce8f2bbccece9cf6c9f9300d30762ba50d00d1d57feefe6"),
     ("v3.18/community", "libvpx-1.13.0-r2", "a7785d65617e5aa0fbe2ef9455c956e120b25bb5c38e6c6f650e67d971e6d61e"),
     ("v3.18/community", "firefox-esr-115.22.0-r0", "7873d5f49f6d6f1dadd19e2bdb515b1a0b6dbe0ebcc4ff0bf612af0557b9b619"),
+    // Chromium and the libraries it adds (linux-test's Chromium run).
+    ("v3.18/main", "aom-libs-3.6.1-r0", "a6f19cb6c727ee39b676426895f93d1a11e1faba8f7e8d4d2f9c396c5263de7e"),
+    ("v3.18/community", "chromium-119.0.6045.159-r0", "48bc206f32487fe9bf7eb099c024053d330f01192d4a49a62fa11a317f5b36c3"),
+    ("v3.18/main", "cjson-1.7.17-r0", "72a715d41a27f214d7adfb4c0ccc030246f659190bdaa0b1849e5413dc6f853d"),
+    ("v3.18/main", "eudev-libs-3.2.11-r8", "45a8d7e44f40821ed77a5a0094767d90e082640d011f858236b337df25320994"),
+    ("v3.18/community", "ffmpeg-libavcodec-6.0.1-r0", "be3a1758d8e26b4dbcb1853d39538499070e94fe6f361762a278c551fdd4de80"),
+    ("v3.18/community", "ffmpeg-libavformat-6.0.1-r0", "5d5d4b9736bb2f34be66af005a9d6c9fa07532a27259693a4d210c8cd14029a3"),
+    ("v3.18/community", "ffmpeg-libavutil-6.0.1-r0", "d4f6cd1118c232d6a7e6a84bf7038b37bd4d34a620b64fac94d25748269962af"),
+    ("v3.18/community", "ffmpeg-libswresample-6.0.1-r0", "f0aab0aa85a7ab2fd8e9866afb1947bb501fe2801e009e21a746d6cfaa129d16"),
+    ("v3.18/main", "flac-libs-1.4.3-r0", "219b7fcd97d4267ddbb687e1390cb0a493ef8089c409ceeaa3aeeb9b9579fe5d"),
+    ("v3.18/main", "harfbuzz-subset-7.3.0-r0", "6425337c8b9e998050ca1f5b9b50ff58cd41f61a688cd3e41187b161f7e7facd"),
+    ("v3.18/community", "jsoncpp-1.9.5-r0", "5eeec58d6e6f89791c806f70224a1ae0f6f3e158c2b5c560a45cf5cad2eae3d8"),
+    ("v3.18/main", "lame-libs-3.100-r5", "17436a81c82341219b35a0b505f851c05fdc35b3a4603501b66cba731a184e20"),
+    ("v3.18/main", "lcms2-2.15-r2", "99da745d6ec2eba934e86030d9ca5c88dd807dcd09b301593dcbbe037363461f"),
+    ("v3.18/community", "libasyncns-0.8-r1", "d49afa3ab8dca8a22d7680d22fafe532898deb3f9e814c510eae9ca0511f8ba9"),
+    ("v3.18/main", "libatomic-12.2.1_git20220924-r10", "01c70a001051e16a0d6eb6c5a8e53ad420f29f320d8824af509caa381b370dc4"),
+    ("v3.18/community", "libbluray-1.3.4-r0", "cf195956f496a4319d5bc35220635b1dc7a5625263a0c3a01414a521ff522b91"),
+    ("v3.18/main", "libdav1d-1.2.1-r0", "7e593e1d7ab1bf3f25c08ac5daaa5adca22728d45da70e1dffc32f89e5f3ec3f"),
+    ("v3.18/main", "libdrm-2.4.115-r4", "df635ad2a18786b3ef341fd88c9cca53c36d905a13e9f1bc84d910bb62d007e2"),
+    ("v3.18/main", "libgcrypt-1.10.2-r1", "d53a022aa5db23e83791cc7bbf667d11c10a27e788d42b6ab1718daffd7df58c"),
+    ("v3.18/main", "libgomp-12.2.1_git20220924-r10", "4d73b1a5130ce80c7bc2a9a0a785c4d982a772d79631c1eb4e1be2e8e5222dbb"),
+    ("v3.18/main", "libgpg-error-1.47-r1", "77cd2b085775dcffff3f589b35ea37623829ca85b4dd8e90eb7d0ce99ea3ff97"),
+    ("v3.18/community", "libhwy-1.0.4-r1", "ae4605e1dd60a966d360e6a2c4a4d383f5d40f3fba6cbd3d7216dfdd07fe06e9"),
+    ("v3.18/community", "libjxl-0.8.2-r0", "96f7de9d4984789fef68b81767efc02d8ab43c495b27da151cb7d44c261fefec"),
+    ("v3.18/main", "libltdl-2.4.7-r2", "df10295d85e475c8cfe04481100b9f9764aebecbd637e67a8a50ea27757a4689"),
+    ("v3.18/main", "libogg-1.3.5-r4", "0c3cf92d3629fe43a9cd464f0c23b84ae48204ff03eb216936485fb46c6c03de"),
+    ("v3.18/community", "libopenmpt-0.7.2-r0", "94c98d15e4a5e2544c8a5e6a7f3aa58a9bc00e7dffef0b3f779d3cb3b7947ddd"),
+    ("v3.18/main", "libpciaccess-0.17-r2", "90542c6b25ac00116ef8ccc3d3125a54387f39b7d3f587f333c6343083823d0c"),
+    ("v3.18/community", "libpulse-16.1-r10", "8f6525ed114a76a19e874205dd35f063aa46b58900908a5302f3d3cdbb91f742"),
+    ("v3.18/community", "librist-0.2.7-r0", "508035e316883ffbc74a79e6941ec12ae31bd6add6d734c86d40b73c3fd5a4a8"),
+    ("v3.18/main", "libsndfile-1.2.2-r1", "75c17a24818aa06acf88f8eafdaad21d5650e26bdd6bbf5bd59b138025f16d3b"),
+    ("v3.18/main", "libsodium-1.0.18-r3", "ec31ce50d00a03e35152db9c1b5b888e41b431fa83d0bfc6012556b7eb08b27b"),
+    ("v3.18/community", "libsrt-1.5.2-r0", "6e0d125efb1557b9c20948e83485499cb583a3cf092ee27bc543702f22233be5"),
+    ("v3.18/community", "libssh-0.10.5-r0", "d518180c5855e099ea259e4795a746945aa8cb2f0f796a9a87a1031e60135fad"),
+    ("v3.18/main", "libtheora-1.1.1-r17", "6f2e90ce6704f7ff5fd47dc960c9a07a48ee41f31ec8460469380799bae05924"),
+    ("v3.18/main", "libva-2.18.0-r1", "1ac1b5ec2d15fbe78bfe0b9d7122f0618710b55740f750f532ccaf2d60f893ca"),
+    ("v3.18/main", "libvdpau-1.5-r1", "786116f8cf4d1889731b16e112c33296bd408cd4a976f8329528b1a6e6134dbf"),
+    ("v3.18/main", "libvorbis-1.3.7-r1", "881451ef07ed1d35076cb869afa3be31ecf6668979fd34c88b1f02e08597cf6a"),
+    ("v3.18/community", "libwoff2common-1.0.2-r2", "6242506d862387327a7ff0d8b52b431ab23eea08facfb5964a0662733c0b1937"),
+    ("v3.18/community", "libwoff2enc-1.0.2-r2", "528b4e65903d710413ea78a5de2b3a0401b9606c03261f0058d96826efa404b5"),
+    ("v3.18/main", "libxslt-1.1.38-r1", "b7ee249aa92bcaca0d52b95ac789740412c7335f58f55214fec065ba2ab4b748"),
+    ("v3.18/main", "libzmq-4.3.4-r4", "8ebe29275863321eb260e03cd4d3942ca4b59723dfd0746095138cc35b123d6f"),
+    ("v3.18/main", "mbedtls-2.28.10-r0", "0637a5e560ab6619be981fb8e99f8a7ebcbc75e737cf2a7142b2582ad3fcb1d8"),
+    ("v3.18/main", "mesa-gbm-23.0.4-r0", "eb0da69d85c401c771e1d7265de0c37bc30d1c413eeae53fa34a9c738eeb8d78"),
+    ("v3.18/community", "minizip-1.2.13-r1", "7fbcfb1c6f9e983e812516460a020495ed8208ba9876e92025fd9f6ff2cc1e02"),
+    ("v3.18/main", "mpg123-libs-1.31.3-r1", "f337af9d87be5e874209c4c5dee064f4a1984b31fed698081924b8126854e920"),
+    ("v3.18/main", "numactl-2.0.16-r4", "9cc0d04951aae250c7dace09aafe34744d9e591703a061307edd9f3738abaa5e"),
+    ("v3.18/community", "onevpl-libs-2023.2.1-r0", "68b4adada628387d1d1115c27263d0d249efaad3b7e8d416e0318130843c138a"),
+    ("v3.18/main", "opus-1.4-r0", "c3d916401e237a5f1cb341ffc42578239c96fe3925806ced971d9a269e8a715a"),
+    ("v3.18/main", "orc-0.4.39-r0", "2f79ea04045648363641530f61727132bf8c35abf9dd2a4ddc26bb5defc691bf"),
+    ("v3.18/community", "pipewire-libs-0.3.70-r1", "55cb7ca0d9b38c12797fa2da02169a63f639647b2bb43e4bf3d5ad45a55a9f5a"),
+    ("v3.18/main", "snappy-1.1.10-r1", "7fda8af4ef44ef33872c92390eb60bc24579de51bdd2bca5f0fae67c931c4b0a"),
+    ("v3.18/community", "soxr-0.1.3-r5", "b760b40bf714b8348c4ce1585c8d27873591a196e576a790a9443fec7fe7fdfd"),
+    ("v3.18/main", "speexdsp-1.2.1-r1", "b73cfdfff4c651b59a4535007f5e87f93033ac31272295dd9be8801a0d507cdf"),
+    ("v3.18/community", "svt-av1-libs-1.6.0-r0", "685bfc3b53671477325ecf95cb1fe475425460c7c8faa02bd552ebfbec1389fa"),
+    ("v3.18/main", "tdb-libs-1.4.8-r1", "a54c80983e829b256104c8dbed3f9ca3e0684b43910fe8ab91ce84d61e9e6785"),
+    ("v3.18/main", "wayland-libs-server-1.22.0-r2", "10968ed4a02aae79ebfdb138298d2b9d25afc1e5ee7bdf2be9a2aac765d14bf6"),
+    ("v3.18/community", "x264-libs-0.164_git20220602-r1", "5c3d465d21dc69d67b1aaaa4ffaa0c249bd0647ace70d933b1b57bf998bbd078"),
+    ("v3.18/community", "x265-libs-3.5-r4", "142d97d7bcd6b0c62a68249465bb635fd428dbec4bd5cf12f4a234b48a449950"),
+    ("v3.18/community", "xvidcore-1.3.7-r1", "8845a24354352b00149e9237099bc79ca18ffd979cd5cd3b3bb0c1a4553641c9"),
 ];
 const DISK_PACKAGES_AARCH64: &[DiskPackage] = &[
     ("v3.18/main", "libintl-0.21.1-r7", "8e4fae02dccbdb52ccf588ec0e32b1f36817c7e176eb80fc6e0ab7bd98027a36"),
@@ -1464,19 +1530,82 @@ const DISK_PACKAGES_AARCH64: &[DiskPackage] = &[
     ("v3.18/main", "dbus-glib-0.112-r5", "9442d892228444757ec60ef87bdd59b01544c54e7666b8a9075274d3c48f2b4a"),
     ("v3.18/main", "libstdc++-12.2.1_git20220924-r10", "5d233534267802336584f8b203a83197d7ce4b1314497c65b22aae9a7935143b"),
     ("v3.18/main", "icu-libs-73.2-r2", "0f62af826b9655a08144440dcb172ef5329ea6a2675a65ecf857b4ff4a792c53"),
+    ("v3.18/main", "icu-data-en-73.2-r2", "e40ee9340a00515eb4ee7097f654a1e9988dec63eb91099a5c37d9df57edb04d"),
     ("v3.18/main", "nspr-4.35-r2", "02a81e563fa3997f42efaaade3f806a3a7fdb6deb1028548895923aa0df0cbd8"),
     ("v3.18/main", "sqlite-libs-3.41.2-r4", "67e9557f0fc75166b22c3cc4c55072e14e94b0858b4026747ad9a14b0c04ea35"),
     ("v3.18/community", "nss-3.94-r0", "ad844a4e0e191c7b1d683008acdc56d08ab9c83d0592cb3f2794de6c498022e6"),
     ("v3.18/community", "libvpx-1.13.0-r2", "b2bc1102204a1012352b89e6253360746f40ef9794448432bef862dd93e0bce0"),
     ("v3.18/community", "firefox-esr-115.22.0-r0", "4e1c707614a1d18f3c8cf1ada877830f01799bfab97a0f46d8a01dcfabeb048b"),
+    // Chromium and the libraries it adds (linux-test's Chromium run).
+    ("v3.18/main", "aom-libs-3.6.1-r0", "55cebbdec58b65cbe9c8d48549091ec36582e484fb161dcefa3fefaf0154d3fd"),
+    ("v3.18/community", "chromium-119.0.6045.159-r0", "e6902ea741efaa62b55ffea2f2ecd89d0ecc5b87083f081069aff69ebab41b7f"),
+    ("v3.18/main", "cjson-1.7.17-r0", "bc5a06f8ec2d8a498f9f9c356bb9f879169d7590a988607a0228c7478a3c4f1a"),
+    ("v3.18/main", "eudev-libs-3.2.11-r8", "125d5db52dbfa9ab5b1f716da10c08c3b8f52eae8d7daf597c6e67091d76bb47"),
+    ("v3.18/community", "ffmpeg-libavcodec-6.0.1-r0", "14e5cc01b3cd31308af332f75973964bd5c9b77ee858d84caacc56eee216629f"),
+    ("v3.18/community", "ffmpeg-libavformat-6.0.1-r0", "86392008a2ef318e9f12974ab848a03ad6b8ed4b1c3eef70517712bc17c0ddf7"),
+    ("v3.18/community", "ffmpeg-libavutil-6.0.1-r0", "bcc8bd8c603f3c6460bb47dbbff3753aa6824dc5e6685e660040162a0e17a379"),
+    ("v3.18/community", "ffmpeg-libswresample-6.0.1-r0", "e6ade9fcf440bab9da9174e916884eac1f19d745fd4a1627bc50de0ecb55123c"),
+    ("v3.18/main", "flac-libs-1.4.3-r0", "4f579f0078f72808f2a9fedb876eef32276b8b01b31e28daaa8b33f7fd9ab23b"),
+    ("v3.18/main", "harfbuzz-subset-7.3.0-r0", "2a5459365634453744ef0670b0f0101a592d80f4c7afc63e6714ff352b9ee006"),
+    ("v3.18/community", "jsoncpp-1.9.5-r0", "c49d04c930341b065f588b382c5de726fca4fee22d871ed47c24a84e8d891dbf"),
+    ("v3.18/main", "lame-libs-3.100-r5", "87d3ffa52e2038b0aac6070ee6c48507002019b835ecc32bf163b6df7b6b762d"),
+    ("v3.18/main", "lcms2-2.15-r2", "b9417c9abae8c2616bc4e8b66f4122d9ed960fe0f702f82918680d8a916ecd44"),
+    ("v3.18/community", "libasyncns-0.8-r1", "274c908d56e249736e96ef67da46f01154e76657ba00bd2419da9145261f3889"),
+    ("v3.18/main", "libatomic-12.2.1_git20220924-r10", "9b2107c2e5dc4615a95d95e8ae148f9e31eac27dbb272795c7d7159b1aa76baf"),
+    ("v3.18/community", "libbluray-1.3.4-r0", "75fb7fe72b9e4ea272695910f895a451b59726d2c50c309d8a47d915fdb5f1f1"),
+    ("v3.18/main", "libdav1d-1.2.1-r0", "0399a4e267b91742494c53f59b6b217559c4f116f12700a7bada3760c6521df3"),
+    ("v3.18/main", "libdrm-2.4.115-r4", "4503221e0313a280eecbfbc7fde0cc2924013abab5d480aac9053edda15ab5a8"),
+    ("v3.18/main", "libgcrypt-1.10.2-r1", "1a88f0bc9db1081be4a91135263229e238d7ab98be89f0832625bc4bcb4b4df5"),
+    ("v3.18/main", "libgomp-12.2.1_git20220924-r10", "a2cd518b0de042862cd684c4fbe71c5cfbd805911f2b2928a63a0b968801059f"),
+    ("v3.18/main", "libgpg-error-1.47-r1", "d3d146f16fa645f66928daa2378776ec782a61d23dc6496f46138130173dfd07"),
+    ("v3.18/community", "libhwy-1.0.4-r1", "81c920c5b2a856681604f5f0c93ea9f1154675ae62b54d5bedc0427d92e6e0f6"),
+    ("v3.18/community", "libjxl-0.8.2-r0", "987ab27112682d43d132aa08d375b644f79f91d255f6b00e51787f221a0ffb0e"),
+    ("v3.18/main", "libltdl-2.4.7-r2", "7b0050bc3bb34e8e3c1877de30234d9ed1cbc60df656aec70d225624285bead1"),
+    ("v3.18/main", "libogg-1.3.5-r4", "ea61b25fb5b3c7c9af1e38b388d67d628628e11f561340db727b9a0b315348b1"),
+    ("v3.18/community", "libopenmpt-0.7.2-r0", "8d45fadfbb145326c47fbf0c616b53e458257ca39920ceaca6859fb4581a5260"),
+    ("v3.18/community", "libpulse-16.1-r10", "238f75e57253082000c19a090f36d38ed4545771e70376f89bc2d9573bbbcc8d"),
+    ("v3.18/community", "librist-0.2.7-r0", "0d035c07ceb566f98c06afd33564f7d89fa6bdce9d7f75e3ada64d65dd2fc3c1"),
+    ("v3.18/main", "libsndfile-1.2.2-r1", "9f130b9fb5113bf15e4bd4aea61e35d2a0d35f20773e4e3432837ad0d6514465"),
+    ("v3.18/main", "libsodium-1.0.18-r3", "19a7d388d782cbcfc6585dc848bb7e0cefdee3481cffe9a4ae95be76d07bb25b"),
+    ("v3.18/community", "libsrt-1.5.2-r0", "9d20f5423bfa8375918485c3ec76cbfd1014ff918dedc12c1e3d4cf036d4ca90"),
+    ("v3.18/community", "libssh-0.10.5-r0", "82d3aa79a54feeb18859f2d432efb991581f5dee718c24274962d1e0bb720357"),
+    ("v3.18/main", "libtheora-1.1.1-r17", "e565067d4ec6ed64db09f492ccd0e5b3225adc2829fec3ff75775fe04f726fde"),
+    ("v3.18/main", "libva-2.18.0-r1", "da6d0df072fa364abfbeba94226a3757d16f4608f7d8bb087a79743450bfb9a8"),
+    ("v3.18/main", "libvdpau-1.5-r1", "2336891564a7fe05d46ed0c55bea938a73aa72b6c41f7b5c01ae12f50d70a4c1"),
+    ("v3.18/main", "libvorbis-1.3.7-r1", "496340c939efb3b7e8dc649aee8631f6c3fb331ce22928788d9f333ebb3aaa6a"),
+    ("v3.18/community", "libwoff2common-1.0.2-r2", "75538eff1b60f227433441ff45ec639758adb9bdd29691acebfa0cbbd15b491e"),
+    ("v3.18/community", "libwoff2enc-1.0.2-r2", "af37861163cdc7c7a4566a5c0e03d6a579ef62fcdfaa30f2c068975e52d47a00"),
+    ("v3.18/main", "libxslt-1.1.38-r1", "f53c7713c85a4a52c10f51bdedf9e2326e0274a105606bcab547f93fdf8f29d8"),
+    ("v3.18/main", "libzmq-4.3.4-r4", "008607c67b53d3ec6e63ee573a6bf7d703bbc65252af13971a4b6072bf2467f7"),
+    ("v3.18/main", "mbedtls-2.28.10-r0", "3f71071738fb8329d2e8c75f2698c9f937b5b688674a41c913a6ace3e7e9f5f5"),
+    ("v3.18/main", "mesa-gbm-23.0.4-r0", "fb13293f718f8e7416b5e4daef2f3eebad2266316bb3c1a099fd049f7e6a9106"),
+    ("v3.18/community", "minizip-1.2.13-r1", "40a1b16483c84ec437a23db3b9589e072f07a5eac2494246416d323516e18f10"),
+    ("v3.18/main", "mpg123-libs-1.31.3-r1", "b387aa0ee1c1c2dcad748246c9dcc6ee3970e02f73081a767fa31dcd7d7a39f5"),
+    ("v3.18/main", "numactl-2.0.16-r4", "4d3982557e9575f5439611b2acd4ba8f72dcfe79810454cdd81d657d4c718d9b"),
+    ("v3.18/main", "opus-1.4-r0", "ee93fa7d1ae9e88c17f9c8d7b1a3c66369740b0a202bb150e8c061f08ac0012b"),
+    ("v3.18/main", "orc-0.4.39-r0", "1d0a2bfb1646637134f5794586f211072b0acffc483e4a5a39a9831a4b8f5b13"),
+    ("v3.18/community", "pipewire-libs-0.3.70-r1", "bfb09979601769ab7f2dd01893d94fe77f64e6229a65b1026eda7433d0d42e70"),
+    ("v3.18/main", "snappy-1.1.10-r1", "21eeb4aab4c6392a51114dfcc942cb98833add4462158abcc12dc4d95885786a"),
+    ("v3.18/community", "soxr-0.1.3-r5", "f38af4f476ab91c7229bd7379263bf19315f1f8f4948ffd19ae83ad36300bf3f"),
+    ("v3.18/main", "speexdsp-1.2.1-r1", "61944be91709924ad17e07815bc1fb4c76911b802d28410c51fa7596611c66c2"),
+    ("v3.18/community", "svt-av1-libs-1.6.0-r0", "eb8054336da81cb42fa6d915e1658454652f976a6d8be2c8e67a06116415d300"),
+    ("v3.18/main", "tdb-libs-1.4.8-r1", "e731ae946453a355f2e15004a95c5f92666337847889c2ff46e5d30956750adb"),
+    ("v3.18/main", "wayland-libs-server-1.22.0-r2", "315d1e722d17e0032ddb6598acbda8b254db9c5c45fac21b8ad0cdeba2dd1f96"),
+    ("v3.18/community", "x264-libs-0.164_git20220602-r1", "0d2f1bbb1a696dc9736c6304e8e66d9f40c38942a7bce5a9155ca0d769e542d3"),
+    ("v3.18/community", "x265-libs-3.5-r4", "b892dff4bf40e236af1d511a0842dd128d95fe1897826bf6e42a00e9fbb8a6bc"),
+    ("v3.18/community", "xvidcore-1.3.7-r1", "141e5fe87630d11187cd85d354fad806549a660697f6fcc7aebe863b9bc785e0"),
 ];
 
-/// And on AArch64, a binary translator and an x86-64 program for it:
+/// And on AArch64, a binary translator and x86-64 programs for it:
 /// QEMU's user-mode x86-64 emulator, built for AArch64 (static), and
-/// BusyBox built for x86-64 (static), each with its ISA.
-const TRANSLATOR_PACKAGES: [(&str, &str, &str, &str); 2] = [
+/// BusyBox built for x86-64, static and dynamically linked (with musl,
+/// its C library and dynamic linker), each with its ISA. Another ISA's
+/// package is served under its ISA's name (`/apk/x86_64/...`).
+const TRANSLATOR_PACKAGES: [(&str, &str, &str, &str); 4] = [
     ("v3.18/community", "qemu-x86_64-8.0.5-r0", "aarch64", "e4177ca76d406b4100a0bfaab0c83bf8660a2b6e94223f27f77e597b9245b683"),
     ("v3.18/main", "busybox-static-1.36.1-r7", "x86_64", "37cfc28a48aef82f7bec59c99fba2eda68298e6d0be2a7b6ce0132cc4cc8244e"),
+    ("v3.18/main", "busybox-1.36.1-r7", "x86_64", "d2cdd10ad7dce8e8ed48e100679b182646344dab8e07c1ea972d9eb6f9d809d7"),
+    ("v3.18/main", "musl-1.2.4-r3", "x86_64", "466e1e985756113655b65f49a4c5fb0013fd4da682fbef3dac91ec44ae986f0a"),
 ];
 
 /// The disk packages for `arch`, each as (its request path, its bytes).
@@ -1490,10 +1619,11 @@ fn disk_packages(arch: Arch) -> Result<Vec<(String, Vec<u8>)>, String> {
         .iter()
         .map(|&(repo, package, sha256)| (repo, package, isa, sha256))
         .chain(translator.iter().copied())
-        .map(|(repo, package, isa, sha256)| {
-            let apk = alpine_apk(repo, package, sha256, isa)?;
+        .map(|(repo, package, from, sha256)| {
+            let apk = alpine_apk(repo, package, sha256, from)?;
             let bytes = std::fs::read(&apk).map_err(|e| format!("reading {}: {e}", apk.display()))?;
-            Ok((format!("/apk/{package}.apk"), bytes))
+            let dir = if from == isa { String::new() } else { format!("{from}/") };
+            Ok((format!("/apk/{dir}{package}.apk"), bytes))
         })
         .collect()
 }
@@ -1795,10 +1925,53 @@ fn drive_linux(img: &Image, script: &[(&str, &str, bool)], shots: Vec<Shot>) -> 
 /// and `/home`, on the filesystem server; then the shell on the terminal,
 /// typed into ([`LINUX_SESSION`]). Then `boot/linux-verify.manifest` on
 /// the same disk reads back what the first boot left under `/home`.
+/// A quick look at some of the Linux test's runs, for working on one:
+/// `SUPERIOR_LINUX_TRY=glib-2,firefox-esr cargo xtask linux-try <arch>`
+/// builds the personality to make only the runs with one of those pieces
+/// of text in an argument (commas part them), with
+/// the package server up, and shows the output. Nothing is checked.
+fn linux_try(arch: Arch) -> Result<(), String> {
+    if env::var("SUPERIOR_LINUX_TRY").is_err() {
+        return Err("linux-try: set SUPERIOR_LINUX_TRY to text in the runs to make, as glib-2,firefox-esr".into());
+    }
+    let mut img = image_with(false, arch, "linux")?;
+    img.try_http = true;
+    let disk = linux_disk(arch);
+    std::fs::File::create(&disk)
+        .and_then(|f| f.set_len(1 << 30))
+        .map_err(|e| format!("writing {}: {e}", disk.display()))?;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let port = linux_try_http_port(arch);
+    let http = std::net::TcpListener::bind(("127.0.0.1", port))
+        .and_then(|h| h.set_nonblocking(true).map(|()| h))
+        .map_err(|e| format!("binding the try run's HTTP port {port}: {e}"))?;
+    let servers = [linux_http(stop.clone(), vec![http], disk_packages(arch)?)];
+    let mut child = qemu_command(&img)
+        .args(["-display", "none"])
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("could not start QEMU: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(7200);
+    let code = loop {
+        if let Ok(Some(s)) = child.try_wait() {
+            break s.code();
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    servers.into_iter().for_each(|s| _ = s.join());
+    println!("== linux-try: QEMU exited with {code:?}");
+    Ok(())
+}
+
 fn linux_test(img: &Image) -> Result<(), String> {
     use std::sync::atomic::{AtomicBool, Ordering};
     println!("== Linux personality test on {}", img.path.display());
-    let disk = linux_disk();
+    let disk = linux_disk(img.arch);
     // 1 GiB, the most the filesystem takes (Firefox alone unpacks to some
     // 210 MB): made empty, its length set rather than written.
     std::fs::File::create(&disk)
@@ -2113,9 +2286,14 @@ fn linux_test(img: &Image) -> Result<(), String> {
         None => return Err("Linux personality test: missing the page cache's counts".into()),
     }
     // On AArch64, x86-64 BusyBox run through QEMU's binary translator: it
-    // says its machine is x86-64, and its shell does arithmetic (the run's
-    // status counts towards the pass below).
-    let translated = ["linux: > x86_64", "linux: > x86-64 BusyBox, translated: 42"];
+    // says its machine is x86-64, and its shell does arithmetic, static
+    // and then dynamically linked (the run's status counts towards the
+    // pass below).
+    let translated = [
+        "linux: > x86_64",
+        "linux: > x86-64 BusyBox, translated: 42",
+        "linux: > x86-64 BusyBox, dynamically linked, translated: 42",
+    ];
     if img.arch == Arch::Aarch64 {
         if let Err(step) = find_in_order(&out, &translated) {
             return Err(format!("Linux personality test: missing (in order) {step:?}"));
@@ -2176,6 +2354,15 @@ fn linux_test(img: &Image) -> Result<(), String> {
 /// The port the Linux personality test's guest fetches a page over HTTP
 /// from (on the gateway, which QEMU passes to the host's loopback).
 const LINUX_HTTP_PORT: u16 = 47081;
+/// Where a try run's package server listens ([`linux_try`]): its
+/// personality asks for 10.0.3.2:47181 (x86-64) or 47182 (AArch64) where
+/// the runs say 10.0.3.2:47081, so a try run of each may run at once.
+fn linux_try_http_port(arch: Arch) -> u16 {
+    match arch {
+        Arch::X86_64 => 47181,
+        Arch::Aarch64 => 47182,
+    }
+}
 /// The port the Linux test's browser fetches the same page from over
 /// HTTPS (TLS 1.3, with a certificate the test's own CA signed).
 const LINUX_HTTPS_PORT: u16 = 47443;
@@ -2338,39 +2525,16 @@ fn check_fb(path: &Path, what: &str, pixel: impl Fn(usize, usize) -> [u8; 3]) ->
     }
 }
 
-/// The host's side of the Linux personality's sockets, until `stop`: a
-/// page over HTTP, the TCP and UDP echoes, and a client that connects in
-/// (through QEMU's forwarding to the guest's port 8080) until it is
-/// answered; what it was answered with.
-fn linux_net_servers(
-    stop: Arc<std::sync::atomic::AtomicBool>,
+/// The Linux test's HTTP server, on `https`: a greeting, a page, and the
+/// packages the guest installs.
+fn linux_http(
+    s: Arc<std::sync::atomic::AtomicBool>,
+    https: Vec<std::net::TcpListener>,
     packages: Vec<(String, Vec<u8>)>,
-) -> Result<(Vec<std::thread::JoinHandle<()>>, Arc<Mutex<String>>), String> {
+) -> std::thread::JoinHandle<()> {
     use std::io::Read;
-    use std::net::{TcpListener, TcpStream, UdpSocket};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    let mut threads = vec![tcp_echo_server(stop.clone(), Arc::new(AtomicU64::new(0)))?];
-    // IPv4 and IPv6 (QEMU passes the guest's to fd00:3::2 to ::1).
-    let mut https = Vec::new();
-    for host in ["127.0.0.1", "::1"] {
-        let udp = UdpSocket::bind((host, ECHO_PORT)).map_err(|e| format!("binding the echo port {ECHO_PORT} on {host}: {e}"))?;
-        udp.set_read_timeout(Some(Duration::from_millis(200))).map_err(|e| e.to_string())?;
-        let s = stop.clone();
-        threads.push(std::thread::spawn(move || {
-            let mut buf = [0u8; 2048];
-            while !s.load(Ordering::Relaxed) {
-                if let Ok((n, from)) = udp.recv_from(&mut buf) {
-                    let _ = udp.send_to(&buf[..n], from);
-                }
-            }
-        }));
-        let http = TcpListener::bind((host, LINUX_HTTP_PORT))
-            .map_err(|e| format!("binding the HTTP port {LINUX_HTTP_PORT} on {host}: {e}"))?;
-        http.set_nonblocking(true).map_err(|e| e.to_string())?;
-        https.push(http);
-    }
-    let s = stop.clone();
-    threads.push(std::thread::spawn(move || {
+    use std::sync::atomic::Ordering;
+    std::thread::spawn(move || {
         while !s.load(Ordering::Relaxed) {
             let Some((mut c, _)) = https.iter().find_map(|h| h.accept().ok()) else {
                 std::thread::sleep(Duration::from_millis(20));
@@ -2407,7 +2571,41 @@ fn linux_net_servers(
             );
             let _ = c.write_all(body);
         }
-    }));
+    })
+}
+
+/// The host's side of the Linux personality's sockets, until `stop`: a
+/// page over HTTP, the TCP and UDP echoes, and a client that connects in
+/// (through QEMU's forwarding to the guest's port 8080) until it is
+/// answered; what it was answered with.
+fn linux_net_servers(
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    packages: Vec<(String, Vec<u8>)>,
+) -> Result<(Vec<std::thread::JoinHandle<()>>, Arc<Mutex<String>>), String> {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let mut threads = vec![tcp_echo_server(stop.clone(), Arc::new(AtomicU64::new(0)))?];
+    // IPv4 and IPv6 (QEMU passes the guest's to fd00:3::2 to ::1).
+    let mut https = Vec::new();
+    for host in ["127.0.0.1", "::1"] {
+        let udp = UdpSocket::bind((host, ECHO_PORT)).map_err(|e| format!("binding the echo port {ECHO_PORT} on {host}: {e}"))?;
+        udp.set_read_timeout(Some(Duration::from_millis(200))).map_err(|e| e.to_string())?;
+        let s = stop.clone();
+        threads.push(std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !s.load(Ordering::Relaxed) {
+                if let Ok((n, from)) = udp.recv_from(&mut buf) {
+                    let _ = udp.send_to(&buf[..n], from);
+                }
+            }
+        }));
+        let http = TcpListener::bind((host, LINUX_HTTP_PORT))
+            .map_err(|e| format!("binding the HTTP port {LINUX_HTTP_PORT} on {host}: {e}"))?;
+        http.set_nonblocking(true).map_err(|e| e.to_string())?;
+        https.push(http);
+    }
+    threads.push(linux_http(stop.clone(), https, packages));
     // The page over HTTPS: links must check the certificate against the CA
     // in the guest's /usr/share/ca/superior-test.pem, for the address it asked.
     let tls = TcpListener::bind(("127.0.0.1", LINUX_HTTPS_PORT))
@@ -3010,7 +3208,7 @@ fn image_sealed(
     } else if fs {
         Some(fs_disk())
     } else if manifest.starts_with("linux") {
-        Some(linux_disk())
+        Some(linux_disk(arch))
     } else if manifest == "ab" {
         Some(ab_disk(arch))
     } else if manifest == "update" {
@@ -3028,6 +3226,7 @@ fn image_sealed(
         writable: fs || matches!(manifest, "ab" | "update" | "packages" | "linux" | "linux-verify"),
         driver,
         net: matches!(manifest, "net" | "tcp" | "update" | "suspend" | "linux" | "linux-verify") || linux_nic(manifest).is_some(),
+        try_http: false,
         linux_nic: linux_nic(manifest).map(|l| l.1),
         radio: manifest == "wifi",
         avx: manifest.starts_with("linux"),
@@ -3144,6 +3343,7 @@ fn sel4_image() -> Result<Image, String> {
         writable: false,
         driver: "virtio-blk",
         net: false,
+        try_http: false,
         linux_nic: None,
         radio: false,
         avx: false,
@@ -3706,7 +3906,14 @@ fn qemu_command(img: &Image) -> Command {
             // guest makes fd00:3::5054:ff:fe12:3456 from its MAC). The TCP
             // test's host connects in through 47004 (QEMU forwards IPv4
             // only).
-            "user,id=n0,net=10.0.3.0/24,dhcpstart=10.0.3.30,ipv6-net=fd00:3::/64,hostfwd=tcp:127.0.0.1:47004-:8080",
+            // A try run (`linux-try`) shares the machine with a full
+            // test: nothing forwarded in (its personality asks for the
+            // packages on another port, see linux_try_http_port).
+            if img.try_http {
+                "user,id=n0,net=10.0.3.0/24,dhcpstart=10.0.3.30,ipv6-net=fd00:3::/64"
+            } else {
+                "user,id=n0,net=10.0.3.0/24,dhcpstart=10.0.3.30,ipv6-net=fd00:3::/64,hostfwd=tcp:127.0.0.1:47004-:8080"
+            },
             "-device",
             // The cards Linux's drivers are for have no MSI: their
             // interrupt is a legacy line. On x86-64 the RTL-8139 sits in
@@ -3787,7 +3994,7 @@ fn qemu_command(img: &Image) -> Command {
             ))
             .args(["-device", "ES1370,audiodev=snd0"]);
     }
-    if img.keyboard || img.hotplug || img.display || img.monitor {
+    if (img.keyboard || img.hotplug || img.display || img.monitor) && !img.try_http {
         // QEMU's monitor, to type, plug cards, take screenshots and wake
         // the machine through.
         q.arg("-qmp").arg(format!("tcp:127.0.0.1:{QMP_PORT},server=on,wait=off"));
@@ -4199,8 +4406,8 @@ fn fs_disk() -> PathBuf {
 
 /// The Linux personality test's disk, under its `/home`: made empty
 /// before the first boot, read back by the second.
-fn linux_disk() -> PathBuf {
-    root().join("target").join("linux-test-disk.img")
+fn linux_disk(arch: Arch) -> PathBuf {
+    root().join("target").join(format!("linux-test-disk-{}.img", arch.name()))
 }
 
 /// The filesystem server, in two boots of one fresh disk:

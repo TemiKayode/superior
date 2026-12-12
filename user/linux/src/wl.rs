@@ -227,7 +227,7 @@ pub fn start(st: &mut State) {
     // The keymap: a memory file, kept open.
     if let Some(m) = st.shm.iter().position(|s| !s.used) {
         if let Some(f) = st.new_file(FileKind::Shm, 0, m as u8, O_RDWR) {
-            st.shm[m] = Shm { used: true, open: true, first: 0, pages: 0, size: 0 };
+            st.shm[m] = Shm { used: true, opens: 1, first: 0, pages: 0, size: 0 };
             if st.shm_resize(m, KEYMAP.len() as u64 + 1).is_ok() {
                 // SAFETY: the file's pages, just given it, mapped here.
                 let to = (SHM_VA + st.shm[m].first as u64 * PAGE) as *mut u8;

@@ -43,8 +43,10 @@ const PATH_MAX: usize = 1024;
 /// after the ones of its own here (the root's).
 const SERVER_POS: u64 = 1 << 20;
 pub const PIPE_BUF: usize = 4096;
-pub const MAX_PIPES: usize = 8;
-pub const MAX_FILES: usize = 64;
+pub const MAX_PIPES: usize = 48;
+/// Open files, in all processes: at most 254, as a descriptor holds its
+/// open file's number plus one in a byte.
+pub const MAX_FILES: usize = 254;
 const PAGE: usize = 4096;
 pub const ROOT: u16 = 1;
 
@@ -163,6 +165,8 @@ impl Fs {
             let _ = self.create(dev, b"tty", Kind::Tty);
             let _ = self.create(dev, b"console", Kind::Tty);
             let _ = self.create(dev, b"fb0", Kind::Fb);
+            // POSIX shared memory (`shm_open`): files in memory, as /tmp's.
+            let _ = self.create(dev, b"shm", Kind::Dir);
             if let Ok(input) = self.create(dev, b"input", Kind::Dir) {
                 for (k, name) in [b"event0", b"event1"].iter().enumerate() {
                     if let Ok(ino) = self.create(input, *name, Kind::Input) {

@@ -349,7 +349,7 @@ pub struct Transfer {
 pub const MAX_TRANSFERS: usize = 2;
 
 /// Callers one server thread may set aside at once.
-pub const SAVED_CALLERS: usize = 16;
+pub const SAVED_CALLERS: usize = 64;
 
 const IDLE_TCB: Tcb = Tcb {
     state: State::Inactive,
