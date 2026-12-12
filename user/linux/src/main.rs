@@ -1159,6 +1159,9 @@ impl Cache {
 struct State {
     fs: Fs,
     files: [Open; MAX_FILES],
+    /// Each open file's edges: bumped when something new comes to it that
+    /// an edge-triggered watch reports ([`edged`]).
+    edges: [u32; MAX_FILES],
     pipes: [Pipe; MAX_PIPES],
     epolls: [Epoll; MAX_EPOLLS],
     procs: [Proc; MAX_PROCS],
@@ -3419,6 +3422,7 @@ fn read(st: &mut State, i: usize, fd: u64, buf: u64, len: u64) -> Out {
         FileKind::EventFd => {
             let v = if o.pipe != 0 { 1 } else { o.off };
             st.files[f].off -= v;
+            st.edges[f] = st.edges[f].wrapping_add(1);
             tmp[..8].copy_from_slice(&v.to_ne_bytes());
             8
         }
@@ -3508,6 +3512,7 @@ fn write(st: &mut State, i: usize, fd: u64, buf: u64, len: u64) -> Out {
                 }
             } else {
                 st.files[f].off = have + v;
+                st.edges[f] = st.edges[f].wrapping_add(1);
                 8
             }
         }
@@ -5113,6 +5118,16 @@ struct Watched {
     file: u8,
     events: u32,
     data: u64,
+    /// The file's edges when last reported ([`State::edges`]).
+    edge: u32,
+}
+
+const EPOLLET: u32 = 1 << 31;
+
+/// Whether open file `f`'s edges are counted, so `EPOLLET` on it is kept:
+/// an eventfd's (each write is one). On the rest it is taken as level.
+fn edged(st: &State, f: usize) -> bool {
+    st.files[f].kind == FileKind::EventFd
 }
 
 /// `epoll_create1` (and `epoll_create`, whose size is only checked):
@@ -5161,12 +5176,17 @@ fn epoll_ctl(st: &mut State, i: usize, epfd: u64, op: u64, fd: u64, ev: u64) -> 
         (ADD, Some(_)) => Err(EEXIST),
         (ADD, None) if ep.n == MAX_WATCHED => Err(ENOSPC),
         (ADD, None) => {
-            ep.watched[ep.n] = Watched { fd: fd as u32, file: f as u8, events, data };
+            // Ready now is reported once, as Linux does.
+            let edge = st.edges[f].wrapping_sub(1);
+            let ep = &mut st.epolls[k];
+            ep.watched[ep.n] = Watched { fd: fd as u32, file: f as u8, events, data, edge };
             ep.n += 1;
             Ok(0)
         }
         (MOD, Some(w)) => {
-            (ep.watched[w].events, ep.watched[w].data) = (events, data);
+            let edge = st.edges[f].wrapping_sub(1);
+            let ep = &mut st.epolls[k];
+            (ep.watched[w].events, ep.watched[w].data, ep.watched[w].edge) = (events, data, edge);
             Ok(0)
         }
         (DEL, Some(w)) => {
@@ -5181,9 +5201,12 @@ fn epoll_ctl(st: &mut State, i: usize, epfd: u64, op: u64, fd: u64, ev: u64) -> 
 
 /// `epoll_wait`: up to `max` of what instance `epfd` watches that is
 /// ready, written to `events`; or, if none is, a wait until one is or the
-/// tick `until`. Level-triggered (`EPOLLET` is taken as level: a program
-/// that reads until `EAGAIN`, as one using it must, sees no difference);
-/// `EPOLLONESHOT` turns a descriptor off once reported.
+/// tick `until`. Level-triggered, but for `EPOLLET` on a file whose edges
+/// are counted ([`edged`]): that is reported only when something came
+/// since, as a program that never drains an eventfd waits for. Elsewhere
+/// `EPOLLET` is taken as level (a program that reads until `EAGAIN`, as
+/// one using it must, sees no difference). `EPOLLONESHOT` turns a
+/// descriptor off once reported.
 fn epoll_wait(st: &mut State, i: usize, epfd: u64, events: u64, max: u64, until: u64) -> Out {
     if max == 0 || max > MAX_WATCHED as u64 * 4 {
         return Out::Ret(err(EINVAL));
@@ -5211,9 +5234,12 @@ fn epoll_wait(st: &mut State, i: usize, epfd: u64, events: u64, max: u64, until:
         }
         let x = st.epolls[k].watched[w];
         let ready = readiness(st, x.file as usize) as u32 & (x.events | POLLERR as u32 | POLLHUP as u32);
-        if ready == 0 {
+        let edge = st.edges[x.file as usize];
+        // Edge-triggered: only what came since it was last reported.
+        if ready == 0 || x.events & EPOLLET != 0 && edged(st, x.file as usize) && x.edge == edge {
             continue;
         }
+        st.epolls[k].watched[w].edge = edge;
         let mut e = [0u8; 16];
         e[..4].copy_from_slice(&ready.to_le_bytes());
         e[EPOLL_DATA..EPOLL_DATA + 8].copy_from_slice(&x.data.to_le_bytes());
@@ -6539,6 +6565,16 @@ const RUNS: &[(&[&str], u32)] = &[
             "sh",
             "-c",
             r#"cd /tmp/cc && printf 'int printf(const char *, ...); int pipe(int *); int fork(void); int usleep(unsigned); void _exit(int); long write(int, const void *, unsigned long); int epoll_create1(int); int epoll_ctl(int, int, int, void *); int epoll_wait(int, void *, int, int);\n#ifdef __x86_64__\n#define OFF 4\n#else\n#define OFF 8\n#endif\nint main(void) { int p[2]; unsigned char ev[16] = {1}, out[64]; pipe(p); int e = epoll_create1(0); ev[OFF] = 7; epoll_ctl(e, 1, p[0], ev); int n0 = epoll_wait(e, out, 4, 0); if (fork() == 0) { usleep(200000); write(p[1], "x", 1); _exit(0); } int n1 = epoll_wait(e, out, 4, 5000); printf("epoll: %%d ready, then %%d, data %%d\\n", n0, n1, out[OFF]); return 0; }\n' > ep.c && tcc -o ep ep.c && ./ep"#,
+        ],
+        0,
+    ),
+    // Edge-triggered epoll on an eventfd that is never read: a write is
+    // reported once, then nothing until the next write.
+    (
+        &[
+            "sh",
+            "-c",
+            r#"cd /tmp/cc && printf 'int printf(const char *, ...); int eventfd(unsigned, int); long write(int, const void *, unsigned long); int epoll_create1(int); int epoll_ctl(int, int, int, void *); int epoll_wait(int, void *, int, int);\nint main(void) { unsigned long one = 1; unsigned char ev[16] = {1, 0, 0, 0x80}, out[64]; int f = eventfd(0, 0), e = epoll_create1(0); epoll_ctl(e, 1, f, ev); int n0 = epoll_wait(e, out, 4, 0); write(f, &one, 8); int n1 = epoll_wait(e, out, 4, 0); int n2 = epoll_wait(e, out, 4, 0); write(f, &one, 8); int n3 = epoll_wait(e, out, 4, 0); printf("epoll edge: %%d %%d %%d %%d\\n", n0, n1, n2, n3); return 0; }\n' > et.c && tcc -o et et.c && ./et"#,
         ],
         0,
     ),
