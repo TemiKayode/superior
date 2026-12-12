@@ -1695,8 +1695,9 @@ impl State {
         let slot = page_slot(i, k);
         self.leaf(i, slot)?;
         let p = &mut self.procs[i];
-        // A file's page mapped there: its slot is wanted.
-        if bit(&p.mapped, k) {
+        // A file's page mapped there: its slot is wanted. Only the window's
+        // pages can be one (`mapped` covers no far page).
+        if k < CHILD_PAGES && bit(&p.mapped, k) {
             let _ = syscall(Syscall::CapDelete, slot, [0; 4]);
             p.mapped[k / 64] &= !(1 << (k % 64));
         }
