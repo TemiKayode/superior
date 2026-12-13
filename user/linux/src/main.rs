@@ -246,9 +246,9 @@ const EXE_MAX: usize = 160;
 /// The size of a process's address space object, which holds its page
 /// tables: 2 MiB, from a spare block (a process's own is 1 MiB).
 const SPACE_BITS: u64 = 21;
-/// Threads, in all processes (Firefox's parent alone has some 20 before
-/// it starts a child).
-const MAX_TASKS: usize = 64;
+/// Threads, in all processes (Firefox's parent alone has some 40 once
+/// its window is up, and each content process some 20 more).
+const MAX_TASKS: usize = 256;
 const FS_BLOCK: u64 = BLOCKS + MAX_PROCS as u64;
 const OP_SHUTDOWN: u64 = 2;
 const ALL: u64 = 0x1f;
@@ -507,6 +507,13 @@ const CLONE_VFORK: u64 = 0x4000;
 const WNOHANG: u64 = 1;
 const WUNTRACED: u64 = 2;
 const WCONTINUED: u64 = 8;
+/// `waitid`'s own options: ended children (it waits for none unless
+/// asked), and leaving the child to be waited for again.
+const WEXITED: u64 = 4;
+const WNOWAIT: u64 = 0x0100_0000;
+/// Not Linux's: marks a [`Blocked::Wait`] as `waitid`'s (its `status`
+/// then where the `siginfo_t` goes).
+const WAITID: u64 = 1 << 40;
 const ETIMEDOUT: u64 = 110;
 const CLONE_THREAD: u64 = 0x1_0000;
 const CLONE_SETTLS: u64 = 0x8_0000;
@@ -550,6 +557,7 @@ enum Sys {
     Execve,
     Exit,
     Wait4,
+    Waitid,
     Uname,
     Ftruncate,
     /// `fsync`, `fdatasync`: nothing to do, as every write to the disk is
@@ -727,6 +735,7 @@ fn decode(nr: u64, a: [u64; 6]) -> (Sys, [u64; 6]) {
         60 => Sys::ExitThread,
         231 => Sys::Exit,
         61 => Sys::Wait4,
+        247 => Sys::Waitid,
         63 => Sys::Uname,
         72 => Sys::Fcntl,
         77 => Sys::Ftruncate,
@@ -880,6 +889,7 @@ fn decode(nr: u64, a: [u64; 6]) -> (Sys, [u64; 6]) {
         221 => Sys::Execve,
         222 => Sys::Mmap,
         260 => Sys::Wait4,
+        95 => Sys::Waitid,
         261 => Sys::Prlimit,
         278 => Sys::Getrandom,
         291 | 293 | 167 => Sys::Quiet,
@@ -2930,6 +2940,7 @@ fn answer(st: &mut State, t: usize, call: Sys, a: [u64; 6]) -> Out {
             Err(e) => Ret(err(e)),
         },
         Sys::Wait4 => wait4(st, i, a[0] as i32 as i64, a[1], a[2]),
+        Sys::Waitid => waitid(st, i, a[0], a[1], a[2], a[3]),
         Sys::Getcwd => r(getcwd(st, i, a[0], a[1])),
         Sys::Chdir => r({
             let mut path = [0u8; 256];
@@ -4534,6 +4545,78 @@ fn wait4(st: &mut State, i: usize, pid: i64, status: u64, options: u64) -> Out {
     Out::Ret(cpid as u64)
 }
 
+/// `waitid(idtype, id, info, options)`: as [`wait4`], for any child
+/// (`P_ALL`) or one (`P_PID`), but an ended one only with `WEXITED`, a
+/// stopped one with `WSTOPPED` (`WUNTRACED`'s bit); what happened written
+/// as a `siginfo_t` (`SIGCHLD`, its code, pid and status), the child left
+/// to be waited for again with `WNOWAIT`. 0, with the pid there 0, if
+/// none has and `WNOHANG` is asked.
+fn waitid(st: &mut State, i: usize, idtype: u64, id: u64, info: u64, options: u64) -> Out {
+    const P_ALL: u64 = 0;
+    const P_PID: u64 = 1;
+    let pid = match idtype {
+        P_ALL => -1,
+        P_PID if id as i32 > 0 => id as i32 as i64,
+        _ => return Out::Ret(err(EINVAL)),
+    };
+    if options & (WEXITED | WUNTRACED | WCONTINUED) == 0 {
+        return Out::Ret(err(EINVAL));
+    }
+    waitid_on(st, i, pid, info, options & !WAITID | WAITID)
+}
+
+/// [`waitid`] once its arguments are checked (and when tried again).
+fn waitid_on(st: &mut State, i: usize, pid: i64, info: u64, options: u64) -> Out {
+    const SIGCHLD: u64 = 17;
+    const CLD_EXITED: u32 = 1;
+    const CLD_KILLED: u32 = 2;
+    const CLD_DUMPED: u32 = 3;
+    const CLD_STOPPED: u32 = 5;
+    const CLD_CONTINUED: u32 = 6;
+    let me = st.procs[i].pid;
+    let mine = |p: &Proc| p.used && p.ppid == me && (pid <= 0 || p.pid as i64 == pid);
+    if !st.procs.iter().any(|p| mine(p)) {
+        return Out::Ret(err(ECHILD));
+    }
+    let told = |p: &Proc| {
+        options & WEXITED != 0 && p.zombie
+            || options & WUNTRACED != 0 && !p.zombie && p.stopped && p.report == Report::Stopped
+            || options & WCONTINUED != 0 && !p.zombie && p.report == Report::Continued
+    };
+    let mut si = [0u8; 128];
+    let Some(c) = st.procs.iter().position(|p| mine(p) && told(p)) else {
+        if options & WNOHANG != 0 {
+            if info != 0 && st.put(i, info, &si).is_err() {
+                return Out::Ret(err(EFAULT));
+            }
+            return Out::Ret(0);
+        }
+        return Out::Block(Blocked::Wait { pid, status: info, options });
+    };
+    let p = &st.procs[c];
+    let (code, status) = match (p.zombie, p.report) {
+        (true, _) if p.status & 0x7f == 0 => (CLD_EXITED, p.status >> 8 & 0xff),
+        (true, _) => (if p.status & 0x80 != 0 { CLD_DUMPED } else { CLD_KILLED }, p.status & 0x7f),
+        (false, Report::Stopped) => (CLD_STOPPED, p.stop_sig as u32),
+        _ => (CLD_CONTINUED, 18),
+    };
+    si[0..4].copy_from_slice(&(SIGCHLD as u32).to_le_bytes());
+    si[8..12].copy_from_slice(&code.to_le_bytes());
+    si[16..20].copy_from_slice(&p.pid.to_le_bytes());
+    si[24..28].copy_from_slice(&status.to_le_bytes());
+    if info != 0 && st.put(i, info, &si).is_err() {
+        return Out::Ret(err(EFAULT));
+    }
+    if options & WNOWAIT == 0 {
+        if st.procs[c].zombie {
+            st.procs[c].used = false;
+        } else {
+            st.procs[c].report = Report::None;
+        }
+    }
+    Out::Ret(0)
+}
+
 /// Answers task `t`'s call with `value`, resuming at `pc` (the call
 /// just received if `place` is `None`, else the one set aside there),
 /// unless a signal it must take comes first: then its process ends, or it
@@ -4640,6 +4723,7 @@ fn wake(st: &mut State) {
                 Blocked::Read { fd, buf, len } => read(st, i, fd, buf, len),
                 Blocked::Write { fd, buf, len } => write(st, i, fd, buf, len),
                 Blocked::Writev { fd, iov, cnt } => writev(st, i, fd, iov, cnt),
+                Blocked::Wait { pid, status, options } if options & WAITID != 0 => waitid_on(st, i, pid, status, options),
                 Blocked::Wait { pid, status, options } => wait4(st, i, pid, status, options),
                 Blocked::Sleep { until } if now >= until => Out::Ret(0),
                 Blocked::Poll { fds, n, until } => poll(st, i, fds, n, until),
@@ -6565,6 +6649,25 @@ const RUNS: &[(&[&str], u32)] = &[
             "sh",
             "-c",
             r#"cd /tmp/cc && printf 'int printf(const char *, ...); int pipe(int *); int fork(void); int usleep(unsigned); void _exit(int); long write(int, const void *, unsigned long); int epoll_create1(int); int epoll_ctl(int, int, int, void *); int epoll_wait(int, void *, int, int);\n#ifdef __x86_64__\n#define OFF 4\n#else\n#define OFF 8\n#endif\nint main(void) { int p[2]; unsigned char ev[16] = {1}, out[64]; pipe(p); int e = epoll_create1(0); ev[OFF] = 7; epoll_ctl(e, 1, p[0], ev); int n0 = epoll_wait(e, out, 4, 0); if (fork() == 0) { usleep(200000); write(p[1], "x", 1); _exit(0); } int n1 = epoll_wait(e, out, 4, 5000); printf("epoll: %%d ready, then %%d, data %%d\\n", n0, n1, out[OFF]); return 0; }\n' > ep.c && tcc -o ep ep.c && ./ep"#,
+        ],
+        0,
+    ),
+    // waitid: an ended child's code, status and pid, left with WNOWAIT
+    // for waitpid to take after.
+    (
+        &[
+            "sh",
+            "-c",
+            r#"cd /tmp/cc && printf 'int printf(const char *, ...); int fork(void); void _exit(int); int waitid(int, unsigned, void *, int); int waitpid(int, int *, int);\nint main(void) { int si[32] = {0}, st = 0; int c = fork(); if (c == 0) _exit(3); int r = waitid(1, c, si, 4 | 0x1000000); int w = waitpid(c, &st, 0); printf("waitid: %%d %%d %%d %%d, then %%d\\n", r, si[2], si[6], si[4] == c && w == c, st >> 8); return 0; }\n' > wi.c && tcc -o wi wi.c && ./wi"#,
+        ],
+        0,
+    ),
+    // More threads than the 64 there once were room for, all at once.
+    (
+        &[
+            "sh",
+            "-c",
+            r#"cd /tmp/cc && printf 'int printf(const char *, ...); int pipe(int *); long read(int, void *, unsigned long); long write(int, const void *, unsigned long); int pthread_create(unsigned long *, void *, void *(*)(void *), void *); int pthread_join(unsigned long, void **);\nint p[2];\nvoid *go(void *a) { char c; read(p[0], &c, 1); return a; }\nint main(void) { unsigned long t[80]; int n = 0, i; pipe(p); for (i = 0; i < 80; i++) n += pthread_create(&t[i], 0, go, 0) == 0; write(p[1], "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 80); for (i = 0; i < n; i++) pthread_join(t[i], 0); printf("threads at once: %%d\\n", n); return 0; }\n' > th.c && tcc -o th th.c && ./th"#,
         ],
         0,
     ),

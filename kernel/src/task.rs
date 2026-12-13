@@ -70,8 +70,10 @@ use superior_objects::ipc::{Ipc, Tid};
 
 /// Table sizes. Self-test builds keep them small: the self-test fills
 /// each table to prove that freeing objects frees their entries.
+/// Each thread of a Linux program is one (Firefox runs some 100 across
+/// its processes).
 #[cfg(not(feature = "selftest"))]
-pub const MAX_THREADS: usize = 128;
+pub const MAX_THREADS: usize = 512;
 #[cfg(feature = "selftest")]
 pub const MAX_THREADS: usize = 9;
 const _: () = assert!(arch::TICK_HZ as u64 == superior_objects::abi::TICK_HZ);

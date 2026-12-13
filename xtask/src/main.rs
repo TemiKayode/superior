@@ -2122,6 +2122,9 @@ fn linux_test(img: &Image) -> Result<(), String> {
         "linux: > vfork shared: 42",
         // epoll: nothing ready, then a blocking wait woken by a write.
         "linux: > epoll: 0 ready, then 1, data 7",
+        // waitid, its child left for waitpid; more threads than 64.
+        "linux: > waitid: 0 1 3 1, then 3",
+        "linux: > threads at once: 80",
         // Edge-triggered on an eventfd: each write reported once.
         "linux: > epoll edge: 0 1 0 1",
         // The framebuffer: its window shown when the program pans it.

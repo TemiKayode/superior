@@ -348,8 +348,10 @@ pub struct Transfer {
 /// may receive from a queued sender.
 pub const MAX_TRANSFERS: usize = 2;
 
-/// Callers one server thread may set aside at once.
-pub const SAVED_CALLERS: usize = 64;
+/// Callers one server thread may set aside at once: the Linux
+/// personality sets aside each of its programs' threads that waits in a
+/// call (Firefox has some 100).
+pub const SAVED_CALLERS: usize = 256;
 
 const IDLE_TCB: Tcb = Tcb {
     state: State::Inactive,
