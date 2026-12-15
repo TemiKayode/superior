@@ -1,0 +1,41 @@
+# The IPC-interface fuzzer's boot for the filesystem server (cargo xtask
+# fuzz-test), on an empty disk: the other fuzzer writes sectors at random.
+# See user/testclient/src/fuzz_fs.rs.
+
+component pcibus
+  image pcibus
+  priority 12
+  cspace 7
+  provides pci 0
+  device pci-config 1
+  device pci-mmio 2
+  device pci-io 88
+  device msi 3
+  device iommu 11
+  untyped 18 12
+
+# No fault injection: a restart would only hide what the fuzzer did.
+component virtio-blk
+  image virtio-blk
+  priority 11
+  uses pci 0
+  provides block 1
+  notification 2
+  untyped 17 3
+
+component fs
+  image fs
+  priority 10
+  uses block 0
+  provides fs 1
+  untyped 20 2
+  cspace 9
+  memory 21
+
+component fuzzer
+  image testclient
+  arg 47
+  priority 8
+  uses fs 0
+  control 1
+  untyped 14 2
