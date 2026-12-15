@@ -100,7 +100,7 @@ const DISK_PAGES: u64 = RAM - ROOTFS;
 
 /// Which guest the bundle's `guest` file (a page at [`GUEST`]) says to
 /// run: Linux with its root filesystem on the virtio disk, or Android's
-/// generic kernel and ramdisk, as far as its first-stage init.
+/// generic kernel and ramdisk, and a system partition on the virtio disk.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Guest {
     Linux,
@@ -128,6 +128,9 @@ impl Guest {
 
 /// What Android's first-stage init logs as it starts.
 const ANDROID_SAYS: &str = "init: init first stage started!";
+/// What the `/system/bin/init` on Android's system partition (xtask writes
+/// it) prints first.
+const SYSTEM_SAYS: &str = "superior-android-system: /system/bin/init ran as pid 1";
 /// What the root filesystem's init prints (xtask writes it), on the
 /// virtio console.
 const INIT_SAYS: &str = "superior-vmm-rootfs: hello from the root filesystem on the virtio disk";
@@ -186,13 +189,12 @@ fn share_file(slot: u64, ipa: u64, room: u64) -> Result<u64, &'static str> {
     Err("a file does not fit where it goes in the guest")
 }
 
-/// Maps the disk's pages here, writable: how many (an Android guest's
-/// disk may be empty).
-fn map_disk(guest: Guest) -> Result<u64, &'static str> {
+/// Maps the disk's pages here, writable: how many.
+fn map_disk() -> Result<u64, &'static str> {
     for i in 0..DISK_PAGES {
         let r = syscall(Syscall::FrameMap, ROOTFS + i, [DISK_WINDOW + i * PAGE, 1, 0, 0]);
         if r.status == Error::InvalidCapability as u64 {
-            return if i == 0 && guest == Guest::Linux { Err("the rootfs file is missing") } else { Ok(i) };
+            return if i == 0 { Err("the rootfs file is missing") } else { Ok(i) };
         }
         ok(r, "could not map the disk's page here")?;
     }
@@ -396,7 +398,7 @@ fn build() -> Result<(u64, u64, Guest), &'static str> {
     // guest is not running yet.
     let size = device_tree(unsafe { &mut *(dtb as *mut [u8; PAGE as usize]) }, initrd, guest.bootargs())
         .ok_or("the device tree does not fit a page")?;
-    let disk_pages = map_disk(guest)?;
+    let disk_pages = map_disk()?;
     print_line(format_args!(
         "vmm: {} guest space with {} MiB of RAM at {GUEST_RAM:#x}: its kernel's Image ({} KiB) at {entry:#x}",
         guest.name(),
@@ -484,6 +486,7 @@ struct Said {
     second_cpu: bool,
     init_said: bool,
     android_init: bool,
+    system_init: bool,
     panicked: bool,
 }
 
@@ -494,6 +497,7 @@ impl Said {
         self.second_cpu |= has(text, "CPU1: Booted secondary processor");
         self.init_said |= has(text, INIT_SAYS);
         self.android_init |= has(text, ANDROID_SAYS);
+        self.system_init |= has(text, SYSTEM_SAYS);
         self.panicked |= has(text, "Kernel panic");
     }
 }
@@ -756,6 +760,9 @@ impl Machine {
         if !self.said.android_init {
             return Err("Android's first-stage init did not start");
         }
+        if !self.said.system_init {
+            return Err("Android's first-stage init did not run the system partition's init");
+        }
         Ok(())
     }
 
@@ -835,7 +842,7 @@ pub extern "C" fn _start(_arg: u64) -> ! {
     let failures = match result {
         Ok(()) if kind == Guest::Android => {
             print_line(format_args!(
-                "[pass] vmm: Android's kernel ran in a guest on {CPUS} vCPUs, and its first-stage init started from the generic ramdisk"
+                "[pass] vmm: Android's kernel ran in a guest on {CPUS} vCPUs, and its first-stage init mounted the system partition and ran its init"
             ));
             0
         }

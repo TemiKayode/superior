@@ -824,6 +824,16 @@ echo \"superior-vmm-rootfs: hello from the root filesystem on the virtio disk\" 
 echo \"superior-vmm-rootfs: $($b grep ' / ' /proc/mounts), $($b nproc) CPUs online\" > /dev/hvc0\n\
 exec $b poweroff -f\n";
 
+/// Alpine's static BusyBox for AArch64 guests.
+fn vmm_busybox() -> Result<Vec<u8>, String> {
+    let (repo, package, sha256) = VMM_BUSYBOX;
+    let apk = alpine_apk(repo, package, sha256, "aarch64")?;
+    let to = root().join("target/linux/alpine/aarch64").join(package);
+    std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
+    run(Command::new("tar").arg("-xzf").arg(&apk).arg("-C").arg(&to).arg("bin/busybox.static"))?;
+    std::fs::read(to.join("bin/busybox.static")).map_err(|e| format!("reading {package}'s busybox: {e}"))
+}
+
 /// The VMM's guest files: `linux-image`, the kernel's arm64 Image
 /// (Alpine ships it gzipped; inflated once, kept beside the package);
 /// `initramfs`, a cpio archive (newc) of `/init`, BusyBox, the console
@@ -861,12 +871,7 @@ fn vmm_guest_files() -> Result<(Vec<(String, Vec<u8>)>, usize), String> {
         modules.push((name, gunzip(&gz).map_err(|e| format!("{member}: {e}"))?));
     }
 
-    let (repo, package, sha256) = VMM_BUSYBOX;
-    let apk = alpine_apk(repo, package, sha256, isa)?;
-    let to = dir.join(package);
-    std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
-    run(Command::new("tar").arg("-xzf").arg(&apk).arg("-C").arg(&to).arg("bin/busybox.static"))?;
-    let busybox = std::fs::read(to.join("bin/busybox.static")).map_err(|e| format!("reading {package}'s busybox: {e}"))?;
+    let busybox = vmm_busybox()?;
 
     // The disk: the root filesystem, then free sectors, a whole number of
     // pages (the VMM's disk is the file's pages).
@@ -914,7 +919,79 @@ fn vmm_guest_files() -> Result<(Vec<(String, Vec<u8>)>, usize), String> {
     ))
 }
 
-/// A file or directory of a romfs image.
+/// An EROFS image (Linux's `fs/erofs`) of `root`, uncompressed: the
+/// superblock at byte 1024, then 4 KiB blocks of compact inodes (32 bytes,
+/// an inode's number its slot), then each file's and directory's data in
+/// whole blocks. A directory is one block: its entries sorted by name, each
+/// 12 bytes, then the names.
+fn erofs(root: Vec<Rom>) -> Vec<u8> {
+    const BLOCK: usize = 4096;
+    struct Node {
+        dir: bool,
+        mode: u16,
+        parent: usize,
+        data: Vec<u8>,
+        children: Vec<(Vec<u8>, usize)>,
+    }
+    fn add(nodes: &mut Vec<Node>, parent: usize, rom: &Rom) -> (Vec<u8>, usize) {
+        let at = nodes.len();
+        let (name, dir, mode, data) = match rom {
+            Rom::Dir(name, _) => (name, true, 0o040755, Vec::new()),
+            Rom::File(name, data, exec) => (name, false, if *exec { 0o100755 } else { 0o100644 }, data.to_vec()),
+        };
+        nodes.push(Node { dir, mode, parent, data, children: Vec::new() });
+        if let Rom::Dir(_, entries) = rom {
+            let children = entries.iter().map(|e| add(nodes, at, e)).collect();
+            nodes[at].children = children;
+        }
+        (name.as_bytes().to_vec(), at)
+    }
+    let mut nodes = Vec::new();
+    add(&mut nodes, 0, &Rom::Dir("", root));
+    // Inodes from block 1; data after them.
+    let mut block = 1 + (nodes.len() * 32).div_ceil(BLOCK);
+    let mut out = vec![0; block * BLOCK];
+    for i in 0..nodes.len() {
+        let mut data = std::mem::take(&mut nodes[i].data);
+        let n = &nodes[i];
+        if n.dir {
+            let mut entries = n.children.clone();
+            entries.push((b".".to_vec(), i));
+            entries.push((b"..".to_vec(), n.parent));
+            entries.sort();
+            let mut at = entries.len() * 12;
+            let mut names = Vec::new();
+            for (name, child) in &entries {
+                data.extend_from_slice(&(*child as u64).to_le_bytes());
+                data.extend_from_slice(&(at as u16).to_le_bytes());
+                data.extend_from_slice(&[if nodes[*child].dir { 2 } else { 1 }, 0]);
+                names.extend_from_slice(name);
+                at += name.len();
+            }
+            data.extend(names);
+            assert!(data.len() <= BLOCK, "an EROFS directory past one block");
+        }
+        let links = if n.dir { 2 + n.children.iter().filter(|c| nodes[c.1].dir).count() } else { 1 };
+        let inode = &mut out[BLOCK + i * 32..BLOCK + (i + 1) * 32];
+        inode[4..6].copy_from_slice(&n.mode.to_le_bytes());
+        inode[6..8].copy_from_slice(&(links as u16).to_le_bytes());
+        inode[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        inode[16..20].copy_from_slice(&(block as u32).to_le_bytes());
+        inode[20..24].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+        data.resize(data.len().next_multiple_of(BLOCK), 0);
+        block += data.len() / BLOCK;
+        out.extend(data);
+    }
+    let sb = &mut out[1024..1152];
+    sb[0..4].copy_from_slice(&0xE0F5_E1E2u32.to_le_bytes());
+    sb[12] = 12; // Block size, as a power of 2.
+    sb[16..24].copy_from_slice(&(nodes.len() as u64).to_le_bytes());
+    sb[36..40].copy_from_slice(&(block as u32).to_le_bytes());
+    sb[40..44].copy_from_slice(&1u32.to_le_bytes()); // Where inodes start.
+    out
+}
+
+/// A file or directory of a romfs or EROFS image.
 enum Rom<'a> {
     /// Its name, contents, and whether it is executable.
     File(&'a str, &'a [u8], bool),
@@ -1073,9 +1150,25 @@ fn zip_members(url: &str, members: &[(&str, &str)], dir: &Path) -> Result<Vec<Ve
     Ok(out)
 }
 
+/// The fstab Android's first-stage init reads for `androidboot.hardware`
+/// `superior`: the virtio disk is the system partition.
+const VMM_ANDROID_FSTAB: &str = "/dev/block/vda /system erofs ro wait,first_stage_mount\n";
+
+/// The system partition's `/system/bin/init`, standing in for Android's
+/// second stage (its images are too big for the guest): it says how it was
+/// started and what is mounted at the root, then restarts the machine.
+const VMM_ANDROID_SYSTEM_INIT: &str = r#"#!/system/bin/busybox sh
+bb=/system/bin/busybox
+say() { $bb echo "superior-android-system: $*" > /dev/kmsg; }
+say "/system/bin/init ran as pid $$ with argument $1"
+say "root: $($bb grep ' / erofs ' /proc/mounts)"
+exec $bb reboot -f
+"#;
+
 /// The VMM's Android guest files: `linux-image`, Android's GKI kernel as
-/// an arm64 Image (inflated); `initramfs`, the generic ramdisk as it is
-/// (LZ4, which the kernel unpacks); and `guest`, saying it is Android.
+/// an arm64 Image (inflated); `initramfs`, a cpio holding the fstab, then
+/// the generic ramdisk as it is (LZ4; the kernel unpacks both); `rootfs`,
+/// the system partition; and `guest`, saying it is Android.
 fn vmm_android_files() -> Result<Vec<(String, Vec<u8>)>, String> {
     let dir = root().join("target/android/arm64-v8a-34_r04");
     let mut members = zip_members(VMM_ANDROID_ZIP, &VMM_ANDROID_MEMBERS, &dir)?.into_iter();
@@ -1084,9 +1177,29 @@ fn vmm_android_files() -> Result<Vec<(String, Vec<u8>)>, String> {
     if image.get(56..60) != Some(b"ARM\x64") {
         return Err("Android's kernel is not an arm64 Image".into());
     }
+    let mut initramfs = Vec::new();
+    cpio_entry(&mut initramfs, 1, "fstab.superior", 0o100644, (0, 0), VMM_ANDROID_FSTAB.as_bytes());
+    cpio_entry(&mut initramfs, 2, "TRAILER!!!", 0, (0, 0), &[]);
+    initramfs.extend_from_slice(&ramdisk);
+    let busybox = vmm_busybox()?;
+    // First-stage init moves its mounts into the new root, so the
+    // read-only partition has a directory for each.
+    let mut root: Vec<Rom> = ["debug_ramdisk", "dev", "linkerconfig", "metadata", "mnt", "proc", "second_stage_resources", "sys"]
+        .map(|d| Rom::Dir(d, vec![]))
+        .into();
+    root.push(Rom::Dir(
+        "system",
+        vec![Rom::Dir(
+            "bin",
+            vec![Rom::File("busybox", &busybox, true), Rom::File("init", VMM_ANDROID_SYSTEM_INIT.as_bytes(), true)],
+        )],
+    ));
+    let mut system = erofs(root);
+    system.resize(system.len().next_multiple_of(4096), 0);
     Ok(vec![
         ("linux-image".to_string(), image),
-        ("initramfs".to_string(), ramdisk),
+        ("initramfs".to_string(), initramfs),
+        ("rootfs".to_string(), system),
         ("guest".to_string(), b"android\n".to_vec()),
     ])
 }
@@ -9496,10 +9609,10 @@ fn vmm_test(arch: Arch) -> Result<(), String> {
     Ok(())
 }
 
-/// The VMM's Android guest: Android 14's GKI kernel on two vCPUs, from
-/// its generic ramdisk to the first-stage init's first line. With no
-/// vendor ramdisk (no fstab, no modules), init then finds nothing to mount
-/// and reboots, which ends the run.
+/// The VMM's Android guest: Android 14's GKI kernel on two vCPUs, through
+/// its generic ramdisk's first-stage init, which mounts the system
+/// partition and runs `/system/bin/init` (a stand-in), which reboots,
+/// ending the run.
 fn vmm_android_test() -> Result<(), String> {
     let mut img = image_with(false, Arch::Aarch64, "vmm-android")?;
     img.el2 = true;
@@ -9522,14 +9635,16 @@ fn vmm_android_test() -> Result<(), String> {
         "] Run /init as init process",
         "] init: init first stage started!",
         // The emulator's modules in the generic ramdisk: virtio-mmio's
-        // transport finds the VMM's devices (an empty disk here).
+        // transport finds the VMM's devices.
         "] init: Loading module /lib/modules/virtio_mmio.ko",
-        "] virtio_blk virtio0: [vda] 0 512-byte logical blocks",
-        // No vendor ramdisk: no fstab, so nothing to mount.
-        "] init: Failed to mount required partitions early ...",
-        "] reboot: Restarting system with command 'bootloader'",
+        "] virtio_blk virtio0: [vda] ",
+        // The fstab's system partition, mounted and made the root.
+        "] init: Switching root to '/system'",
+        "superior-android-system: /system/bin/init ran as pid 1 with argument selinux_setup",
+        "superior-android-system: root: /dev/block/vda / erofs ro",
+        "] reboot: Restarting system",
         "vmm: Android's kernel reset the machine (PSCI) after ",
-        "[pass] vmm: Android's kernel ran in a guest on 2 vCPUs, and its first-stage init started from the generic ramdisk",
+        "[pass] vmm: Android's kernel ran in a guest on 2 vCPUs, and its first-stage init mounted the system partition and ran its init",
     ];
     if let Err(step) = find_in_order(&out, &steps) {
         return Err(format!("VMM test (Android): missing (in order) {step:?}; see {}", log.display()));
