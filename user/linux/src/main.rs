@@ -428,6 +428,9 @@ const FAR_SEGMENTS: usize = 8;
 const FAR_BASE: u64 = 32 << 30;
 const FAR_STRIDE: u64 = 32 << 30;
 const FAR_PAGES: usize = 1 << 15;
+/// A `fork` of a process with at least this many pages of its own (16
+/// MiB) shares them until written; one of a smaller process copies them.
+const COW_PAGES: u32 = 4096;
 /// A process's pages: its window's, then each far segment's.
 const PAGES: usize = CHILD_PAGES + FAR_SEGMENTS * FAR_PAGES;
 const _: () = assert!(FAR_BASE >= CHILD_END && FAR_BASE % (4 << 30) == 0 && FAR_STRIDE % (4 << 30) == 0);
@@ -1024,6 +1027,15 @@ struct Proc {
     /// Which of its own pages hold code (a program from a file of the
     /// tree, copied): executable, never writable, in its space.
     code: [u64; PAGES / 64],
+    /// Its pages shared since a `fork` ([`State::own`]). If `lender` is
+    /// not 0, pages it borrows from process `lender - 1`: not in its space
+    /// (nor `present`), what is there the lender's page, until it touches
+    /// one and gets a copy of its own. Else pages it lends to processes
+    /// that borrow from it: its own, read-only in its space until it
+    /// writes one. A process that borrows lends nothing (a `fork` of it
+    /// copies what it has).
+    cow: [u64; PAGES / 64],
+    lender: u8,
     /// The end of each far segment's reservation ([`FAR_BASE`]), from its
     /// base; 0 for a segment it does not use.
     far: [u64; FAR_SEGMENTS],
@@ -1582,6 +1594,11 @@ impl State {
         if !p.jit[..p.njit].iter().any(|&(s, e)| (s..e).contains(&page)) {
             return false;
         }
+        // Shared since a fork: made its own first (a remap here would
+        // let it write the frame others read).
+        if bit(&p.cow, k) && !self.own(i, k) {
+            return false;
+        }
         let (fetch, write, exec) = (code & 1 << 4 != 0, code & 1 << 1 != 0, self.is_code(i, page));
         if !(fetch && !exec || write && exec) {
             return false;
@@ -1602,6 +1619,11 @@ impl State {
     fn locate(&self, i: usize, va: u64) -> Option<(*mut u8, bool)> {
         let i = self.mem(i);
         let k = page_index(va)?;
+        if self.borrows(i, k) {
+            // The lender's page, read-only: a write makes it its own first.
+            let l = self.procs[i].lender as usize - 1;
+            return Some(((mirror_va(l, k) + va % PAGE) as *mut u8, false));
+        }
         if self.is_present(i, va) {
             // Code is not written, by the process or for it.
             return Some(((mirror_va(i, k) + va % PAGE) as *mut u8, !self.is_code(i, va)));
@@ -1648,6 +1670,13 @@ impl State {
         let mut done = 0;
         while done < data.len() {
             let at = va + done as u64;
+            // Shared since a fork: this process's own first.
+            let m = self.mem(i);
+            if let Some(k) = page_index(at).filter(|&k| bit(&self.procs[m].cow, k))
+                && !self.own(m, k)
+            {
+                return false;
+            }
             if !self.is_present(i, at & !(PAGE - 1)) {
                 self.take_reserved(i, at);
             }
@@ -1773,15 +1802,123 @@ impl State {
     /// again ([`State::map_private`]).
     fn unmap_private(&mut self, i: usize, va: u64) {
         let i = self.mem(i);
-        let Some(k) = page_index(va).filter(|_| self.is_present(i, va)) else {
+        let Some(k) = page_index(va) else { return };
+        if bit(&self.procs[i].cow, k) {
+            if self.borrows(i, k) {
+                // Borrowed: nothing of its own there, and no longer the
+                // lender's page either.
+                self.procs[i].cow[k / 64] &= !(1 << (k % 64));
+                return;
+            }
+            // Lent: the borrowers' copies made first, as the frame may be
+            // used again for another page.
+            self.own(i, k);
+        }
+        if !self.is_present(i, va) {
             return;
-        };
+        }
         let p = &mut self.procs[i];
         let _ = syscall(Syscall::FrameUnmap, page_slot(i, k), [0; 4]);
         p.parked[k / 64] |= 1 << (k % 64);
         p.nparked += 1;
         p.present[k / 64] &= !(1 << (k % 64));
         p.code[k / 64] &= !(1 << (k % 64));
+    }
+
+    /// Whether process `i` (its memory's) borrows page `k` ([`Proc::cow`]).
+    fn borrows(&self, i: usize, k: usize) -> bool {
+        self.procs[i].lender != 0 && bit(&self.procs[i].cow, k)
+    }
+
+    /// Process `i`'s page `k`, shared since a `fork` ([`Proc::cow`]),
+    /// made its alone and writable: if it borrows it, a page of its own
+    /// with the lender's bytes; if it lends it, each borrower's made so
+    /// first, then the page remapped writable. Whether it is (a copy
+    /// needs memory).
+    fn own(&mut self, i: usize, k: usize) -> bool {
+        if !bit(&self.procs[i].cow, k) {
+            return true;
+        }
+        let va = index_va(k);
+        if self.procs[i].lender != 0 {
+            // The lender has not written the page since the fork (that
+            // would have made this copy first), and still has it.
+            // Still borrowed if there is no memory for it (a fault there
+            // then ends it, said to be for want of memory).
+            let l = self.procs[i].lender as usize - 1;
+            if self.map_private(i, va).is_err() {
+                return false;
+            }
+            // SAFETY: both pages are mapped whole in the mirror, the new
+            // one writable; they are not the same page.
+            unsafe { core::ptr::copy_nonoverlapping(mirror_va(l, k) as *const u8, mirror_va(i, k) as *mut u8, PAGE as usize) };
+            self.procs[i].cow[k / 64] &= !(1 << (k % 64));
+            return true;
+        }
+        for c in 0..MAX_PROCS {
+            if self.procs[c].used && self.procs[c].lender as usize == i + 1 && bit(&self.procs[c].cow, k) && !self.own(c, k) {
+                return false;
+            }
+        }
+        let slot = page_slot(i, k);
+        let _ = syscall(Syscall::FrameUnmap, slot, [0; 4]);
+        if sys(Syscall::FrameMapInto, slot, [va, MAP_WRITE, space_slot(i), 0]).is_err() {
+            return false;
+        }
+        self.procs[i].cow[k / 64] &= !(1 << (k % 64));
+        true
+    }
+
+    /// Process `i`'s memory about to go: each page it lends made each
+    /// borrower's own, and what it borrows forgotten.
+    fn end_sharing(&mut self, i: usize) {
+        if self.procs[i].lender == 0 {
+            for c in 0..MAX_PROCS {
+                if !self.procs[c].used || self.procs[c].lender as usize != i + 1 {
+                    continue;
+                }
+                for w in 0..PAGES / 64 {
+                    let mut m = self.procs[c].cow[w];
+                    while m != 0 {
+                        // Out of memory, the page is gone from it: a touch
+                        // there then ends it, as running out would.
+                        self.own(c, w * 64 + m.trailing_zeros() as usize);
+                        m &= m - 1;
+                    }
+                }
+                self.procs[c].cow = [0; PAGES / 64];
+                self.procs[c].lender = 0;
+            }
+        }
+        self.procs[i].cow = [0; PAGES / 64];
+        self.procs[i].lender = 0;
+    }
+
+    /// Process `m`'s page `k` (one of its own, not code) lent to process
+    /// `c`, just made by `fork`: read-only in `m` until it writes, and in
+    /// `c` nothing until it touches it ([`State::own`]).
+    fn lend(&mut self, m: usize, c: usize, k: usize) -> Result<(), u64> {
+        if !bit(&self.procs[m].cow, k) {
+            let slot = page_slot(m, k);
+            let _ = syscall(Syscall::FrameUnmap, slot, [0; 4]);
+            sys(Syscall::FrameMapInto, slot, [index_va(k), 0, space_slot(m), 0]).map_err(|_| ENOMEM)?;
+            self.procs[m].cow[k / 64] |= 1 << (k % 64);
+        }
+        self.procs[c].cow[k / 64] |= 1 << (k % 64);
+        Ok(())
+    }
+
+    /// Whether process `i`'s fault at `va` is on a page shared since a
+    /// `fork`, now made its own to be tried again: any touch of one it
+    /// borrows, or a write (x86-64's error `code`, which the kernel gives
+    /// on aarch64 too: bit 0 a present page, bit 1 a write) to one it
+    /// lends.
+    fn cow_fault(&mut self, i: usize, va: u64, code: u64) -> bool {
+        let i = self.mem(i);
+        let Some(k) = page_index(va).filter(|&k| bit(&self.procs[i].cow, k)) else {
+            return false;
+        };
+        (self.procs[i].lender != 0 || code & 3 == 3) && self.own(i, k)
     }
 
     /// Whether process `i` has anything at page `va`: a page of its own, a
@@ -1791,6 +1928,7 @@ impl State {
         let p = &self.procs[i];
         self.is_present(i, va)
             || self.is_reserved(i, va)
+            || page_index(va).is_some_and(|k| bit(&p.cow, k))
             || p.shared[..p.nshared].iter().any(|s| (s.start..s.end).contains(&va))
             || p.libs[..p.nlibs].iter().any(|&(s, e, _)| (s..e).contains(&va))
     }
@@ -2100,6 +2238,8 @@ impl State {
         p.present = [0; PAGES / 64];
         p.reserved = [0; PAGES / 64];
         p.code = [0; PAGES / 64];
+        p.cow = [0; PAGES / 64];
+        p.lender = 0;
         p.mapped = [0; CHILD_PAGES / 64];
         p.parked = [0; PAGES / 64];
         p.far = [0; FAR_SEGMENTS];
@@ -2199,6 +2339,9 @@ impl State {
                 self.exit(c, signal::SIGKILL);
             }
         }
+        // Pages it lends: each borrower's made its own (they go with its
+        // blocks), and pages it borrows given back.
+        self.end_sharing(i);
         // Files' pages mapped (minted from this server's), then its
         // address space and threads; its frames and leaves go with its
         // blocks.
@@ -2227,6 +2370,8 @@ impl State {
         p.present = [0; PAGES / 64];
         p.reserved = [0; PAGES / 64];
         p.code = [0; PAGES / 64];
+        p.cow = [0; PAGES / 64];
+        p.lender = 0;
         p.mapped = [0; CHILD_PAGES / 64];
         p.parked = [0; PAGES / 64];
         p.far = [0; FAR_SEGMENTS];
@@ -3977,7 +4122,7 @@ fn open_maps(st: &mut State, i: usize, flags: u32) -> Result<u64, u64> {
     let mut cur: Option<(u64, u64, u8)> = None;
     let mut w = 0;
     while w < PAGES / 64 {
-        let (on, code) = (p.present[w] | p.reserved[w], p.present[w] & p.code[w]);
+        let (on, code) = (p.present[w] | p.reserved[w] | p.cow[w], p.present[w] & p.code[w]);
         if on == 0 {
             if let Some((s, e, perm)) = cur.take() {
                 push(s, e, 3, perm);
@@ -4369,16 +4514,33 @@ fn fork_on(st: &mut State, t: usize, sp: u64, borrow: bool) -> Result<u64, u64> 
     } else if st.make_space(c, ct).is_err() {
         return fail(st, ENOMEM);
     }
+    // Shared until written ([`State::lend`]) if the parent is big (each
+    // page shared costs it a remap now and a fault when it writes, more
+    // than a small process's copy: a shell's, forking for each command);
+    // and not if it borrows itself. A borrower from the start, so that a
+    // fork failing midway gives back what it was lent.
+    let pages: u32 = st.procs[m].present.iter().map(|w| w.count_ones()).sum();
+    let share = !borrow && st.procs[m].lender == 0 && pages >= COW_PAGES;
+    if share {
+        st.procs[c].lender = m as u8 + 1;
+    }
     for k in 0..PAGES {
-        if borrow || st.procs[m].present[k / 64] & (1 << (k % 64)) == 0 {
+        if borrow || (st.procs[m].present[k / 64] | st.procs[m].cow[k / 64]) & (1 << (k % 64)) == 0 {
             continue;
         }
         let va = index_va(k);
-        let from = mirror_va(m, k);
+        // A page the parent borrows is its lender's.
+        let from = if st.borrows(m, k) { mirror_va(st.procs[m].lender as usize - 1, k) } else { mirror_va(m, k) };
         if st.is_code(m, va) {
             // SAFETY: a whole page mapped in the mirror.
             let bytes = unsafe { core::slice::from_raw_parts(from as *const u8, PAGE as usize) };
             if st.map_code(c, va, bytes).is_err() {
+                return fail(st, ENOMEM);
+            }
+            continue;
+        }
+        if share {
+            if st.lend(m, c, k).is_err() {
                 return fail(st, ENOMEM);
             }
             continue;
@@ -4818,6 +4980,9 @@ fn wake(st: &mut State) {
                 )
         });
     let ticks = if on_socket { 1 } else { ticks };
+    // A try build wakes at least every few seconds, to see a stall
+    // ([`stall`]) even when nothing waits on the timer.
+    let ticks = if TRY.is_some() && (ticks == 0 || ticks > stall::POLL) { stall::POLL } else { ticks };
     syscall(Syscall::TimerSignal, NTFN_TIMER, [ticks, 0, 0, 0]);
 }
 
@@ -5019,6 +5184,9 @@ fn run(st: &mut State, argv: &[&str], env: &[&str], interactive: bool) -> Result
                 wl::window_events(st);
             }
             wake(st);
+            if TRY.is_some() {
+                stall::check(st);
+            }
             continue;
         }
         // A receive that failed brings no message: what is in the words
@@ -5040,6 +5208,7 @@ fn run(st: &mut State, argv: &[&str], env: &[&str], interactive: bool) -> Result
                 SEEN += 1;
                 SEEN
             };
+            stall::seen();
             if n % (1 << 18) == 0 {
                 say!("linux: busy: {n} handled; pid {} kind {kind} nr {nr:#x} pc {pc:#x}", st.procs[st.tasks[t].proc as usize].pid);
             }
@@ -5056,6 +5225,11 @@ fn run(st: &mut State, argv: &[&str], env: &[&str], interactive: bool) -> Result
         };
         // Or a shared run's page, mapped on its first touch (a second
         // fault there is the access refused).
+        // A write to a page shared since a fork: made this process's own.
+        if page_fault && st.cow_fault(i, nr, r.msg[3]) {
+            syscall(Syscall::Reply, 0, [FaultReply::Retry as u64, 0, 0, 0]);
+            continue;
+        }
         // A page of a span both written and run, remapped for the access.
         if page_fault && st.flip_jit(i, nr, r.msg[3]) {
             syscall(Syscall::Reply, 0, [FaultReply::Retry as u64, 0, 0, 0]);
@@ -5105,7 +5279,7 @@ fn run(st: &mut State, argv: &[&str], env: &[&str], interactive: bool) -> Result
             }
             // A page it may have that could not be made: memory ran out.
             let m = st.mem(i);
-            if what == "page fault" && st.is_reserved(m, nr & !(PAGE - 1)) {
+            if what == "page fault" && (st.is_reserved(m, nr & !(PAGE - 1)) || page_index(nr).is_some_and(|k| bit(&st.procs[m].cow, k))) {
                 let pages: u32 = st.procs[m].present.iter().map(|w| w.count_ones()).sum();
                 say!("linux: pid {} killed: out of memory at pc {pc:#x}, address {nr:#x} ({pages} pages its own)", st.procs[i].pid);
             } else {
@@ -6652,6 +6826,18 @@ const RUNS: &[(&[&str], u32)] = &[
         ],
         0,
     ),
+    // fork's pages shared until written: the parent's writes after it,
+    // and what the child writes (itself, or by read()), each seen only
+    // by the one that wrote.
+    // (32 MiB of heap, so that its fork shares rather than copies).
+    (
+        &[
+            "sh",
+            "-c",
+            r#"cd /tmp/cc && printf 'int printf(const char *, ...); int fork(void); void _exit(int); int waitpid(int, int *, int); int pipe(int *); long read(int, void *, unsigned long); long write(int, const void *, unsigned long); void *malloc(unsigned long); void *memset(void *, int, unsigned long); int strcmp(const char *, const char *);\nint g = 1; char msg[8] = "old";\nint main(void) { int p[2], st = 0; char *big = malloc(1 << 25); memset(big, 1, 1 << 25); pipe(p); int c = fork(); if (c == 0) { char x; read(p[0], &x, 1); read(p[0], msg, 4); int ok = (g == 1) + 2 * (big[12345] == 1) + 4 * (strcmp(msg, "new") == 0); g = 3; big[12345] = 3; _exit(ok); } g = 2; big[12345] = 2; write(p[1], "x", 1); write(p[1], "new", 4); waitpid(c, &st, 0); printf("cow: parent %%d %%d %%s, child %%d\\n", g, big[12345], msg, st >> 8); return 0; }\n' > cow.c && tcc -o cow cow.c && ./cow"#,
+        ],
+        0,
+    ),
     // waitid: an ended child's code, status and pid, left with WNOWAIT
     // for waitpid to take after.
     (
@@ -6895,7 +7081,7 @@ const RUNS: &[(&[&str], u32)] = &[
 const FIREFOX_TEST: &str = r#"for p in alsa-lib-1.2.9-r1 dbus-glib-0.112-r5 libstdc++-12.2.1_git20220924-r10 icu-libs-73.2-r2 nspr-4.35-r2 sqlite-libs-3.41.2-r4 nss-3.94-r0 libvpx-1.13.0-r2; do wget -q -O - http://10.0.3.2:47081/apk/$p.apk | tar -xzf - -C /opt/alpine usr/lib || exit 1; done; wget -q -O - http://10.0.3.2:47081/apk/firefox-esr-115.22.0-r0.apk | tar -xzf - -C /opt/alpine usr/lib/firefox-esr || exit 1; LD_LIBRARY_PATH=/opt/alpine/usr/lib/firefox-esr /opt/alpine/usr/lib/firefox-esr/firefox-esr --version; s=$?; rm -r /opt /etc/ld-musl-$(uname -m).path; exit $s"#;
 /// A try build's: Firefox asked to draw a page headless, which it does not
 /// yet do here (work in progress, so not in linux-test).
-const FIREFOX_TRY: &str = r#"for p in alsa-lib-1.2.9-r1 dbus-glib-0.112-r5 libstdc++-12.2.1_git20220924-r10 icu-libs-73.2-r2 nspr-4.35-r2 sqlite-libs-3.41.2-r4 nss-3.94-r0 libvpx-1.13.0-r2; do wget -q -O - http://10.0.3.2:47081/apk/$p.apk | tar -xzf - -C /opt/alpine usr/lib || exit 1; done; wget -q -O - http://10.0.3.2:47081/apk/firefox-esr-115.22.0-r0.apk | tar -xzf - -C /opt/alpine usr/lib/firefox-esr || exit 1; wget -q -O - http://10.0.3.2:47081/apk/icu-data-en-73.2-r2.apk | tar -xzf - -C /opt/alpine usr/share/icu || exit 1; LD_LIBRARY_PATH=/opt/alpine/usr/lib/firefox-esr /opt/alpine/usr/lib/firefox-esr/firefox-esr --version || exit 1; mkdir -p /home/ff/p && printf 'user_pref("browser.dom.window.dump.enabled", true);\nuser_pref("devtools.console.stdout.chrome", true);\n' > /home/ff/p/user.js && printf '<html><body style="margin:0;background:#3060c0"><h1 style="color:#fff;font:bold 40px DejaVu Sans">Hello from Firefox on Superior</h1></body></html>' > /home/ff/page.html && HOME=/home/ff XDG_RUNTIME_DIR=/tmp FONTCONFIG_FILE=/opt/alpine/fonts/fonts.conf MOZ_HEADLESS=1 MOZ_LOG=DocumentLoader:5 JIT_OPTION_disableJitBackend=true ICU_DATA=/opt/alpine/usr/share/icu/73.2 MOZ_FORCE_DISABLE_E10S=1 MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_CRASHREPORTER_DISABLE=1 LD_LIBRARY_PATH=/opt/alpine/usr/lib/firefox-esr /opt/alpine/usr/lib/firefox-esr/firefox-esr --headless --no-remote --profile /home/ff/p --window-size 400,200 --screenshot /home/ff/shot.png file:///home/ff/page.html; echo firefox: exited $?, screenshot $(wc -c < /home/ff/shot.png) bytes, header $(od -An -tu1 -N24 /home/ff/shot.png); [ -s /home/ff/shot.png ]; s=$?; rm -rf /home/ff; exit $s"#;
+const FIREFOX_TRY: &str = r#"for p in alsa-lib-1.2.9-r1 dbus-glib-0.112-r5 libstdc++-12.2.1_git20220924-r10 icu-libs-73.2-r2 nspr-4.35-r2 sqlite-libs-3.41.2-r4 nss-3.94-r0 libvpx-1.13.0-r2; do wget -q -O - http://10.0.3.2:47081/apk/$p.apk | tar -xzf - -C /opt/alpine usr/lib || exit 1; done; wget -q -O - http://10.0.3.2:47081/apk/firefox-esr-115.22.0-r0.apk | tar -xzf - -C /opt/alpine usr/lib/firefox-esr || exit 1; wget -q -O - http://10.0.3.2:47081/apk/icu-data-en-73.2-r2.apk | tar -xzf - -C /opt/alpine usr/share/icu || exit 1; LD_LIBRARY_PATH=/opt/alpine/usr/lib/firefox-esr /opt/alpine/usr/lib/firefox-esr/firefox-esr --version || exit 1; mkdir -p /home/ff/p && printf 'user_pref("browser.dom.window.dump.enabled", true);\nuser_pref("devtools.console.stdout.chrome", true);\nuser_pref("extensions.enabledScopes", 0);\nuser_pref("extensions.autoDisableScopes", 15);\nuser_pref("extensions.startupScanScopes", 0);\nuser_pref("extensions.installDistroAddons", false);\nuser_pref("extensions.update.enabled", false);\nuser_pref("extensions.systemAddon.update.enabled", false);\nuser_pref("extensions.getAddons.cache.enabled", false);\nuser_pref("extensions.blocklist.enabled", false);\nuser_pref("network.captive-portal-service.enabled", false);\nuser_pref("network.connectivity-service.enabled", false);\nuser_pref("browser.region.network.url", "");\nuser_pref("browser.region.update.enabled", false);\nuser_pref("services.settings.server", "data:,#remote-settings-dummy/v1");\n' > /home/ff/p/user.js && printf '<html><body style="margin:0;background:#3060c0"><h1 style="color:#fff;font:bold 40px DejaVu Sans">Hello from Firefox on Superior</h1></body></html>' > /home/ff/page.html && ff() { cp -r /home/ff/p /home/ff/p-$1; HOME=/home/ff XDG_RUNTIME_DIR=/tmp FONTCONFIG_FILE=/opt/alpine/fonts/fonts.conf MOZ_HEADLESS=1 MOZ_LOG=DocLoader:5,DocumentLoadListener:5,DocumentChannel:5,nsHttp:3 MOZ_LOG_FILE=/home/ff/$1.log JIT_OPTION_disableJitBackend=true ICU_DATA=/opt/alpine/usr/share/icu/73.2 MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_CRASHREPORTER_DISABLE=1 LD_LIBRARY_PATH=/opt/alpine/usr/lib/firefox-esr /opt/alpine/usr/lib/firefox-esr/firefox-esr --headless --no-remote --profile /home/ff/p-$1 --window-size 400,200 --screenshot /home/ff/$1.png $2; echo firefox $1: exited $?, screenshot $(wc -c < /home/ff/$1.png) bytes, header $(od -An -tu1 -N24 /home/ff/$1.png); echo PNG-$1; base64 /home/ff/$1.png; echo END-PNG-$1; for l in /home/ff/$1.log*; do [ -f $l ] && echo "== $l, $(wc -l < $l) lines, the page load's:" && grep -E 'DocLoader|DocumentLoad|DocumentChannel|page\.html|10\.0\.3\.2' $l | head -n 80; done; }; ff http http://10.0.3.2:47081/page.html; ff file file:///home/ff/page.html; [ -s /home/ff/http.png ] || [ -s /home/ff/file.png ]; s=$?; rm -rf /home/ff; exit $s"#;
 
 /// Runs only a try build makes, after the others: work in progress that
 /// linux-test does not check yet.
@@ -6948,6 +7134,102 @@ const SESSION: &[&str] = &["sh"];
 /// The runs a try build makes (see `_start`), from the build's
 /// environment: none set, a normal build.
 const TRY: Option<&str> = option_env!("SUPERIOR_LINUX_TRY");
+
+/// A try build's report of a stall: when no thread has made a call or
+/// faulted for [`QUIET`] ticks, what each waits on, once for each stall;
+/// and every [`EVERY`] ticks, whatever happens (a stall that wakes now
+/// and then, a timeout's every second, is not quiet).
+mod stall {
+    use super::*;
+
+    pub const POLL: u64 = 5 * TICK_HZ;
+    const QUIET: u64 = 20 * TICK_HZ;
+    const EVERY: u64 = 600 * TICK_HZ;
+    static mut LAST: u64 = 0;
+    static mut TOLD: bool = false;
+    static mut NEXT: u64 = EVERY;
+
+    /// A thread was heard from.
+    pub fn seen() {
+        // SAFETY: this server's one thread.
+        unsafe {
+            LAST = superior_sys::ticks();
+            TOLD = false;
+        }
+    }
+
+    pub fn check(st: &State) {
+        let now = superior_sys::ticks();
+        // SAFETY: this server's one thread.
+        let why = unsafe {
+            if !TOLD && now.saturating_sub(LAST) >= QUIET {
+                TOLD = true;
+                "quiet"
+            } else if now >= NEXT {
+                NEXT = now + EVERY;
+                "every"
+            } else {
+                return;
+            }
+        };
+        say!("linux: stall ({why}) at {}s: last call {}s ago", now / TICK_HZ, now.saturating_sub(unsafe { LAST }) / TICK_HZ);
+        for t in st.tasks.iter().filter(|t| t.used) {
+            let i = t.proc as usize;
+            let (pid, tid) = (st.procs[i].pid, t.tid);
+            let left = |until: u64| if until == u64::MAX { -1 } else { (until.saturating_sub(now) / TICK_HZ) as i64 };
+            match t.blocked {
+                Blocked::None if t.frozen => say!("linux:  {pid}/{tid} frozen"),
+                Blocked::None => say!("linux:  {pid}/{tid} running"),
+                Blocked::Read { fd, len, .. } => say!("linux:  {pid}/{tid} read fd {fd} ({}), {len} bytes", kind(st, i, fd)),
+                Blocked::Write { fd, len, .. } => say!("linux:  {pid}/{tid} write fd {fd} ({}), {len} bytes", kind(st, i, fd)),
+                Blocked::Writev { fd, .. } => say!("linux:  {pid}/{tid} writev fd {fd} ({})", kind(st, i, fd)),
+                Blocked::Wait { pid: w, .. } => say!("linux:  {pid}/{tid} wait4 {w}"),
+                Blocked::Sleep { until } => say!("linux:  {pid}/{tid} sleep {}s", left(until)),
+                Blocked::Suspend => say!("linux:  {pid}/{tid} sigsuspend"),
+                Blocked::Poll { fds, n, until } => {
+                    let mut d = [(-1i64, "-"); 4];
+                    for (k, e) in d.iter_mut().enumerate().take(n as usize) {
+                        let mut b = [0u8; 4];
+                        if st.copy_in(i, fds + 8 * k as u64, &mut b) {
+                            let fd = i32::from_le_bytes(b) as i64;
+                            *e = (fd, if fd < 0 { "-" } else { kind(st, i, fd as u64) });
+                        }
+                    }
+                    say!(
+                        "linux:  {pid}/{tid} poll {n} fds, {}s: {}:{} {}:{} {}:{} {}:{}",
+                        left(until), d[0].0, d[0].1, d[1].0, d[1].1, d[2].0, d[2].1, d[3].0, d[3].1
+                    )
+                }
+                Blocked::EpollWait { fd, until, .. } => say!("linux:  {pid}/{tid} epoll_wait fd {fd}, {}s", left(until)),
+                Blocked::Vfork { pid: c } => say!("linux:  {pid}/{tid} vfork {c}"),
+                Blocked::Futex { addr, until, .. } => {
+                    let mut b = [0u8; 4];
+                    let v = if st.copy_in(i, addr, &mut b) { u32::from_le_bytes(b) as i64 } else { -1 };
+                    say!("linux:  {pid}/{tid} futex {addr:#x} (now {v:#x}), {}s, pc {:#x}", left(until), t.pc)
+                }
+                Blocked::Stopped { .. } => say!("linux:  {pid}/{tid} stopped"),
+                Blocked::Net { a, .. } => say!("linux:  {pid}/{tid} socket call on fd {} ({})", a[0], kind(st, i, a[0])),
+            }
+        }
+    }
+
+    fn kind(st: &State, i: usize, fd: u64) -> &'static str {
+        let Some(f) = st.file(i, fd) else { return "closed" };
+        match st.files[f].kind {
+            FileKind::Closed => "closed",
+            FileKind::Console => "console",
+            FileKind::Node => "file",
+            FileKind::PipeRead => "pipe in",
+            FileKind::PipeWrite => "pipe out",
+            FileKind::Tty => "tty",
+            FileKind::Socket => "socket",
+            FileKind::Epoll => "epoll",
+            FileKind::Unix => "unix",
+            FileKind::Shm => "memfd",
+            FileKind::EventFd => "eventfd",
+        }
+    }
+}
 
 /// The string at `va` in process `i` for a try build's report: as much as
 /// fits in `buf` (a longer one cut short), "?" if unreadable.
