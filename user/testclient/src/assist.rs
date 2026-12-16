@@ -220,9 +220,10 @@ pub fn owner() -> ! {
     for i in 0..total {
         let e = entry(i);
         if e[0] == ok && lease.is_some_and(|id| e[2] == id) {
-            kinds[(e[1] & 0xffff).min(4) as usize] += 1;
+            kinds[(e[1] & 0xffff).min(4) as usize] += e[1] >> 48;
             // Lent by one component to another.
-            borrowed &= e[1] >> 32 != 0 && e[1] >> 32 != e[1] >> 16 & 0xffff;
+            let borrower = e[1] >> 32 & 0xffff;
+            borrowed &= borrower != 0 && borrower != e[1] >> 16 & 0xffff;
         }
     }
     t.check(
@@ -234,6 +235,27 @@ pub fn owner() -> ! {
     t.check(
         forged == Status::Denied as u64 && after == total,
         format_args!("nobody else can write the record"),
+    );
+
+    // Lending over and over crowds out only the lender's own entries.
+    let me = lease.map_or(0, |id| (0..total).map(entry).find(|e| e[0] == ok && e[2] == id).map_or(0, |e| e[1] >> 16 & 0xffff));
+    let others = |n: u64| (0..n).map(entry).filter(|e| e[0] == ok && e[1] >> 16 & 0xffff != me).count();
+    let before = others(total);
+    let mut lent = 0;
+    for _ in 0..2 * record::KEPT {
+        let Some(id) = lend(&f, 100_000) else { break };
+        lent += call(FS, f.data, [fs::END_LEASE, id, 0, 0]).is_ok() as u64;
+    }
+    let now = syscall(Syscall::Call, AUDIT, [record::COUNT, 0, 0, 0]).msg[1];
+    t.check(
+        me != 0 && before > 0 && lent == 2 * record::KEPT && others(now) == before,
+        format_args!("after {lent} more lendings the assistant's {before} entries are still there"),
+    );
+    let held: [_; 4] = core::array::from_fn(|_| lend(&f, 100_000));
+    let fifth = lend(&f, 100_000);
+    t.check(
+        held.iter().all(Option::is_some) && fifth.is_none(),
+        format_args!("one lender holds four leases at most"),
     );
 
     say!("assist: done ({} failed)", t.0);

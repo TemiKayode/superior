@@ -3079,13 +3079,13 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         if name == "vmm" && !manifest.starts_with("vmm") {
             continue;
         }
-        if name == "assistant" && !matches!(manifest, "assist" | "card") {
+        if name == "assistant" && !matches!(manifest, "assist" | "card" | "fuzz-assist") {
             continue;
         }
         if name == "card" && manifest != "card" {
             continue;
         }
-        if name == "sentinel" && manifest != "assist" {
+        if name == "sentinel" && !matches!(manifest, "assist" | "fuzz-assist") {
             continue;
         }
         let path = user_program(package, arch)?;
@@ -3353,7 +3353,7 @@ fn image_sealed(
         Some(test_disk()?)
     } else if manifest == "fuzz-fs" {
         Some(root().join("target").join("fuzz-fs-disk.img"))
-    } else if matches!(manifest, "fs-lease" | "assist" | "card" | "cow") {
+    } else if matches!(manifest, "fs-lease" | "assist" | "card" | "cow" | "fuzz-assist") {
         Some(root().join("target").join("fs-lease-disk.img"))
     } else if fs {
         Some(fs_disk())
@@ -3373,7 +3373,7 @@ fn image_sealed(
         arch,
         sel4: false,
         disk,
-        writable: fs || matches!(manifest, "fuzz-fs" | "fs-lease" | "assist" | "card" | "cow" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
+        writable: fs || matches!(manifest, "fuzz-fs" | "fs-lease" | "assist" | "card" | "cow" | "fuzz-assist" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
         driver,
         isolated: manifest == "fuzz-net",
         net: matches!(manifest, "fuzz-net" | "net" | "tcp" | "update" | "suspend" | "linux" | "linux-verify") || linux_nic(manifest).is_some(),
@@ -9683,6 +9683,8 @@ fn assist_test(img: &Image) -> Result<(), String> {
         "[pass] assist: a lease that ran out stages nothing",
         "[pass] assist: sentinel's record holds the lending, the assistant's clones and the end",
         "[pass] assist: nobody else can write the record",
+        "[pass] assist: after 240 more lendings",
+        "[pass] assist: one lender holds four leases at most",
         "assist: done (0 failed)",
     ];
     if let Err(step) = find_in_order(&out, &steps) {
@@ -9741,6 +9743,7 @@ fn cow_test(img: &Image) -> Result<(), String> {
 fn fuzz_tests(arch: Arch) -> Result<(), String> {
     fuzz_test(&image_with(false, arch, "fuzz")?)?;
     fuzz_fs_test(&image_with(false, arch, "fuzz-fs")?)?;
+    fuzz_assist_test(&image_with(false, arch, "fuzz-assist")?)?;
     fuzz_net_test(&image_with(false, arch, "fuzz-net")?)?;
     fuzz_gfx_test(&image_with(false, arch, "fuzz-display")?, "windows and input")?;
     fuzz_gfx_test(&image_with(false, arch, "fuzz-gpu")?, "display")
@@ -9776,6 +9779,39 @@ fn fuzz_fs_test(img: &Image) -> Result<(), String> {
         println!("   {}", line.trim());
     }
     println!("== filesystem fuzz test passed ({})", img.arch.name());
+    Ok(())
+}
+
+/// Boots `boot/fuzz-assist.manifest` on an empty disk: the fuzzer
+/// (testclient arg 56) calls the assistant and Sentinel, which must answer
+/// everything, crash on nothing and keep doing their work.
+fn fuzz_assist_test(img: &Image) -> Result<(), String> {
+    println!("== assistant fuzz test on {}", img.path.display());
+    let disk = root().join("target").join("fs-lease-disk.img");
+    std::fs::File::create(&disk)
+        .and_then(|f| f.set_len(1 << 30))
+        .map_err(|e| format!("writing {}: {e}", disk.display()))?;
+    let out = run_to_exit(img, Duration::from_secs(900))?;
+    let steps = [
+        "[pass] fuzz-assist: folders to lend",
+        "[pass] fuzz-assist: the assistant does a task",
+        "[pass] fuzz-assist: a task still works",
+        "fuzz-assist: done (0 failed)",
+        "[cm] fuzzer asked to shut down (pass)",
+    ];
+    if let Err(step) = find_in_order(&out, &steps) {
+        let fails: Vec<&str> = out.lines().filter(|l| l.contains("[fail]") || l.contains("faulted") || l.contains("panic")).take(20).collect();
+        return Err(format!("assistant fuzz test: missing (in order) {step:?}; failures:\n{}", fails.join("\n")));
+    }
+    for bad in ["[fail]", "faulted", "panic", "restarting"] {
+        if let Some(line) = out.lines().find(|l| l.contains(bad)) {
+            return Err(format!("assistant fuzz test: log contains {bad:?}: {line}"));
+        }
+    }
+    for line in out.lines().filter(|l| l.contains("fuzz-assist: ")) {
+        println!("   {}", line.trim());
+    }
+    println!("== assistant fuzz test passed ({})", img.arch.name());
     Ok(())
 }
 
