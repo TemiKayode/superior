@@ -107,10 +107,14 @@ const TOMB_STACK: u64 = TOMB_TCB + MAX_SERVICES as u64;
 const SHARED_PAGES: u64 = TOMB_STACK + 2 * MAX_SERVICES as u64;
 /// (The busiest manifest shares 29 pages.)
 const SHARED_SLOTS: u64 = 120;
-const _: () = assert!(SHARED_PAGES + SHARED_SLOTS <= BLOCKS);
+/// Where each watcher holds a capability on its way: lent with the first
+/// call, or coming back with its reply.
+const WATCHER_LENT: u64 = SHARED_PAGES + SHARED_SLOTS;
+const WATCHER_BACK: u64 = WATCHER_LENT + MAX_SERVICES as u64;
+const _: () = assert!(WATCHER_BACK + MAX_SERVICES as u64 <= BLOCKS);
 /// Each component's block of slots: its untyped memory, then the objects
 /// of its current instance.
-const BLOCKS: u64 = 512;
+const BLOCKS: u64 = 576;
 const BLOCK: u64 = 129;
 const B_UNTYPED: u64 = 0;
 const B_VSPACE: u64 = 1;
@@ -1581,25 +1585,37 @@ fn load(image: &[u8], ut: u64, block: u64, vspace: u64) -> Result<u64, Failure> 
 
 /// Waits for the first call to service `s` of a lazy component, has the
 /// manager start the component, forwards the call to it under the
-/// client's badge, and relays the reply. Then it is done: from now on
-/// clients' calls go straight to the component.
+/// client's badge, and relays the reply, with the capability lent either
+/// way if there is one. Then it is done: from now on clients' calls go
+/// straight to the component.
 extern "C" fn watcher(s: u64) -> ! {
     let ep = SERVICES + s;
-    let first = syscall(Syscall::Recv, ep, [0; 4]);
+    let (lent, back) = (WATCHER_LENT + s, WATCHER_BACK + s);
+    let accept = CapTransfer { grant: None, accept: Some(lent as u16) };
+    let first = syscall_x(Syscall::Recv, ep, [0; 4], accept);
     if first.status == 0 {
         let started = syscall(Syscall::Call, WATCHER_CONTROL + s, [s, 0, 0, 0]);
         let scratch = WATCHER_SCRATCH + s;
+        let mut returned = None;
         let reply = if started.status == 0
             && started.msg[0] == 0
-            && mint(ep, scratch, WRITE | GRANT_REPLY, first.badge).is_ok()
+            && mint(ep, scratch, WRITE | GRANT | GRANT_REPLY, first.badge).is_ok()
         {
-            let r = syscall(Syscall::Call, scratch, first.msg);
+            let x = CapTransfer {
+                grant: first.cap.map(|_| lent as u16),
+                accept: Some(back as u16),
+            };
+            let r = syscall_x(Syscall::Call, scratch, first.msg, x);
             let _ = syscall(Syscall::CapDelete, scratch, [0; 4]);
+            returned = r.cap.map(|_| back as u16);
             r.msg
         } else {
             [u64::MAX; 4]
         };
-        syscall(Syscall::Reply, 0, reply);
+        syscall_x(Syscall::Reply, 0, reply, CapTransfer { grant: returned, accept: None });
+        // The copies passed on are the receivers' own.
+        let _ = syscall(Syscall::CapDelete, lent, [0; 4]);
+        let _ = syscall(Syscall::CapDelete, back, [0; 4]);
     }
     syscall(Syscall::ThreadSuspend, WATCHER_TCB + s, [0; 4]);
     superior_sys::park()
