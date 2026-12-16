@@ -207,6 +207,31 @@ impl SchedContext {
         self.len -= 1;
     }
 
+    /// A full ring makes room for a refill due at `next`: of two refills
+    /// next to each other, the earlier joins the later (the last one, the
+    /// one coming). That only puts budget off, never brings it forward, so
+    /// the limit holds whoever shares the context. The two chosen are those
+    /// that put off the least, in ticks times how long. Always taking the
+    /// last, a long run would keep putting off one ever larger refill: a
+    /// budget of all its period then gave under two thirds of it.
+    fn make_room(&mut self, now: u64, next: u64) {
+        let n = self.len as usize;
+        // Budget already released is not put off.
+        let first = (self.refills[0].release <= now) as usize;
+        let cost = |i: usize| {
+            let later = if i + 1 < n { self.refills[i + 1].release } else { next };
+            self.refills[i].amount as u64 * (later - self.refills[i].release)
+        };
+        let i = (first..n).min_by_key(|&i| cost(i)).unwrap_or(n - 1);
+        if i + 1 < n {
+            self.refills[i + 1].amount += self.refills[i].amount;
+            self.remove(i);
+        } else {
+            // The last joins the one coming: due when that one is.
+            self.refills[i].release = next;
+        }
+    }
+
     /// Charges the tick that began at `now` (the clock before the tick
     /// advanced it). Returns whether the context is then exhausted.
     fn charge(&mut self, now: u64) -> bool {
@@ -226,16 +251,22 @@ impl SchedContext {
             self.remove(0);
         }
         // The tick comes back one period after it began. Every pending
-        // release is at most `now + period`, so appending keeps the order;
-        // merging into a full ring's last refill only delays that refill.
+        // release is at most `now + period`, so appending keeps the order.
         let release = now + self.period as u64;
         let n = self.len as usize;
-        if n > 0 && (self.refills[n - 1].release == release || n == MAX_REFILLS) {
-            self.refills[n - 1].release = release;
+        if n > 0 && self.refills[n - 1].release == release {
             self.refills[n - 1].amount += 1;
         } else {
-            self.refills[n] = Refill { release, amount: 1 };
-            self.len += 1;
+            if n == MAX_REFILLS {
+                self.make_room(now, release);
+            }
+            let n = self.len as usize;
+            if n > 0 && self.refills[n - 1].release == release {
+                self.refills[n - 1].amount += 1;
+            } else {
+                self.refills[n] = Refill { release, amount: 1 };
+                self.len += 1;
+            }
         }
         self.exhausted(now)
     }
@@ -3634,5 +3665,36 @@ mod tests {
         assert_eq!(k.current_on(1), Some(CLIENT));
         assert_eq!(k.thread(CLIENT).msg[0], 9);
         k.check_invariants().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    /// A context charged whenever it has budget, for `ticks` ticks: the
+    /// ticks it ran, and the most in any one period.
+    fn run(budget: u32, period: u32, ticks: u64) -> (u64, usize) {
+        let mut sc = SchedContext::limited(budget, period, 0);
+        let mut ran = std::vec::Vec::new();
+        for now in 0..ticks {
+            if sc.available(now) > 0 {
+                sc.charge(now);
+                ran.push(now);
+            }
+        }
+        let within = |i: usize| ran[i..].iter().take_while(|&&u| u < ran[i] + period as u64).count();
+        (ran.len() as u64, (0..ran.len()).map(within).max().unwrap_or(0))
+    }
+
+    #[test]
+    fn a_long_run_gets_nearly_its_whole_budget() {
+        for (budget, period) in [(100, 100), (50, 100), (20, 100), (2, 10), (7, 9), (1000, 1000)] {
+            let ticks = 100 * period as u64;
+            let (ran, most) = run(budget, period, ticks);
+            let due = ticks * budget as u64 / period as u64;
+            assert!(ran * 100 >= due * 80, "{budget} in {period}: ran {ran} of {due}");
+            assert!(most <= budget as usize, "{budget} in {period}: {most} in one period");
+        }
     }
 }
