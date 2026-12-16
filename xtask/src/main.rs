@@ -242,6 +242,7 @@ fn main() -> ExitCode {
                         .and_then(|img| lease_test(&img))
                         .and_then(|_| image_with(false, a, "assist"))
                         .and_then(|img| assist_test(&img))
+                        .and_then(|_| card_test(a))
                         .and_then(|_| image_with(false, a, "reboot"))
                         .and_then(|img| reboot_test(&img))
                         .and_then(|_| fs_test(a, "virtio-blk"))
@@ -344,6 +345,7 @@ fn main() -> ExitCode {
         Some("fuzz-test") => fuzz_tests(arch),
         Some("lease-test") => image_with(false, arch, "fs-lease").and_then(|img| lease_test(&img)),
         Some("assist-test") => image_with(false, arch, "assist").and_then(|img| assist_test(&img)),
+        Some("card-test") => card_test(arch),
         Some("memory-test") => {
             image_with(false, arch, "memory").and_then(|img| memory_test(&img))
         }
@@ -354,7 +356,7 @@ fn main() -> ExitCode {
         }
         Some("bench") => image(false, Arch::X86_64).and_then(|img| bench(&img)),
         _ => Err(
-            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | lease-test | assist-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
+            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | lease-test | assist-test | card-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
                 .into(),
         ),
     });
@@ -498,7 +500,7 @@ const LINUX_SOURCES: [(&str, &str, &str); 5] = [
 /// a network test's, the display tests', or the audio test's.
 fn linux_driver(manifest: &str) -> Option<&'static str> {
     match manifest {
-        "display" | "desktop" | "input" | "windows" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux" | "fuzz-display" | "fuzz-gpu" => Some("bochs"),
+        "display" | "desktop" | "input" | "windows" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "card" | "linux" | "fuzz-display" | "fuzz-gpu" => Some("bochs"),
         "audio" => Some("es1370"),
         _ => linux_nic(manifest).map(|l| l.0),
     }
@@ -3057,6 +3059,7 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         // AArch64 only (its guest is AArch64 code): only where used.
         ("vmm", "superior-vmm"),
         ("assistant", "superior-assistant"),
+        ("card", "superior-card"),
         // Need Linux's source and the build container: only where used.
         ("lde-8139cp", "superior-lde-8139cp"),
         ("lde-e100", "superior-lde-e100"),
@@ -3072,7 +3075,10 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         if name == "vmm" && !manifest.starts_with("vmm") {
             continue;
         }
-        if name == "assistant" && manifest != "assist" {
+        if name == "assistant" && !matches!(manifest, "assist" | "card") {
+            continue;
+        }
+        if name == "card" && manifest != "card" {
             continue;
         }
         let path = user_program(package, arch)?;
@@ -3340,7 +3346,7 @@ fn image_sealed(
         Some(test_disk()?)
     } else if manifest == "fuzz-fs" {
         Some(root().join("target").join("fuzz-fs-disk.img"))
-    } else if matches!(manifest, "fs-lease" | "assist") {
+    } else if matches!(manifest, "fs-lease" | "assist" | "card") {
         Some(root().join("target").join("fs-lease-disk.img"))
     } else if fs {
         Some(fs_disk())
@@ -3360,7 +3366,7 @@ fn image_sealed(
         arch,
         sel4: false,
         disk,
-        writable: fs || matches!(manifest, "fuzz-fs" | "fs-lease" | "assist" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
+        writable: fs || matches!(manifest, "fuzz-fs" | "fs-lease" | "assist" | "card" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
         driver,
         isolated: manifest == "fuzz-net",
         net: matches!(manifest, "fuzz-net" | "net" | "tcp" | "update" | "suspend" | "linux" | "linux-verify") || linux_nic(manifest).is_some(),
@@ -3368,14 +3374,14 @@ fn image_sealed(
         linux_nic: linux_nic(manifest).map(|l| l.1),
         radio: manifest == "wifi",
         avx: manifest.starts_with("linux"),
-        keyboard: matches!(manifest, "fuzz-display" | "keyboard" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux"),
+        keyboard: matches!(manifest, "fuzz-display" | "keyboard" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "card" | "linux"),
         xhci: false,
-        mouse: matches!(manifest, "fuzz-display" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux"),
+        mouse: matches!(manifest, "fuzz-display" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "card" | "linux"),
         hotplug: manifest == "hotplug",
         monitor: manifest == "suspend",
         display: matches!(
             manifest,
-            "display" | "desktop" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux" | "fuzz-display" | "fuzz-gpu"
+            "display" | "desktop" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "card" | "linux" | "fuzz-display" | "fuzz-gpu"
         ),
         gpu: manifest == "cursor",
         audio: (manifest == "audio").then(|| audio_wav(arch)),
@@ -7501,6 +7507,161 @@ fn widgets_test(arch: Arch) -> Result<(), String> {
 /// The Notes app's window: its size and place, and its widgets as
 /// `user/notes` lays them out (`layout` there): the text area of six
 /// lines and the label under it.
+const CARD_SIZE: (usize, usize) = (320, 200);
+const CARD_AT: (usize, usize) = (240, 150);
+
+/// The card's widgets as `user/card` lays them out.
+struct CardUi {
+    ui: superior_toolkit::Ui,
+    question: usize,
+    files: usize,
+    buttons: [usize; 3],
+}
+
+fn card_ui() -> CardUi {
+    let mut ui = superior_toolkit::Ui::new(CARD_SIZE.0 as u32, CARD_SIZE.1 as u32);
+    let question = ui.label("");
+    let files = ui.list(4);
+    ui.begin_row();
+    let buttons = [ui.button("Keep"), ui.button("Discard"), ui.button("Again")];
+    ui.end_row();
+    CardUi { ui, question, files, buttons }
+}
+
+impl CardUi {
+    /// The middle of button `k` (Keep, Discard, Again) on the screen.
+    fn button(&self, k: usize) -> (usize, usize) {
+        let r = self.ui.widget(self.buttons[k]).rect;
+        (CARD_AT.0 + (r.x + r.w / 2) as usize, CARD_AT.1 + (r.y + r.h / 2) as usize)
+    }
+
+    /// The card asking `question` about `files`.
+    fn set(&mut self, question: &str, files: &[&str]) {
+        self.ui.set_text(self.question, question);
+        while self.ui.items(self.files) > 0 {
+            self.ui.remove_item(self.files, 0);
+        }
+        for f in files {
+            self.ui.push_item(self.files, f);
+        }
+    }
+
+    fn pointer(&mut self, at: (usize, usize), held: bool) {
+        let (x, y) = ((at.0 - CARD_AT.0) as i32, (at.1 - CARD_AT.1) as i32);
+        self.ui.event(superior_toolkit::Event::Pointer { x, y, buttons: held as u64 });
+    }
+
+    fn layer(&self) -> Layer {
+        let size = CARD_SIZE;
+        let mut pixels = vec![0u32; size.0 * size.1];
+        self.ui.draw(&mut superior_toolkit::Surface { px: &mut pixels, w: size.0 as u32, h: size.1 as u32 });
+        let at = CARD_AT;
+        Layer {
+            at,
+            size,
+            frame: Some(StyledWindow { id: 0, at, size, alpha: false, decorated: true, resizable: false, focused: true, title: b"Review" }),
+            pixels,
+        }
+    }
+}
+
+const CARD_FILES: [&str; 2] = ["a.txt", "trip/b.txt"];
+const CARD_ASKS: &str = "Copy 2 files to album?";
+/// The clicks of the card test, by button, and what the card says and
+/// lists after each.
+const CARD_CLICKS: [(usize, &str, &[&str]); 5] = [
+    (1, "Discarded", &[]),
+    (2, CARD_ASKS, &CARD_FILES),
+    (0, "Kept in album", &[]),
+    (2, CARD_ASKS, &CARD_FILES),
+    (0, "Name taken: nothing kept", &CARD_FILES),
+];
+
+/// What each of the card test's screenshots must show: the card after that
+/// many clicks, and the pointer.
+fn card_pictures() -> Vec<(Layer, Option<(usize, usize)>)> {
+    let mut c = card_ui();
+    c.ui.event(superior_toolkit::Event::Focus(true));
+    c.set(CARD_ASKS, &CARD_FILES);
+    let mut shots = vec![(c.layer(), None)];
+    for (button, question, files) in CARD_CLICKS {
+        let at = c.button(button);
+        c.pointer(at, false);
+        c.pointer(at, true);
+        c.pointer(at, false);
+        c.set(question, files);
+        shots.push((c.layer(), Some(at)));
+    }
+    shots
+}
+
+fn card_act(act: &Act, arch: Arch) -> Result<Option<String>, String> {
+    let Act::Shot(k) = act else { return input_act(act, arch) };
+    let path = root().join("target").join(format!("card-{}-{k}.ppm", arch.name()));
+    let (layer, pointer) = &card_pictures()[*k - 1];
+    settled_shot(&path, |p| check_layers(p, *k, std::slice::from_ref(layer), None, *pointer))
+        .map(|()| Some(format!("screenshot {k}: all {} pixels right: the card, the pointer at {pointer:?}", SCREEN.0 * SCREEN.1)))
+}
+
+/// Boots `boot/card.manifest`: the assistant's preview card. It proposes a
+/// copy of the photos; through QEMU's monitor the host presses Discard,
+/// Again, Keep, Again and Keep (the names are then taken), and closes the
+/// window. Six screenshots must have every pixel right, and after each
+/// decision the album must hold what was kept and no more.
+fn card_test(arch: Arch) -> Result<(), String> {
+    use Act::*;
+    let img = image_with(false, arch, "card")?;
+    println!("== preview card test on {}", img.path.display());
+    let disk = root().join("target").join("fs-lease-disk.img");
+    std::fs::File::create(&disk)
+        .and_then(|f| f.set_len(1 << 30))
+        .map_err(|e| format!("writing {}: {e}", disk.display()))?;
+    let ui = card_ui();
+    // The pointer starts in the middle of the screen.
+    let mut at = (400, 300);
+    let mut click = |to: (usize, usize)| {
+        let v = [Move(to.0 as i64 - at.0 as i64, to.1 as i64 - at.1 as i64), Button(true), Button(false)];
+        at = to;
+        v
+    };
+    // What the card logs after each click, counting the times it has.
+    let after = [
+        "card: Discarded; the album holds 0 files",
+        "2x card: asks: Copy 2 files to album?",
+        "card: Kept in album; the album holds 2 files",
+        "3x card: asks: Copy 2 files to album?",
+        "card: Name taken: nothing kept; the album holds 2 files",
+    ];
+    let mut wait = vec!["relative X and Y", "absolute X and Y", "compositor: input subscribed", "card: ready", "card: the card is on the screen"];
+    let mut script = Vec::new();
+    for (k, (button, ..)) in CARD_CLICKS.iter().enumerate() {
+        let mut acts = vec![Shot(k + 1)];
+        acts.extend(click(ui.button(*button)));
+        script.push((std::mem::replace(&mut wait, vec![after[k]]), acts));
+    }
+    // The close box, as on the Notes window, which is as big and as placed.
+    let mut acts = vec![Shot(CARD_CLICKS.len() + 1)];
+    acts.extend(click(NOTES_CLOSE));
+    script.push((wait, acts));
+    script.push((vec!["card: the card is gone"], vec![]));
+    let (out, shots) = run_script(&img, arch, "preview card test", script, card_act)?;
+    let log = [
+        "card: proposes a.txt",
+        "card: proposes trip/b.txt",
+        "card: Discarded; the album holds 0 files",
+        "card: Kept in album; the album holds 2 files",
+        "card: Name taken: nothing kept; the album holds 2 files",
+        "card: closed",
+        "[cm] watcher asked to shut down (pass)",
+    ];
+    check_log("preview card test", &out, &log)?;
+    if shots != card_pictures().len() {
+        return Err(format!("preview card test: {shots} screenshots taken, want {}", card_pictures().len()));
+    }
+    println!("== preview card test passed ({})", arch.name());
+    Ok(())
+}
+
 const NOTES_SIZE: (usize, usize) = (320, 200);
 const NOTES_AT: (usize, usize) = (240, 150);
 
