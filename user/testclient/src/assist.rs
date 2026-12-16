@@ -22,6 +22,8 @@ const UNTYPED: u64 = 3;
 const FRAMES: u64 = 4;
 const SOURCE: u64 = 7;
 const STAGE: u64 = 8;
+/// The filesystem, badged by the manager to lend to the assistant.
+const LENDER: u64 = 9;
 
 fn frames() -> Frames {
     for i in 0..3 {
@@ -77,7 +79,7 @@ fn lend(f: &Frames, ticks: u64) -> Option<u64> {
         grant: Some(f.data.slot as u16),
         accept: Some(SOURCE as u16),
     };
-    let r = syscall_x(Syscall::Call, FS, [fs::LEASE, 6, ticks, 0], x);
+    let r = syscall_x(Syscall::Call, LENDER, [fs::LEASE, 6, ticks, 0], x);
     (r.status == 0 && r.msg[0] == Status::Ok as u64).then_some(r.msg[1])
 }
 
@@ -146,11 +148,13 @@ pub fn owner() -> ! {
         files: 1,
         folders: 0,
         skipped: 0,
+        shared: 0,
     };
     let two = Copied {
         files: 2,
         folders: 1,
         skipped: 0,
+        shared: 0,
     };
 
     // Leave it: the staged copy goes, and the album is as it was.
@@ -161,6 +165,11 @@ pub fn owner() -> ! {
         format_args!("the assistant stages the lent photos, but no link out ({r:?})"),
     );
     t.check(count(&f, STAGE, "") == Ok(two), format_args!("the preview holds them"));
+    // The preview shares the photos' blocks: a photo changed after the
+    // assistant took it leaves the preview as it was.
+    let changed = write(&f, "photos/a.txt", "ALPHA");
+    let kept = holds(&f, STAGE, "a.txt", "alpha");
+    t.check(changed && kept && write(&f, "photos/a.txt", "alpha"), format_args!("copy on write: the preview keeps what it took"));
     t.check(
         holds(&f, STAGE, "a.txt", "alpha") && holds(&f, STAGE, "trip/b.txt", "bravo"),
         format_args!("as they are"),

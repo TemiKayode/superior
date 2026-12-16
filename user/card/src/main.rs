@@ -16,7 +16,7 @@
 //!
 //! Slots: 0 the compositor's `window`, 1 memory, 2 the notification the
 //! compositor signals (made here), 3 the Component Manager (to exit), 4
-//! the filesystem server, 5 the assistant, 8 on the window's pages.
+//! the filesystem server, 5 the assistant, 6 the filesystem to lend through, 8 on the window's pages.
 
 #![no_std]
 #![no_main]
@@ -34,6 +34,8 @@ const NTFN: u64 = 2;
 const MANAGER: u64 = 3;
 const FS: u64 = 4;
 const ASSISTANT: u64 = 5;
+/// The filesystem, badged by the manager to lend to the assistant.
+const LENDER: u64 = 6;
 /// `[OP_EXIT, failures]` to the Component Manager: stop for good.
 const OP_EXIT: u64 = 5;
 const PAGE_SLOTS: u64 = 8;
@@ -120,7 +122,7 @@ fn propose(f: &Frames) -> Result<(), Status> {
         grant: Some(f.data.slot as u16),
         accept: Some(SOURCE as u16),
     };
-    let lent = syscall_x(Syscall::Call, FS, [fs::LEASE, 6, LEND_TICKS, 0], x);
+    let lent = syscall_x(Syscall::Call, LENDER, [fs::LEASE, 6, LEND_TICKS, 0], x);
     if lent.status != 0 || lent.msg[0] != Status::Ok as u64 {
         return Err(Status::Denied);
     }

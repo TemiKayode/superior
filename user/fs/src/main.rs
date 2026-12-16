@@ -122,14 +122,21 @@ const PER_OP: usize = 11 + BITMAP_BLOCKS as usize;
 const PER_OP_BUFS: u64 = 6;
 /// Requests in a group at most (calls set aside, ring submissions).
 const MAX_PEND: usize = 16;
-const BUFS: u64 = B_TX + NTX - BUF0;
+/// The blocks more than one file holds (`fs::CLONE`): `(block, others)`
+/// pairs of u32s. It is not on the disk: a mount counts it again.
+const B_SHARE: u64 = B_TX + NTX;
+const SHARE_PAGES: u64 = 4;
+const MAX_SHARED: usize = SHARE_PAGES as usize * 4096 / 8;
+/// While counting: the blocks some file holds.
+const B_FILES: u64 = B_SHARE + SHARE_PAGES;
+const BUFS: u64 = B_FILES + BITMAP_BLOCKS - BUF0;
 const BUF_VA: u64 = USER_BASE + 0x4000_0000;
 const LENT_VA: u64 = USER_BASE + 0x5000_0000;
 
 /// Rings, one per client container at most.
 const MAX_RINGS: usize = 4;
 /// Each ring's pages, `ring::PAGES` slots per ring.
-const RING_PAGES: u64 = B_TX + NTX;
+const RING_PAGES: u64 = BUF0 + BUFS;
 /// Each ring's completion notification.
 const RING_NTFN: u64 = RING_PAGES + MAX_RINGS as u64 * ring::PAGES;
 /// The doorbell: a notification bound to this thread.
@@ -579,10 +586,15 @@ struct Lease {
     dir: u64,
     /// The tick it is over at.
     until: u64,
+    /// The container files may be cloned into (`CLONE`), 0 for none: the
+    /// one the manager named in the capability the lease was made through.
+    borrower: u64,
 }
 
 struct Fs {
     blocks: u64,
+    /// Pairs in use in the share table ([`B_SHARE`]).
+    nshared: core::cell::Cell<usize>,
     leases: [Option<Lease>; MAX_LEASES],
     /// The last lease's number.
     lent: u64,
@@ -656,6 +668,7 @@ impl Fs {
         }
         let mut f = Fs {
             blocks,
+            nshared: core::cell::Cell::new(0),
             ihigh: core::cell::Cell::new(0),
             seq: 0,
             pend: [(Pend::Call(0), [0; 4]); MAX_PEND],
@@ -698,6 +711,7 @@ impl Fs {
         }
         let replayed = f.replay();
         f.reload();
+        f.count_shares();
         say!(
             "mounted in {} ticks: {} blocks{}",
             ticks() - start,
@@ -859,8 +873,91 @@ impl Fs {
         Err(Status::NoSpace)
     }
 
+    // ---- blocks files share ----
+
+    fn share_table(&self) -> &'static mut [u8] {
+        bufs(B_SHARE, SHARE_PAGES)
+    }
+
+    /// Where the pair for block `b` is, if other files hold it.
+    fn shared_at(&self, b: u64) -> Option<usize> {
+        let t = self.share_table();
+        (0..self.nshared.get()).find(|&k| u32_at(t, 8 * k) == b)
+    }
+
+    /// One more file holds `b`; the caller has seen there is room.
+    fn share(&self, b: u64) {
+        let t = self.share_table();
+        match self.shared_at(b) {
+            Some(k) => {
+                let others = u32_at(t, 8 * k + 4);
+                set_u32(t, 8 * k + 4, others + 1);
+            }
+            None => {
+                let k = self.nshared.get();
+                if k == MAX_SHARED {
+                    crash("more blocks are shared than the table holds");
+                }
+                set_u32(t, 8 * k, b);
+                set_u32(t, 8 * k + 4, 1);
+                self.nshared.set(k + 1);
+            }
+        }
+    }
+
+    /// One file lets go of `b`: whether others still hold it.
+    fn unshare(&self, b: u64) -> bool {
+        let Some(k) = self.shared_at(b) else { return false };
+        let t = self.share_table();
+        let others = u32_at(t, 8 * k + 4) - 1;
+        set_u32(t, 8 * k + 4, others);
+        if others == 0 {
+            let last = self.nshared.get() - 1;
+            t.copy_within(8 * last..8 * last + 8, 8 * k);
+            self.nshared.set(last);
+        }
+        true
+    }
+
+    /// Calls `each` with every block file `n` may share: its direct and
+    /// first indirect ones (`CLONE` takes no larger file, and a clone
+    /// that grows past them grows with blocks of its own).
+    fn sharable(&self, n: Inode, mut each: impl FnMut(u64)) {
+        (0..DIRECT).map(|i| n.ptr(i)).filter(|&b| b != 0).for_each(&mut each);
+        let ind = n.ptr(DIRECT);
+        if ind != 0 {
+            read_block(ind, B_IND);
+            (0..PER_IND as usize).map(|i| u32_at(buf(B_IND), 4 * i)).filter(|&b| b != 0).for_each(each);
+        }
+    }
+
+    /// Counts the shared blocks from the inodes: at mount, and after a
+    /// failed request is undone.
+    fn count_shares(&self) {
+        let seen = bufs(B_FILES, BITMAP_BLOCKS);
+        seen.fill(0);
+        self.nshared.set(0);
+        for ino in 1..self.inodes_end() {
+            let n = Inode::of(ino);
+            if n.is_free() || n.kind() != KIND_FILE {
+                continue;
+            }
+            self.sharable(n, |b| {
+                if (DATA..self.blocks).contains(&b) {
+                    if seen[b as usize / 8] & 1 << (b % 8) != 0 {
+                        self.share(b);
+                    }
+                    seen[b as usize / 8] |= 1 << (b % 8);
+                }
+            });
+        }
+    }
+
     fn free(&self, tx: &mut Tx, b: u64) {
         if (DATA..self.blocks).contains(&b) {
+            if self.unshare(b) {
+                return;
+            }
             bitmap()[b as usize / 8] &= !(1 << (b % 8));
             tx.bitmap(b);
         }
@@ -912,8 +1009,19 @@ impl Fs {
         })
     }
 
-    /// The disk block holding file block `bi`, made if it is a hole, in
-    /// a buffer of the transaction.
+    /// A block of inode `ino`'s own with what shared block `b` holds, in
+    /// a buffer of the transaction: the write goes to it, and the files
+    /// that share `b` still do.
+    fn copy_block(&self, tx: &mut Tx, ino: u64, b: u64) -> R<u64> {
+        let own = self.alloc(tx, ino)?;
+        tx.get(own, true);
+        read_block(b, in_group(own).unwrap());
+        self.unshare(b);
+        Ok(own)
+    }
+
+    /// The disk block holding file block `bi`, made if it is a hole (or
+    /// shared), in a buffer of the transaction.
     fn bmap_write(&self, tx: &mut Tx, n: Inode, bi: u64) -> R<&'static mut [u8]> {
         if bi >= fs::MAX_BLOCKS {
             return Err(Status::NoSpace);
@@ -925,6 +1033,12 @@ impl Fs {
                     n.set_ptr(bi, b);
                     tx.inode(n);
                     (b, true)
+                }
+                b if n.kind() == KIND_FILE && self.shared_at(b).is_some() => {
+                    let own = self.copy_block(tx, n.ino, b)?;
+                    n.set_ptr(bi, own);
+                    tx.inode(n);
+                    (own, false)
                 }
                 b => (b, false),
             }
@@ -939,7 +1053,14 @@ impl Fs {
                 }
                 b => b,
             };
-            self.entry_write(tx, n.ino, ind, bi - DIRECT)?
+            match self.entry_write(tx, n.ino, ind, bi - DIRECT)? {
+                (b, false) if n.kind() == KIND_FILE && self.shared_at(b).is_some() => {
+                    let own = self.copy_block(tx, n.ino, b)?;
+                    set_u32(tx.get(ind, false), 4 * (bi - DIRECT) as usize, own);
+                    (own, false)
+                }
+                found => found,
+            }
         } else {
             let j = bi - DIRECT - PER_IND;
             let dind = match n.dind() {
@@ -1530,9 +1651,8 @@ impl Fs {
             // cleared beyond it.
             let tail = size % fs::BLOCK;
             if tail != 0 {
-                let b = self.bmap(n, size / fs::BLOCK);
-                if b != 0 {
-                    tx.get(b, false)[tail as usize..].fill(0);
+                if self.bmap(n, size / fs::BLOCK) != 0 {
+                    self.bmap_write(tx, n, size / fs::BLOCK)?[tail as usize..].fill(0);
                 }
             }
             self.free_from(tx, n, size.div_ceil(fs::BLOCK));
@@ -1705,11 +1825,26 @@ impl Fs {
                 used += 1;
             }
         };
+        // Blocks a file's data was seen in: only those may come again, and
+        // only if the share table has them.
+        let data = bufs(B_FILES, BITMAP_BLOCKS);
+        data.fill(0);
         for ino in 1..self.inodes_end() {
             let n = Inode::of(ino);
             if n.is_free() {
                 continue;
             }
+            let file = n.kind() == KIND_FILE;
+            let mut mark_data = |b: u64, bad: &mut Option<(&str, u64)>| {
+                let at = b as usize / 8;
+                let again = (DATA..self.blocks).contains(&b) && data[at] & 1 << (b % 8) != 0;
+                if !(file && again && self.shared_at(b).is_some()) {
+                    mark(b, bad);
+                    if file && (DATA..self.blocks).contains(&b) {
+                        data[at] |= 1 << (b % 8);
+                    }
+                }
+            };
             match n.kind() {
                 KIND_FILE => files += 1,
                 KIND_LINK => {
@@ -1722,17 +1857,17 @@ impl Fs {
             }
             for i in 0..DIRECT {
                 if n.ptr(i) != 0 {
-                    mark(n.ptr(i), &mut bad);
+                    mark_data(n.ptr(i), &mut bad);
                 }
             }
             let ind = n.ptr(DIRECT);
             if ind != 0 {
-                mark(ind, &mut bad);
+                mark_data(ind, &mut bad);
                 read_block(ind, B_IND);
                 for i in 0..PER_IND as usize {
                     let b = u32_at(buf(B_IND), 4 * i);
                     if b != 0 {
-                        mark(b, &mut bad);
+                        mark_data(b, &mut bad);
                     }
                 }
             }
@@ -1846,6 +1981,7 @@ impl Fs {
             }
             tx.reset();
             self.reload();
+            self.count_shares();
         }
         reply(r)
     }
@@ -1915,9 +2051,13 @@ impl Fs {
             self.close(tx);
             let mut grant = None;
             let answer = if badge & LEASE_BIT != 0 {
-                self.leased(tx, badge, m, lent)
+                let r = self.leased(tx, badge, m, lent);
+                // What a clone changed is on the disk before its answer.
+                self.close(tx);
+                r
             } else if m[0] == fs::LEASE {
-                reply(self.lease(badge & 0xffff, m, lent).map(|(id, cap)| {
+                let borrower = badge >> 16 & 0xffff;
+                reply(self.lease(badge & 0xffff, borrower, m, lent).map(|(id, cap)| {
                     grant = Some(cap);
                     [id, 0, 0]
                 }))
@@ -2005,7 +2145,7 @@ impl Fs {
     // ---- leases ----
 
     /// `LEASE`: the reply's words and the capability to grant.
-    fn lease(&mut self, c: u64, m: [u64; 4], lent: bool) -> R<(u64, u64)> {
+    fn lease(&mut self, c: u64, borrower: u64, m: [u64; 4], lent: bool) -> R<(u64, u64)> {
         let io = if lent { Io::Lent } else { Io::None };
         let path = Fs::take_path(m[1], io)?;
         if m[2] == 0 {
@@ -2043,6 +2183,7 @@ impl Fs {
             owner: c,
             dir: dir.handle(),
             until: now.saturating_add(m[2]),
+            borrower,
         });
         Ok((badge, cap))
     }
@@ -2054,8 +2195,8 @@ impl Fs {
         syscall(Syscall::CapDelete, LEASE_SLOTS + at as u64, [0; 4]);
     }
 
-    /// A call through a lent capability: reading under its directory, and
-    /// nothing else.
+    /// A call through a lent capability: reading under its directory,
+    /// cloning from it into the borrower's container, and nothing else.
     fn leased(&mut self, tx: &mut Tx, badge: u64, m: [u64; 4], lent: bool) -> [u64; 4] {
         let lease = self
             .leases
@@ -2066,6 +2207,7 @@ impl Fs {
         let allowed = match m[0] {
             fs::OPEN => m[2] & !(fs::DIRECTORY | fs::NOFOLLOW) == 0,
             fs::READ | fs::STAT | fs::READDIR | fs::READLINK => true,
+            fs::CLONE => lease.is_some_and(|l| l.borrower != 0),
             _ => false,
         };
         // The directory, unless it has been removed since.
@@ -2073,11 +2215,81 @@ impl Fs {
         let Some((owner, dir)) = dir.filter(|_| allowed) else {
             return reply(Err(Status::Denied));
         };
-        self.view = Some(dir.ino);
         let io = if lent { Io::Lent } else { Io::None };
+        if m[0] == fs::CLONE {
+            let borrower = lease.map_or(0, |l| l.borrower);
+            return self.clone_file(tx, (owner, dir.ino), borrower, m, io);
+        }
+        self.view = Some(dir.ino);
         let r = self.op(tx, owner, m, io);
         self.view = None;
         r
+    }
+
+    /// `CLONE`: a new file in container `to` sharing the blocks of one in
+    /// the directory lent by `from`, undone whole if it fails half-way.
+    fn clone_file(&mut self, tx: &mut Tx, from: (u64, u64), to: u64, m: [u64; 4], io: Io) -> [u64; 4] {
+        let touched = tx.touched;
+        let r = self.try_clone(tx, from, to, m, io);
+        if r.is_err() && tx.touched != touched {
+            tx.reset();
+            self.reload();
+            self.count_shares();
+        }
+        reply(r.map(|_| [0; 3]))
+    }
+
+    fn try_clone(&mut self, tx: &mut Tx, from: (u64, u64), to: u64, m: [u64; 4], io: Io) -> R<()> {
+        let len = m[1].checked_add(m[2]).ok_or(Status::Invalid)?;
+        let paths = Fs::take_path(len, io)?;
+        let (source, dest) = paths.split_at(m[1] as usize);
+        // The source, seen as the borrower sees it.
+        self.view = Some(from.1);
+        let found = self.root(from.0).ok_or(Status::NotFound).and_then(|root| {
+            match self.walk(root, source, false, B_WALK)? {
+                Walked::Dir(_) => Err(Status::IsDir),
+                Walked::Entry(d, name) => self.lookup(d, name).ok_or(Status::NotFound),
+            }
+        });
+        self.view = None;
+        let src = Inode::of(found?.ino);
+        match src.kind() {
+            KIND_FILE => {}
+            KIND_DIR => return Err(Status::IsDir),
+            _ => return Err(Status::TooManyLinks),
+        }
+        // Larger files are not cloned; the caller copies them.
+        let mut blocks = 0;
+        self.sharable(src, |_| blocks += 1);
+        if src.size() > (DIRECT + PER_IND) * fs::BLOCK || self.nshared.get() + blocks > MAX_SHARED {
+            return Err(Status::NoSpace);
+        }
+        let root = self.root(to).ok_or(Status::NotFound)?;
+        let (dir, name) = match self.walk(root, dest, true, B_WALK2)? {
+            Walked::Dir(_) => return Err(Status::Exists),
+            Walked::Entry(d, name) => (d, name),
+        };
+        if self.lookup(dir, name).is_some() {
+            return Err(Status::Exists);
+        }
+        let n = self.alloc_inode(tx, to, KIND_FILE, dir.ino)?;
+        self.add_entry(tx, dir, name, n)?;
+        for i in 0..DIRECT {
+            n.set_ptr(i, src.ptr(i));
+        }
+        let ind = src.ptr(DIRECT);
+        if ind != 0 {
+            // An indirect block of its own, so that either file's can change.
+            let own = self.alloc(tx, n.ino)?;
+            tx.get(own, true);
+            read_block(ind, in_group(own).unwrap());
+            n.set_ptr(DIRECT, own);
+        }
+        n.set_size(src.size());
+        tx.inode(n);
+        // Last, when nothing can fail: counted as the files now hold them.
+        self.sharable(src, |b| self.share(b));
+        Ok(())
     }
 
     // ---- rings ----

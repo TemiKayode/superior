@@ -243,6 +243,8 @@ fn main() -> ExitCode {
                         .and_then(|_| image_with(false, a, "assist"))
                         .and_then(|img| assist_test(&img))
                         .and_then(|_| card_test(a))
+                        .and_then(|_| image_with(false, a, "cow"))
+                        .and_then(|img| cow_test(&img))
                         .and_then(|_| image_with(false, a, "reboot"))
                         .and_then(|img| reboot_test(&img))
                         .and_then(|_| fs_test(a, "virtio-blk"))
@@ -346,6 +348,7 @@ fn main() -> ExitCode {
         Some("lease-test") => image_with(false, arch, "fs-lease").and_then(|img| lease_test(&img)),
         Some("assist-test") => image_with(false, arch, "assist").and_then(|img| assist_test(&img)),
         Some("card-test") => card_test(arch),
+        Some("cow-test") => image_with(false, arch, "cow").and_then(|img| cow_test(&img)),
         Some("memory-test") => {
             image_with(false, arch, "memory").and_then(|img| memory_test(&img))
         }
@@ -356,7 +359,7 @@ fn main() -> ExitCode {
         }
         Some("bench") => image(false, Arch::X86_64).and_then(|img| bench(&img)),
         _ => Err(
-            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | lease-test | assist-test | card-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
+            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | lease-test | assist-test | card-test | cow-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
                 .into(),
         ),
     });
@@ -3346,7 +3349,7 @@ fn image_sealed(
         Some(test_disk()?)
     } else if manifest == "fuzz-fs" {
         Some(root().join("target").join("fuzz-fs-disk.img"))
-    } else if matches!(manifest, "fs-lease" | "assist" | "card") {
+    } else if matches!(manifest, "fs-lease" | "assist" | "card" | "cow") {
         Some(root().join("target").join("fs-lease-disk.img"))
     } else if fs {
         Some(fs_disk())
@@ -3366,7 +3369,7 @@ fn image_sealed(
         arch,
         sel4: false,
         disk,
-        writable: fs || matches!(manifest, "fuzz-fs" | "fs-lease" | "assist" | "card" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
+        writable: fs || matches!(manifest, "fuzz-fs" | "fs-lease" | "assist" | "card" | "cow" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
         driver,
         isolated: manifest == "fuzz-net",
         net: matches!(manifest, "fuzz-net" | "net" | "tcp" | "update" | "suspend" | "linux" | "linux-verify") || linux_nic(manifest).is_some(),
@@ -9656,6 +9659,7 @@ fn assist_test(img: &Image) -> Result<(), String> {
     let out = run_to_exit(img, Duration::from_secs(300))?;
     let steps = [
         "[pass] assist: the assistant stages the lent photos, but no link out",
+        "[pass] assist: copy on write: the preview keeps what it took",
         "[pass] assist: the preview is read-only",
         "[pass] assist: nothing is in the album yet",
         "[pass] assist: left: the preview is gone and the album as it was",
@@ -9675,6 +9679,44 @@ fn assist_test(img: &Image) -> Result<(), String> {
         }
     }
     println!("== assistant test passed ({})", img.arch.name());
+    Ok(())
+}
+
+/// Boots `boot/cow.manifest` on an empty disk: files cloned out of a lent
+/// folder share their blocks until written, across a restart of the
+/// filesystem server, and every block comes back.
+fn cow_test(img: &Image) -> Result<(), String> {
+    println!("== copy-on-write test on {}", img.path.display());
+    let disk = root().join("target").join("fs-lease-disk.img");
+    std::fs::File::create(&disk)
+        .and_then(|f| f.set_len(1 << 30))
+        .map_err(|e| format!("writing {}: {e}", disk.display()))?;
+    let out = run_to_exit(img, Duration::from_secs(300))?;
+    let steps = [
+        "[pass] cow: no borrower, no clone",
+        "[pass] cow: cloned both",
+        "[pass] cow: writing the original leaves its clone",
+        "[pass] cow: writing the clone leaves the original",
+        "[pass] cow: cutting the clone short",
+        "[pass] cow: the server killed",
+        "[pass] cow: with the originals gone and their room reused, the clones hold",
+        "[pass] cow: every block given back",
+        "cow: done (0 failed)",
+    ];
+    if let Err(step) = find_in_order(&out, &steps) {
+        let fails: Vec<&str> = out.lines().filter(|l| l.contains("[fail]") || l.contains("faulted") || l.contains("check")).take(20).collect();
+        return Err(format!("copy-on-write test: missing (in order) {step:?}; failures:\n{}", fails.join("\n")));
+    }
+    // The server is killed once; it must count the shared blocks again.
+    if out.matches("fs: check: ").count() < 2 {
+        return Err("copy-on-write test: the server did not check the disk again".into());
+    }
+    for bad in ["[fail]", "check FAILED", "panic"] {
+        if let Some(line) = out.lines().find(|l| l.contains(bad)) {
+            return Err(format!("copy-on-write test: log contains {bad:?}: {line}"));
+        }
+    }
+    println!("== copy-on-write test passed ({})", img.arch.name());
     Ok(())
 }
 

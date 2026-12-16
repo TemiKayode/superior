@@ -90,6 +90,7 @@ component card
   uses window 0
   uses fs 4
   uses assist 5
+  lends assistant 6
   cspace 8
   # Its window, 320x200 at 32 bits (63 pages), frames and a notification.
   memory 21

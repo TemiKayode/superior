@@ -122,6 +122,7 @@ pub fn admit_replacing<'a>(
                 CapKind::Untyped(_) => return no("more memory than an app may have", name),
                 CapKind::Provides(s) => return no("provides a service", s),
                 CapKind::Manages(s) => return no("asks to manage a service", s),
+                CapKind::Lends(b) => return no("asks to lend to a component", b),
                 CapKind::Device(d) => return no("asks for a device", d),
                 CapKind::Control | CapKind::State | CapKind::Shared(_) | CapKind::Spare | CapKind::Root => {
                     return no("asks for a manager privilege", name);

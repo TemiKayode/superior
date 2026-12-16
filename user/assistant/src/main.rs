@@ -66,7 +66,7 @@ fn clear(f: &Frames, lease: &mut Option<u64>) -> Result<(), Status> {
 /// `STAGE`.
 fn copy(f: &Frames, lease: &mut Option<u64>) -> Result<tree::Copied, Status> {
     clear(f, lease)?;
-    let done = f.copy(SOURCE, b"", FS, STAGED)?;
+    let done = f.fork(SOURCE, FS, STAGED)?;
     f.data.bytes()[..STAGED.len()].copy_from_slice(STAGED);
     let x = CapTransfer {
         grant: Some(f.data.slot as u16),
@@ -100,8 +100,8 @@ pub extern "C" fn _start(_: u64) -> ! {
             [assist::COPY, assist::VERSION, ..] if r.cap.is_some() => match copy(&f, &mut lease) {
                 Ok(d) => {
                     print_line(format_args!(
-                        "assistant: staged {} files and {} folders, left {} links",
-                        d.files, d.folders, d.skipped
+                        "assistant: staged {} files ({} shared) and {} folders, left {} links",
+                        d.files, d.shared, d.folders, d.skipped
                     ));
                     grant = Some(STAGE as u16);
                     [Status::Ok as u64, d.files, d.folders, d.skipped]

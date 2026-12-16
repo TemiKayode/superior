@@ -45,5 +45,6 @@ component owner
   priority 7
   uses fs 0
   uses assist 1
+  lends assistant 9
   control 2
   untyped 16 3

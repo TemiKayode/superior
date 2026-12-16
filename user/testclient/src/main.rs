@@ -81,6 +81,7 @@ macro_rules! say {
 }
 
 mod assist;
+mod cow;
 mod fuzz;
 mod fuzz_display;
 mod fuzz_fs;
@@ -6044,6 +6045,7 @@ pub extern "C" fn _start(role: u64) -> ! {
         51 => lease::owner(),
         52 => lease::borrower(),
         53 => assist::owner(),
+        55 => cow::client(),
         _ => probe(),
     }
 }

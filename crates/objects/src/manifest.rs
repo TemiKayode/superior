@@ -149,6 +149,10 @@ pub enum CapKind<'a> {
     /// manager holds the originals, so when either side is restarted only
     /// its own copies go, and the other side's mappings stay.
     Shared(u8),
+    /// `lends <component> <slot>`: an endpoint to the filesystem server
+    /// badged, by the manager, with the one component files may be cloned
+    /// to from folders lent through it (`fs::CLONE`).
+    Lends(&'a str),
     /// The rest of RAM: the untyped blocks the kernel gave the manager as
     /// spare (`root::SPARE`), each made over whole into the component's
     /// slots from this one on, as many as there are. For the Memory
@@ -549,6 +553,10 @@ impl<'a> Manifest<'a> {
                     let s = arg("provides needs a service name")?;
                     Some((CapKind::Provides(s), arg("provides needs a slot")?))
                 }
+                "lends" => {
+                    let b = arg("lends needs a borrower")?;
+                    Some((CapKind::Lends(b), arg("lends needs a slot")?))
+                }
                 "uses" => {
                     let s = arg("uses needs a service name")?;
                     Some((CapKind::Uses(s), arg("uses needs a slot")?))
@@ -658,6 +666,9 @@ impl<'a> Manifest<'a> {
                     }
                     CapKind::Provides(s) if self.provider(s) != Some(i) => {
                         return Err(err("service provided twice", s));
+                    }
+                    CapKind::Lends(b) if self.provider("fs").is_none() || !self.iter().any(|(_, c)| c.name == b) => {
+                        return Err(err("no filesystem or no such borrower", b));
                     }
                     _ => {}
                 }

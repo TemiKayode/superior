@@ -988,7 +988,8 @@ pub mod fs {
     /// `[status, lease]` and a capability to this server through which the
     /// directory is all there is: paths are relative to it, no link or
     /// handle leads out of it, and only `OPEN` (without `CREATE` or
-    /// `TRUNC`), `READ`, `STAT`, `READDIR` and `READLINK` are served;
+    /// `TRUNC`), `READ`, `STAT`, `READDIR`, `READLINK` and `CLONE` (below)
+    /// are served;
     /// everything else, and every call once the lease is over, is
     /// `Denied`. The lease follows the directory if it is moved, and is
     /// over when it is removed, when its time is up, at `END_LEASE`, or
@@ -999,6 +1000,18 @@ pub mod fs {
     /// its capability and every copy. `NotFound` if it is not the
     /// caller's, or over already.
     pub const END_LEASE: u64 = 18;
+
+    /// `[CLONE, from length, to length]`, granted frame holding both paths
+    /// back to back, through a leased capability only: makes file `to` in
+    /// the borrower's container with what file `from` of the lent
+    /// directory holds, sharing its blocks until either file writes one
+    /// (copy on write). The borrower is the component the manager named in
+    /// the capability the lease was made through (`lends`); `Denied` if it
+    /// named none. `to` must not exist (`Exists`), and the borrower's
+    /// container must have the folders it is in. `IsDir` for a folder,
+    /// `TooManyLinks` for a link, `NoSpace` for a file past about 4 MiB
+    /// or if too many blocks are shared: the caller copies it instead.
+    pub const CLONE: u64 = 19;
 
     /// `[RING_ATTACH, page]` with page `page` of the caller's ring granted
     /// (pages 0 to [`ring::PAGES`] - 1, in order; page 0 drops a ring the
