@@ -799,6 +799,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "superior-hello"
+version = "0.1.0"
+dependencies = [
+ "superior-objects",
+ "superior-sys",
+]
+
+[[package]]
 name = "superior-hid"
 version = "0.1.0"
 dependencies = [

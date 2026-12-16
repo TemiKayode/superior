@@ -247,6 +247,8 @@ fn main() -> ExitCode {
                         .and_then(|img| cow_test(&img))
                         .and_then(|_| image_with(false, a, "sched"))
                         .and_then(|img| sched_test(&img))
+                        .and_then(|_| image_with(false, a, "hello"))
+                        .and_then(|img| hello_test(&img))
                         .and_then(|_| image_with(false, a, "reboot"))
                         .and_then(|img| reboot_test(&img))
                         .and_then(|_| fs_test(a, "virtio-blk"))
@@ -351,6 +353,7 @@ fn main() -> ExitCode {
         Some("assist-test") => image_with(false, arch, "assist").and_then(|img| assist_test(&img)),
         Some("card-test") => card_test(arch),
         Some("sched-test") => image_with(false, arch, "sched").and_then(|img| sched_test(&img)),
+        Some("hello-test") => image_with(false, arch, "hello").and_then(|img| hello_test(&img)),
         Some("cow-test") => image_with(false, arch, "cow").and_then(|img| cow_test(&img)),
         Some("memory-test") => {
             image_with(false, arch, "memory").and_then(|img| memory_test(&img))
@@ -362,7 +365,7 @@ fn main() -> ExitCode {
         }
         Some("bench") => image(false, Arch::X86_64).and_then(|img| bench(&img)),
         _ => Err(
-            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | lease-test | assist-test | card-test | cow-test | sched-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
+            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | lease-test | assist-test | card-test | cow-test | sched-test | hello-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
                 .into(),
         ),
     });
@@ -3068,6 +3071,7 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         ("card", "superior-card"),
         ("sentinel", "superior-sentinel"),
         ("sps", "superior-sps"),
+        ("hello", "superior-hello"),
         // Need Linux's source and the build container: only where used.
         ("lde-8139cp", "superior-lde-8139cp"),
         ("lde-e100", "superior-lde-e100"),
@@ -3090,6 +3094,9 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
             continue;
         }
         if name == "sps" && manifest != "sched" {
+            continue;
+        }
+        if name == "hello" && manifest != "hello" {
             continue;
         }
         if name == "sentinel" && !matches!(manifest, "assist" | "fuzz-assist") {
@@ -9772,6 +9779,22 @@ fn sched_test(img: &Image) -> Result<(), String> {
         println!("   {}", line.trim());
     }
     println!("== scheduling policy test passed ({})", img.arch.name());
+    Ok(())
+}
+
+/// Boots `boot/hello.manifest`, the SDK's example (`docs/sdk.md`).
+fn hello_test(img: &Image) -> Result<(), String> {
+    println!("== SDK example test on {}", img.path.display());
+    let out = run_to_exit(img, Duration::from_secs(120))?;
+    let steps = [
+        "[pass] hello: the service said \"hello, Superior\"",
+        "[pass] hello: a call with no frame is refused",
+    ];
+    check_log("SDK example test", &out, &steps)?;
+    if out.contains("faulted") {
+        return Err("SDK example test: a component faulted".into());
+    }
+    println!("== SDK example test passed ({})", img.arch.name());
     Ok(())
 }
 

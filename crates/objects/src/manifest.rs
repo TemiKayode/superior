@@ -56,6 +56,12 @@
 //!                           # (`crate::package`)
 //!   launch-control          # may start `start launch` components
 //!                           # (`crate::interfaces::launch`)
+//!   lends client 6          # an endpoint to the filesystem server through
+//!                           # which folders lent may be cloned by `client`
+//!                           # (`fs::CLONE`)
+//!   scheduling-control      # may ask the manager to change the budgets of
+//!                           # governed components (`sched`)
+//!   governed                # accepts such changes (needs a `budget`)
 //! ```
 //!
 //! Before any component, `system block` says the rest of the system is in
