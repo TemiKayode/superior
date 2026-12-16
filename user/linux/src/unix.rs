@@ -11,7 +11,7 @@
 
 /// Sockets at once, the bytes a socket's buffer holds, messages with
 /// descriptors in flight to a socket, and descriptors a message carries.
-pub const MAX_UNIX: usize = 16;
+pub const MAX_UNIX: usize = 64;
 pub const BUF: usize = 2048;
 pub const MAX_RIGHTS: usize = 8;
 pub const RIGHTS_FDS: usize = 8;
