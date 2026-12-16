@@ -230,8 +230,7 @@ fn main() -> ExitCode {
                         .and_then(|img| drivers_test(&img))
                         .and_then(|_| image_with(false, a, "memory"))
                         .and_then(|img| memory_test(&img))
-                        .and_then(|_| image_with(false, a, "fuzz"))
-                        .and_then(|img| fuzz_test(&img))
+                        .and_then(|_| fuzz_tests(a))
                         .and_then(|_| image_with(false, a, "reboot"))
                         .and_then(|img| reboot_test(&img))
                         .and_then(|_| fs_test(a, "virtio-blk"))
@@ -331,7 +330,7 @@ fn main() -> ExitCode {
         Some("ab-test") => ab_test(arch),
         Some("update-test") => update_test(arch),
         Some("packages-test") => packages_test(arch),
-        Some("fuzz-test") => image_with(false, arch, "fuzz").and_then(|img| fuzz_test(&img)),
+        Some("fuzz-test") => fuzz_tests(arch),
         Some("memory-test") => {
             image_with(false, arch, "memory").and_then(|img| memory_test(&img))
         }
@@ -3120,6 +3119,8 @@ fn image_sealed(
     let fs = manifest.starts_with("fs");
     let disk = if matches!(manifest, "drivers" | "suspend" | "fuzz") {
         Some(test_disk()?)
+    } else if manifest == "fuzz-fs" {
+        Some(root().join("target").join("fuzz-fs-disk.img"))
     } else if fs {
         Some(fs_disk())
     } else if manifest.starts_with("linux") {
@@ -3138,7 +3139,7 @@ fn image_sealed(
         arch,
         sel4: false,
         disk,
-        writable: fs || matches!(manifest, "ab" | "update" | "packages" | "linux" | "linux-verify"),
+        writable: fs || matches!(manifest, "fuzz-fs" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
         driver,
         net: matches!(manifest, "net" | "tcp" | "update" | "suspend" | "linux" | "linux-verify") || linux_nic(manifest).is_some(),
         linux_nic: linux_nic(manifest).map(|l| l.1),
@@ -9213,6 +9214,45 @@ fn memory_test(img: &Image) -> Result<(), String> {
         }
     }
     println!("== Memory Server test passed ({})", img.arch.name());
+    Ok(())
+}
+
+/// The two fuzzing boots: the services, then the filesystem server.
+fn fuzz_tests(arch: Arch) -> Result<(), String> {
+    fuzz_test(&image_with(false, arch, "fuzz")?)?;
+    fuzz_fs_test(&image_with(false, arch, "fuzz-fs")?)
+}
+
+/// Boots `boot/fuzz-fs.manifest` on an empty disk: the fuzzer (testclient
+/// arg 47) calls the filesystem server, which must neither crash nor
+/// change a file the fuzzer never names.
+fn fuzz_fs_test(img: &Image) -> Result<(), String> {
+    println!("== filesystem fuzz test on {}", img.path.display());
+    let disk = root().join("target").join("fuzz-fs-disk.img");
+    std::fs::File::create(&disk)
+        .and_then(|f| f.set_len(1 << 30))
+        .map_err(|e| format!("writing {}: {e}", disk.display()))?;
+    let out = run_to_exit(img, Duration::from_secs(600))?;
+    let steps = [
+        "fs: formatting",
+        "[pass] fuzz-fs: keep/canary written",
+        "fuzz-fs: fs: ok ",
+        "fuzz-fs: done (0 failed)",
+        "[cm] fuzzer asked to shut down (pass)",
+    ];
+    if let Err(step) = find_in_order(&out, &steps) {
+        let fails: Vec<&str> = out.lines().filter(|l| l.contains("[fail]") || l.contains("faulted")).take(20).collect();
+        return Err(format!("filesystem fuzz test: missing (in order) {step:?}; failures:\n{}", fails.join("\n")));
+    }
+    for bad in ["[fail]", "faulted", "panic", "restarting"] {
+        if let Some(line) = out.lines().find(|l| l.contains(bad)) {
+            return Err(format!("filesystem fuzz test: log contains {bad:?}: {line}"));
+        }
+    }
+    for line in out.lines().filter(|l| l.contains("fuzz-fs: ")) {
+        println!("   {}", line.trim());
+    }
+    println!("== filesystem fuzz test passed ({})", img.arch.name());
     Ok(())
 }
 
