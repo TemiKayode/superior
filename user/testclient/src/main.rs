@@ -84,6 +84,7 @@ mod fuzz;
 mod fuzz_display;
 mod fuzz_fs;
 mod fuzz_net;
+mod lease;
 
 fn client() -> ! {
     let mut failures = 0;
@@ -6038,6 +6039,8 @@ pub extern "C" fn _start(role: u64) -> ! {
         48 => fuzz_net::fuzzer(),
         49 => fuzz_display::windows(),
         50 => fuzz_display::gpu(),
+        51 => lease::owner(),
+        52 => lease::borrower(),
         _ => probe(),
     }
 }

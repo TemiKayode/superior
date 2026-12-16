@@ -234,6 +234,8 @@ fn main() -> ExitCode {
                         .and_then(|_| image_with(false, a, "memory"))
                         .and_then(|img| memory_test(&img))
                         .and_then(|_| fuzz_tests(a))
+                        .and_then(|_| image_with(false, a, "fs-lease"))
+                        .and_then(|img| lease_test(&img))
                         .and_then(|_| image_with(false, a, "reboot"))
                         .and_then(|img| reboot_test(&img))
                         .and_then(|_| fs_test(a, "virtio-blk"))
@@ -334,6 +336,7 @@ fn main() -> ExitCode {
         Some("update-test") => update_test(arch),
         Some("packages-test") => packages_test(arch),
         Some("fuzz-test") => fuzz_tests(arch),
+        Some("lease-test") => image_with(false, arch, "fs-lease").and_then(|img| lease_test(&img)),
         Some("memory-test") => {
             image_with(false, arch, "memory").and_then(|img| memory_test(&img))
         }
@@ -343,7 +346,7 @@ fn main() -> ExitCode {
         }
         Some("bench") => image(false, Arch::X86_64).and_then(|img| bench(&img)),
         _ => Err(
-            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
+            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | lease-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
                 .into(),
         ),
     });
@@ -3124,6 +3127,8 @@ fn image_sealed(
         Some(test_disk()?)
     } else if manifest == "fuzz-fs" {
         Some(root().join("target").join("fuzz-fs-disk.img"))
+    } else if manifest == "fs-lease" {
+        Some(root().join("target").join("fs-lease-disk.img"))
     } else if fs {
         Some(fs_disk())
     } else if manifest.starts_with("linux") {
@@ -3142,7 +3147,7 @@ fn image_sealed(
         arch,
         sel4: false,
         disk,
-        writable: fs || matches!(manifest, "fuzz-fs" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
+        writable: fs || matches!(manifest, "fuzz-fs" | "fs-lease" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
         driver,
         isolated: manifest == "fuzz-net",
         net: matches!(manifest, "fuzz-net" | "net" | "tcp" | "update" | "suspend" | "linux" | "linux-verify") || linux_nic(manifest).is_some(),
@@ -9223,6 +9228,39 @@ fn memory_test(img: &Image) -> Result<(), String> {
         }
     }
     println!("== Memory Server test passed ({})", img.arch.name());
+    Ok(())
+}
+
+/// Boots `boot/fs-lease.manifest` on an empty disk: one component lends a
+/// folder to another, which has no other way to the filesystem.
+fn lease_test(img: &Image) -> Result<(), String> {
+    println!("== folder lease test on {}", img.path.display());
+    let disk = root().join("target").join("fs-lease-disk.img");
+    std::fs::File::create(&disk)
+        .and_then(|f| f.set_len(1 << 30))
+        .map_err(|e| format!("writing {}: {e}", disk.display()))?;
+    let out = run_to_exit(img, Duration::from_secs(300))?;
+    let steps = [
+        "[pass] lease: the folder lent",
+        "[pass] lease: borrower: no link or path leads out",
+        "[pass] lease: borrower: guessing handles finds 7",
+        "[pass] lease: borrower: nothing changes, and it cannot lend on",
+        "[pass] lease: the borrower reads the folder, and nothing else",
+        "[pass] lease: a file moved out of the folder is out of the lease",
+        "[pass] lease: the borrower's capability is gone",
+        "[pass] lease: the lease is over when its time is up",
+        "lease: done (0 failed)",
+    ];
+    if let Err(step) = find_in_order(&out, &steps) {
+        let fails: Vec<&str> = out.lines().filter(|l| l.contains("[fail]") || l.contains("faulted")).take(20).collect();
+        return Err(format!("folder lease test: missing (in order) {step:?}; failures:\n{}", fails.join("\n")));
+    }
+    for bad in ["[fail]", "faulted", "panic", "restarting"] {
+        if let Some(line) = out.lines().find(|l| l.contains(bad)) {
+            return Err(format!("folder lease test: log contains {bad:?}: {line}"));
+        }
+    }
+    println!("== folder lease test passed ({})", img.arch.name());
     Ok(())
 }
 

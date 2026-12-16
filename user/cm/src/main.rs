@@ -359,7 +359,11 @@ impl<'a> Manager<'a> {
             let r = match cap.kind {
                 CapKind::Provides(s) => {
                     let ep = SERVICES + self.service_index(s).unwrap() as u64;
-                    to.copy(slot, ep, READ | WRITE | GRANT_REPLY, 0)
+                    // The filesystem server mints leases from its
+                    // endpoint, which callers must be able to lend
+                    // frames through.
+                    let grant = if s == "fs" { GRANT } else { 0 };
+                    to.copy(slot, ep, READ | WRITE | GRANT_REPLY | grant, 0)
                 }
                 CapKind::Uses(s) | CapKind::Manages(s) => {
                     let ep = SERVICES + self.service_index(s).unwrap() as u64;
