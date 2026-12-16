@@ -101,7 +101,7 @@ pub fn admit_replacing<'a>(
         if c.start != Start::Boot {
             return no("an app starts when it is installed", name);
         }
-        if c.injector || c.power || c.power_control || c.update_control || c.install_control || c.launch_control {
+        if c.injector || c.power || c.power_control || c.update_control || c.install_control || c.launch_control || c.schedule_control || c.governed {
             return no("asks for a manager privilege", name);
         }
         if c.heap_pages > 0 || c.quota_pages > 0 {

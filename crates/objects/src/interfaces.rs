@@ -898,6 +898,36 @@ pub mod record {
     pub const ENDED: u64 = 4;
 }
 
+pub mod sched {
+    //! Budgets for governed components, asked of the Component Manager on
+    //! the control capability.
+
+    /// `[OP_BUDGET, k, budget, period]`, from a component with
+    /// `scheduling-control`: gives the `k`th component marked `governed`
+    /// `budget` ticks of CPU in every `period`, or, both 0, its manifest's.
+    /// The manager's limits: the period 10 to 1000 ticks, the budget at
+    /// least a tenth of it and no more than all of it (`Invalid`
+    /// otherwise). Reply `[status]`; `NotFound` past the last.
+    pub const OP_BUDGET: u64 = 20;
+}
+
+pub mod policy {
+    //! The Scheduler Policy Service (`user/sps`).
+
+    /// `[SET_MODE, mode]`: reply `[status, components it was applied to]`.
+    pub const SET_MODE: u64 = 1;
+    /// `[CUSTOM, budget, period]`: the same, with a budget of the
+    /// caller's, under the manager's limits.
+    pub const CUSTOM: u64 = 2;
+
+    /// Each component's manifest budget.
+    pub const PERFORMANCE: u64 = 1;
+    /// Half the CPU at most.
+    pub const BALANCED: u64 = 2;
+    /// A fifth at most.
+    pub const SAVING: u64 = 3;
+}
+
 pub mod assist {
     //! The assistant (`user/assistant`). A task is given by lending it a
     //! folder (`fs::LEASE`) with the call; it changes nothing of the

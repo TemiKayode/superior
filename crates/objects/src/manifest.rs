@@ -224,6 +224,10 @@ pub struct Component<'a> {
     pub install_control: bool,
     /// May start `start launch` components.
     pub launch_control: bool,
+    /// May ask the manager to change governed components' CPU budgets.
+    pub schedule_control: bool,
+    /// Accepts such changes to its budget.
+    pub governed: bool,
     /// The icon a launcher shows for it (one of the toolkit's names, or an
     /// image file in its bundle, `superior_objects::image`), if any.
     pub icon: &'a str,
@@ -253,6 +257,8 @@ impl<'a> Component<'a> {
             update_control: false,
             install_control: false,
             launch_control: false,
+            schedule_control: false,
+            governed: false,
             icon: "",
             caps: [None; MAX_CAPS],
         }
@@ -529,6 +535,14 @@ impl<'a> Manifest<'a> {
                     c.install_control = true;
                     None
                 }
+                "scheduling-control" => {
+                    c.schedule_control = true;
+                    None
+                }
+                "governed" => {
+                    c.governed = true;
+                    None
+                }
                 "launch-control" => {
                     c.launch_control = true;
                     None
@@ -650,6 +664,10 @@ impl<'a> Manifest<'a> {
             }
             if c.power && c.provides().next().is_none() {
                 return Err(err("a power component must provide a service", c.name));
+            }
+            // Its budget is changed in a scheduling context of its own.
+            if c.governed && c.budget.is_none() {
+                return Err(err("a governed component needs a budget", c.name));
             }
             // Its heap arrives from the component it is cloned from.
             if c.start == Start::Clone && c.heap_pages == 0 {

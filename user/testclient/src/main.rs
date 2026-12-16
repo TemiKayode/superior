@@ -88,6 +88,7 @@ mod fuzz_display;
 mod fuzz_fs;
 mod fuzz_net;
 mod lease;
+mod sched;
 
 fn client() -> ! {
     let mut failures = 0;
@@ -6048,6 +6049,7 @@ pub extern "C" fn _start(role: u64) -> ! {
         53 => assist::owner(),
         55 => cow::client(),
         56 => fuzz_assist::fuzzer(),
+        57 => sched::client(),
         _ => probe(),
     }
 }

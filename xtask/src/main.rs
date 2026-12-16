@@ -245,6 +245,8 @@ fn main() -> ExitCode {
                         .and_then(|_| card_test(a))
                         .and_then(|_| image_with(false, a, "cow"))
                         .and_then(|img| cow_test(&img))
+                        .and_then(|_| image_with(false, a, "sched"))
+                        .and_then(|img| sched_test(&img))
                         .and_then(|_| image_with(false, a, "reboot"))
                         .and_then(|img| reboot_test(&img))
                         .and_then(|_| fs_test(a, "virtio-blk"))
@@ -348,6 +350,7 @@ fn main() -> ExitCode {
         Some("lease-test") => image_with(false, arch, "fs-lease").and_then(|img| lease_test(&img)),
         Some("assist-test") => image_with(false, arch, "assist").and_then(|img| assist_test(&img)),
         Some("card-test") => card_test(arch),
+        Some("sched-test") => image_with(false, arch, "sched").and_then(|img| sched_test(&img)),
         Some("cow-test") => image_with(false, arch, "cow").and_then(|img| cow_test(&img)),
         Some("memory-test") => {
             image_with(false, arch, "memory").and_then(|img| memory_test(&img))
@@ -359,7 +362,7 @@ fn main() -> ExitCode {
         }
         Some("bench") => image(false, Arch::X86_64).and_then(|img| bench(&img)),
         _ => Err(
-            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | lease-test | assist-test | card-test | cow-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
+            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | lease-test | assist-test | card-test | cow-test | sched-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
                 .into(),
         ),
     });
@@ -3064,6 +3067,7 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         ("assistant", "superior-assistant"),
         ("card", "superior-card"),
         ("sentinel", "superior-sentinel"),
+        ("sps", "superior-sps"),
         // Need Linux's source and the build container: only where used.
         ("lde-8139cp", "superior-lde-8139cp"),
         ("lde-e100", "superior-lde-e100"),
@@ -3083,6 +3087,9 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
             continue;
         }
         if name == "card" && manifest != "card" {
+            continue;
+        }
+        if name == "sps" && manifest != "sched" {
             continue;
         }
         if name == "sentinel" && !matches!(manifest, "assist" | "fuzz-assist") {
@@ -9735,6 +9742,36 @@ fn cow_test(img: &Image) -> Result<(), String> {
         }
     }
     println!("== copy-on-write test passed ({})", img.arch.name());
+    Ok(())
+}
+
+/// Boots `boot/sched.manifest`: the share of the CPU a governed component
+/// gets follows the policy's mode, within the manager's limits.
+fn sched_test(img: &Image) -> Result<(), String> {
+    println!("== scheduling policy test on {}", img.path.display());
+    let out = run_to_exit(img, Duration::from_secs(300))?;
+    let steps = [
+        "[pass] sched: unhindered",
+        "[pass] sched: saving",
+        "[pass] sched: balanced",
+        "[pass] sched: the manager refuses",
+        "[pass] sched: a component cannot set its own budget",
+        "[pass] sched: performance again",
+        "sched: done (0 failed)",
+    ];
+    if let Err(step) = find_in_order(&out, &steps) {
+        let fails: Vec<&str> = out.lines().filter(|l| l.contains("[fail]") || l.contains("sps:")).take(20).collect();
+        return Err(format!("scheduling policy test: missing (in order) {step:?}; got:\n{}", fails.join("\n")));
+    }
+    for bad in ["[fail]", "faulted", "panic"] {
+        if let Some(line) = out.lines().find(|l| l.contains(bad)) {
+            return Err(format!("scheduling policy test: log contains {bad:?}: {line}"));
+        }
+    }
+    for line in out.lines().filter(|l| l.contains("[pass] sched")) {
+        println!("   {}", line.trim());
+    }
+    println!("== scheduling policy test passed ({})", img.arch.name());
     Ok(())
 }
 

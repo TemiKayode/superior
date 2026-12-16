@@ -71,7 +71,7 @@ use superior_objects::bundle::{Bundle, BundleError, Signed};
 use superior_objects::image::Image;
 use superior_objects::elf::{Elf, Machine};
 use superior_objects::ab::{self, Record};
-use superior_objects::interfaces::{Status as Reply, block, install, launch, mem, power, update};
+use superior_objects::interfaces::{sched, Status as Reply, block, install, launch, mem, power, update};
 use superior_objects::package;
 use superior_objects::manifest::{CapKind, Component, MANAGER_BADGE, MAX_COMPONENTS, Manifest, Restart, Start};
 use superior_sys::{Ret, USER_BASE, syscall, syscall_x};
@@ -814,6 +814,31 @@ impl<'a> Manager<'a> {
     /// then tells them to resume in manifest order. A component that
     /// refuses to suspend calls the suspend off (those already suspended
     /// resume); one that fails to resume is restarted.
+    /// `sched::OP_BUDGET`: the `k`th governed component's budget, within
+    /// the manager's limits.
+    fn set_budget(&self, k: u64, budget: u64, period: u64) -> Reply {
+        let Some((j, c)) = self.manifest.iter().filter(|(_, c)| c.governed).nth(k as usize) else {
+            return Reply::NotFound;
+        };
+        let Some((own, own_period)) = c.budget else {
+            return Reply::NotFound;
+        };
+        let (budget, period) = match (budget, period) {
+            (0, 0) => (own as u64, own_period as u64),
+            (b, p) if (10..=1000).contains(&p) && b <= p && b * 10 >= p => (b, p),
+            _ => return Reply::Invalid,
+        };
+        // Not running: its context is made with its manifest's budget.
+        if self.status[j] != Status::Running {
+            return Reply::Ok;
+        }
+        let sc = BLOCKS + j as u64 * BLOCK + B_SCHED;
+        match sys(Syscall::SchedControlConfigure, root::SCHED_CONTROL, [sc, budget, period, 0]) {
+            Ok(_) => Reply::Ok,
+            Err(_) => Reply::Denied,
+        }
+    }
+
     fn suspend(&mut self, ticks: u64) -> Reply {
         let mut quiet = [false; MAX_COMPONENTS];
         let mut result = Reply::Ok;
@@ -1838,6 +1863,13 @@ pub extern "C" fn _start(arg: u64) -> ! {
                 say!("{} exited", m.component(i).name);
                 m.stop(i);
                 None
+            }
+            BADGE_REPORT
+                if i < MAX_COMPONENTS
+                    && msg.msg[0] == sched::OP_BUDGET
+                    && m.component(i).schedule_control =>
+            {
+                Some([m.set_budget(msg.msg[1], msg.msg[2], msg.msg[3]) as u64, 0, 0, 0])
             }
             BADGE_REPORT
                 if i < MAX_COMPONENTS

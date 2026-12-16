@@ -1,0 +1,19 @@
+# The scheduling-policy test (cargo xtask sched-test): the Scheduler Policy
+# Service turns modes into the CPU budget of a component that accepts one.
+# See user/sps and user/testclient/src/sched.rs.
+
+component sps
+  image sps
+  priority 10
+  provides policy 0
+  control 1
+  scheduling-control
+
+component client
+  image testclient
+  arg 57
+  priority 5
+  uses policy 0
+  control 1
+  budget 100 100
+  governed
