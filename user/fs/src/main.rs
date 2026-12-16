@@ -136,12 +136,22 @@ const RING_NTFN: u64 = RING_PAGES + MAX_RINGS as u64 * ring::PAGES;
 const DOORBELL: u64 = RING_NTFN + MAX_RINGS as u64;
 /// A capability being granted in a reply.
 const MINT: u64 = DOORBELL + 1;
+/// Each lease's capability, which the lent one is copied from, so that
+/// ending the lease takes back every copy.
+const LEASE_SLOTS: u64 = MINT + 1;
+const MAX_LEASES: usize = 8;
+/// The bit of a leased capability's badge (a client's is its component
+/// number); below it, which lease (bits 0 to 7) and a number no earlier
+/// lease in that place had.
+const LEASE_BIT: u64 = 1 << 48;
 /// Ring `r`'s pages are mapped at `RING_VA + r * RING_STRIDE`.
 const RING_VA: u64 = USER_BASE + 0x7000_0000;
 const RING_STRIDE: u64 = 0x10_0000;
 // Rights masks.
 const READ: u64 = 1;
 const WRITE: u64 = 2;
+const GRANT: u64 = 4;
+const GRANT_REPLY: u64 = 8;
 const ALL: u64 = 0x1f;
 
 // Disk layout, in blocks.
@@ -559,8 +569,25 @@ enum Pend {
     Ring(usize, u64),
 }
 
+/// A directory one client lent (`fs::LEASE`).
+#[derive(Clone, Copy)]
+struct Lease {
+    /// The badge of the capability lent.
+    badge: u64,
+    owner: u64,
+    /// The directory's handle.
+    dir: u64,
+    /// The tick it is over at.
+    until: u64,
+}
+
 struct Fs {
     blocks: u64,
+    leases: [Option<Lease>; MAX_LEASES],
+    /// The last lease's number.
+    lent: u64,
+    /// While a leased call is served: the directory that is all it sees.
+    view: Option<u64>,
     /// Inode blocks that may hold inodes ([`SUPER_INODE_BLOCKS`]).
     ihigh: core::cell::Cell<u64>,
     seq: u64,
@@ -639,6 +666,9 @@ impl Fs {
             commits: 0,
             largest: 0,
             rings: [None; MAX_RINGS],
+            leases: [None; MAX_LEASES],
+            lent: 0,
+            view: None,
             ring_ops: 0,
             wakeups: 0,
             signals: 0,
@@ -1032,6 +1062,9 @@ impl Fs {
     }
 
     fn root(&self, c: u64) -> Option<Inode> {
+        if let Some(top) = self.view {
+            return Some(Inode::of(top));
+        }
         (1..self.inodes_end())
             .map(Inode::of)
             .find(|n| n.container() == c && n.kind() == KIND_DIR && n.is_root())
@@ -1106,7 +1139,25 @@ impl Fs {
         if n.is_free() || n.container() != c || n.generation() != h >> 32 {
             return Err(Status::NotFound);
         }
+        if self.view.is_some_and(|top| !self.within(n, top)) {
+            return Err(Status::NotFound);
+        }
         Ok(n)
+    }
+
+    /// Whether `n` is directory `top` or lies under it.
+    fn within(&self, n: Inode, top: u64) -> bool {
+        let mut at = n;
+        for _ in 0..NINODES {
+            if at.ino == top {
+                return true;
+            }
+            if at.is_root() || at.parent() == 0 {
+                break;
+            }
+            at = Inode::of(at.parent());
+        }
+        false
     }
 
     fn lookup(&self, dir: Inode, name: &[u8]) -> Option<Found> {
@@ -1168,7 +1219,7 @@ impl Fs {
             let c = &buf(wb)[s..e];
             if c == b".." {
                 // Only from a link's target; never above the root.
-                if !dir.is_root() {
+                if dir.ino != root.ino {
                     dir = Inode::of(dir.parent());
                 }
                 continue;
@@ -1858,6 +1909,42 @@ impl Fs {
     /// A call: served into the group and set aside, or (changing the
     /// rings, or granting a capability) alone after it.
     fn call(&mut self, tx: &mut Tx, badge: u64, m: [u64; 4], lent: bool) {
+        // Leases are made, ended and used one at a time, after the group:
+        // a borrower sees only what is on the disk.
+        if badge & LEASE_BIT != 0 || matches!(m[0], fs::LEASE | fs::END_LEASE) {
+            self.close(tx);
+            let mut grant = None;
+            let answer = if badge & LEASE_BIT != 0 {
+                self.leased(tx, badge, m, lent)
+            } else if m[0] == fs::LEASE {
+                reply(self.lease(badge & 0xffff, m, lent).map(|(id, cap)| {
+                    grant = Some(cap);
+                    [id, 0, 0]
+                }))
+            } else {
+                let at = (m[1] & 0xff) as usize;
+                let mine = self.leases.get(at).copied().flatten();
+                match mine.filter(|l| l.badge == m[1] && l.owner == badge & 0xffff) {
+                    Some(_) => {
+                        self.end_lease(at);
+                        reply(Ok([0; 3]))
+                    }
+                    None => reply(Err(Status::NotFound)),
+                }
+            };
+            if lent {
+                syscall(Syscall::CapDelete, LENT, [0; 4]);
+            }
+            let x = CapTransfer {
+                grant: grant.map(|g| g as u16),
+                accept: None,
+            };
+            syscall_x(Syscall::Reply, 0, answer, x);
+            if grant.is_some() {
+                syscall(Syscall::CapDelete, MINT, [0; 4]);
+            }
+            return;
+        }
         let c = badge & 0xffff;
         if c == 0 || matches!(m[0], fs::RING_ATTACH | fs::RING_START | fs::RING_DOORBELL) {
             self.close(tx);
@@ -1913,6 +2000,84 @@ impl Fs {
             },
             _ => (reply(Err(Status::Invalid)), None),
         }
+    }
+
+    // ---- leases ----
+
+    /// `LEASE`: the reply's words and the capability to grant.
+    fn lease(&mut self, c: u64, m: [u64; 4], lent: bool) -> R<(u64, u64)> {
+        let io = if lent { Io::Lent } else { Io::None };
+        let path = Fs::take_path(m[1], io)?;
+        if m[2] == 0 {
+            return Err(Status::Invalid);
+        }
+        let root = self.root(c).ok_or(Status::NotFound)?;
+        let dir = match self.walk(root, path, true, B_WALK)? {
+            Walked::Dir(d) => d,
+            Walked::Entry(d, name) => {
+                let f = self.lookup(d, name).ok_or(Status::NotFound)?;
+                Inode::of(f.ino)
+            }
+        };
+        if dir.kind() != KIND_DIR {
+            return Err(Status::NotDir);
+        }
+        let now = ticks();
+        let at = self
+            .leases
+            .iter()
+            .position(|l| l.is_none_or(|l| l.until <= now))
+            .ok_or(Status::NoSpace)?;
+        self.end_lease(at);
+        // Ticks count from the boot, so a number past them is one that no
+        // lease of an earlier instance of this server had either.
+        self.lent = (self.lent + 1).max(now << 8);
+        let badge = LEASE_BIT | (self.lent & 0xff_ffff_ffff) << 8 | at as u64;
+        let slot = LEASE_SLOTS + at as u64;
+        if syscall(Syscall::CapMint, SERVICE, [slot, WRITE | GRANT | GRANT_REPLY, badge, 0]).status != 0 {
+            return Err(Status::Invalid);
+        }
+        let cap = Fs::mint(slot, WRITE | GRANT | GRANT_REPLY, 0)?;
+        self.leases[at] = Some(Lease {
+            badge,
+            owner: c,
+            dir: dir.handle(),
+            until: now.saturating_add(m[2]),
+        });
+        Ok((badge, cap))
+    }
+
+    /// Ends lease `at`, if one is there: its capability and every copy go.
+    fn end_lease(&mut self, at: usize) {
+        self.leases[at] = None;
+        syscall(Syscall::CapRevoke, LEASE_SLOTS + at as u64, [0; 4]);
+        syscall(Syscall::CapDelete, LEASE_SLOTS + at as u64, [0; 4]);
+    }
+
+    /// A call through a lent capability: reading under its directory, and
+    /// nothing else.
+    fn leased(&mut self, tx: &mut Tx, badge: u64, m: [u64; 4], lent: bool) -> [u64; 4] {
+        let lease = self
+            .leases
+            .get((badge & 0xff) as usize)
+            .copied()
+            .flatten()
+            .filter(|l| l.badge == badge && ticks() < l.until);
+        let allowed = match m[0] {
+            fs::OPEN => m[2] & !(fs::DIRECTORY | fs::NOFOLLOW) == 0,
+            fs::READ | fs::STAT | fs::READDIR | fs::READLINK => true,
+            _ => false,
+        };
+        // The directory, unless it has been removed since.
+        let dir = lease.and_then(|l| Some((l.owner, self.node(l.owner, l.dir).ok()?)));
+        let Some((owner, dir)) = dir.filter(|_| allowed) else {
+            return reply(Err(Status::Denied));
+        };
+        self.view = Some(dir.ino);
+        let io = if lent { Io::Lent } else { Io::None };
+        let r = self.op(tx, owner, m, io);
+        self.view = None;
+        r
     }
 
     // ---- rings ----

@@ -108,9 +108,9 @@ pub fn fuzzer() -> ! {
     for n in 0..CALLS {
         let op = match rng.below(20) {
             0 => rng.word(),
-            1 => 17 + rng.below(40),
+            1 => 19 + rng.below(40),
             2..=5 => fs::OPEN,
-            _ => 1 + rng.below(16),
+            _ => 1 + rng.below(18),
         };
         // The ring's operations are mostly made in order, below.
         if matches!(op, fs::RING_ATTACH | fs::RING_START) && rng.chance(8) {
@@ -131,7 +131,9 @@ pub fn fuzzer() -> ! {
         }
         let mut msg = [op, rng.word(), rng.word(), rng.word()];
         match op {
-            fs::OPEN | fs::MKDIR | fs::UNLINK | fs::READLINK => {
+            // A lease asked for is taken by no one: the server's table
+            // fills, and its entries time out.
+            fs::OPEN | fs::MKDIR | fs::UNLINK | fs::READLINK | fs::LEASE => {
                 let len = path(&mut rng, 0) as u64;
                 if !rng.chance(10) {
                     msg[1] = len;
