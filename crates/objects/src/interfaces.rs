@@ -864,6 +864,22 @@ pub mod launch {
 /// storage, so an acknowledged write survives the server, the driver or
 /// the whole machine stopping at any instant. Every operation is
 /// idempotent, so a client retries one that failed with `PeerRestarted`.
+pub mod assist {
+    //! The assistant (`user/assistant`). A task is given by lending it a
+    //! folder (`fs::LEASE`) with the call; it changes nothing of the
+    //! lender's, and lends its work back for them to take or leave.
+
+    pub const VERSION: u64 = 1;
+    /// `[COPY, VERSION]` with the source folder's lease granted: stages a
+    /// copy of the folder, without its symbolic links. Reply `[status,
+    /// files, folders, links left out]` and, when `Ok`, a read-only lease
+    /// on the staged copy. A new task ends the one before it. On failure
+    /// (`Denied` once the source lease is over) nothing is left staged.
+    pub const COPY: u64 = 1;
+    /// `[DONE]`: ends the staged copy's lease and removes the copy.
+    pub const DONE: u64 = 2;
+}
+
 pub mod fs {
     //! Paths are UTF-8, `/`-separated and relative to the caller's own
     //! container (a leading `/` is allowed); `.` and empty components are

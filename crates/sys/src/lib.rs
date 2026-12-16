@@ -20,6 +20,8 @@
 #[cfg(all(feature = "sel4", target_arch = "aarch64"))]
 mod sel4;
 
+pub mod tree;
+
 use superior_objects::abi::{CapTransfer, Error, MSG_WORDS, SERVICE_UNAVAILABLE, Syscall};
 
 /// What a system call returns.

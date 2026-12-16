@@ -1,0 +1,49 @@
+# The assistant test (cargo xtask assist-test), on an empty disk: the owner
+# of some photos lends them to the assistant, which can reach nothing else
+# of the owner's, and takes or leaves what it stages. See
+# user/testclient/src/assist.rs and user/assistant.
+
+component pcibus
+  image pcibus
+  priority 12
+  cspace 7
+  provides pci 0
+  device pci-config 1
+  device pci-mmio 2
+  device pci-io 88
+  device msi 3
+  device iommu 11
+  untyped 18 12
+
+component virtio-blk
+  image virtio-blk
+  priority 11
+  uses pci 0
+  provides block 1
+  notification 2
+  untyped 17 3
+
+component fs
+  image fs
+  priority 10
+  uses block 0
+  provides fs 1
+  untyped 20 2
+  cspace 9
+  memory 21
+
+component assistant
+  image assistant
+  priority 8
+  uses fs 0
+  provides assist 1
+  untyped 16 2
+
+component owner
+  image testclient
+  arg 53
+  priority 7
+  uses fs 0
+  uses assist 1
+  control 2
+  untyped 16 3

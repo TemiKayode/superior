@@ -1,0 +1,17 @@
+[package]
+name = "superior-assistant"
+description = "The assistant: does one task on a folder lent to it, staging the result for the lender to take or leave."
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "superior-assistant"
+test = false
+bench = false
+
+[dependencies]
+superior-objects = { path = "../../crates/objects" }
+superior-sys = { path = "../../crates/sys" }
