@@ -131,6 +131,9 @@ struct Image {
     /// A virtio network device on QEMU's user-mode network (the network
     /// test).
     net: bool,
+    /// The network is cut off from the host and beyond (the network fuzz
+    /// test).
+    isolated: bool,
     /// The network device is this one instead, for a Linux driver (the
     /// Linux Driver Environment tests).
     linux_nic: Option<&'static str>,
@@ -3141,7 +3144,8 @@ fn image_sealed(
         disk,
         writable: fs || matches!(manifest, "fuzz-fs" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
         driver,
-        net: matches!(manifest, "net" | "tcp" | "update" | "suspend" | "linux" | "linux-verify") || linux_nic(manifest).is_some(),
+        isolated: manifest == "fuzz-net",
+        net: matches!(manifest, "fuzz-net" | "net" | "tcp" | "update" | "suspend" | "linux" | "linux-verify") || linux_nic(manifest).is_some(),
         linux_nic: linux_nic(manifest).map(|l| l.1),
         radio: manifest == "wifi",
         avx: manifest.starts_with("linux"),
@@ -3258,6 +3262,7 @@ fn sel4_image() -> Result<Image, String> {
         writable: false,
         driver: "virtio-blk",
         net: false,
+        isolated: false,
         linux_nic: None,
         radio: false,
         avx: false,
@@ -3820,7 +3825,11 @@ fn qemu_command(img: &Image) -> Command {
             // guest makes fd00:3::5054:ff:fe12:3456 from its MAC). The TCP
             // test's host connects in through 47004 (QEMU forwards IPv4
             // only).
-            "user,id=n0,net=10.0.3.0/24,dhcpstart=10.0.3.30,ipv6-net=fd00:3::/64,hostfwd=tcp:127.0.0.1:47004-:8080",
+            if img.isolated {
+                "user,id=n0,net=10.0.3.0/24,dhcpstart=10.0.3.30,ipv6-net=fd00:3::/64,restrict=on"
+            } else {
+                "user,id=n0,net=10.0.3.0/24,dhcpstart=10.0.3.30,ipv6-net=fd00:3::/64,hostfwd=tcp:127.0.0.1:47004-:8080"
+            },
             "-device",
             // The cards Linux's drivers are for have no MSI: their
             // interrupt is a legacy line. On x86-64 the RTL-8139 sits in
@@ -9217,10 +9226,12 @@ fn memory_test(img: &Image) -> Result<(), String> {
     Ok(())
 }
 
-/// The two fuzzing boots: the services, then the filesystem server.
+/// The three fuzzing boots: the services, the filesystem server, then
+/// the network server and resolver.
 fn fuzz_tests(arch: Arch) -> Result<(), String> {
     fuzz_test(&image_with(false, arch, "fuzz")?)?;
-    fuzz_fs_test(&image_with(false, arch, "fuzz-fs")?)
+    fuzz_fs_test(&image_with(false, arch, "fuzz-fs")?)?;
+    fuzz_net_test(&image_with(false, arch, "fuzz-net")?)
 }
 
 /// Boots `boot/fuzz-fs.manifest` on an empty disk: the fuzzer (testclient
@@ -9253,6 +9264,34 @@ fn fuzz_fs_test(img: &Image) -> Result<(), String> {
         println!("   {}", line.trim());
     }
     println!("== filesystem fuzz test passed ({})", img.arch.name());
+    Ok(())
+}
+
+/// Boots `boot/fuzz-net.manifest` on a restricted network: the fuzzer
+/// (testclient arg 48) calls the network server and the resolver, which
+/// must neither crash nor lose a socket the fuzzer keeps to itself.
+fn fuzz_net_test(img: &Image) -> Result<(), String> {
+    println!("== network fuzz test on {}", img.path.display());
+    let out = run_to_exit(img, Duration::from_secs(900))?;
+    let steps = [
+        "[pass] fuzz-net: an address and the canary socket",
+        "fuzz-net: ok ",
+        "fuzz-net: done (0 failed)",
+        "[cm] fuzzer asked to shut down (pass)",
+    ];
+    if let Err(step) = find_in_order(&out, &steps) {
+        let fails: Vec<&str> = out.lines().filter(|l| l.contains("[fail]") || l.contains("faulted")).take(20).collect();
+        return Err(format!("network fuzz test: missing (in order) {step:?}; failures:\n{}", fails.join("\n")));
+    }
+    for bad in ["[fail]", "faulted", "panic", "restarting"] {
+        if let Some(line) = out.lines().find(|l| l.contains(bad)) {
+            return Err(format!("network fuzz test: log contains {bad:?}: {line}"));
+        }
+    }
+    for line in out.lines().filter(|l| l.contains("fuzz-net: ")) {
+        println!("   {}", line.trim());
+    }
+    println!("== network fuzz test passed ({})", img.arch.name());
     Ok(())
 }
 

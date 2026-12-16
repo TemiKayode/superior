@@ -1,0 +1,53 @@
+# The IPC-interface fuzzer's boot for the network server and the resolver
+# (cargo xtask fuzz-test). QEMU's network is restricted for it, so nothing
+# the fuzzer sends leaves the guest. See user/testclient/src/fuzz_net.rs.
+
+component pcibus
+  image pcibus
+  priority 12
+  cspace 7
+  provides pci 0
+  device pci-config 1
+  device pci-mmio 2
+  device pci-io 88
+  device msi 3
+  device iommu 11
+  untyped 18 12
+
+# No fault injection: a restart would only hide what the fuzzer did.
+component virtio-net
+  image virtio-net
+  priority 11
+  uses pci 0
+  provides nic 1
+  notification 2
+  untyped 16 3
+
+component net
+  image net
+  arg 200
+  priority 10
+  uses nic 0
+  provides net 1
+  memory 22
+  untyped 21 2
+  state 17
+  shared 13 18
+  cspace 9
+
+component dns
+  image dns
+  arg 47053
+  priority 9
+  uses net 0
+  provides dns 1
+  untyped 12 2
+
+component fuzzer
+  image testclient
+  arg 48
+  priority 8
+  uses net 0
+  uses dns 3
+  control 1
+  untyped 14 2

@@ -82,6 +82,7 @@ macro_rules! say {
 
 mod fuzz;
 mod fuzz_fs;
+mod fuzz_net;
 
 fn client() -> ! {
     let mut failures = 0;
@@ -6033,6 +6034,7 @@ pub extern "C" fn _start(role: u64) -> ! {
         43 => window_watcher("notes", "the Notes window"),
         46 => fuzz::fuzzer(),
         47 => fuzz_fs::fuzzer(),
+        48 => fuzz_net::fuzzer(),
         _ => probe(),
     }
 }
