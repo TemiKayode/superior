@@ -80,6 +80,7 @@ macro_rules! say {
     ($($t:tt)*) => { print_line(format_args!($($t)*)) };
 }
 
+mod assist;
 mod fuzz;
 mod fuzz_display;
 mod fuzz_fs;
@@ -6041,6 +6042,7 @@ pub extern "C" fn _start(role: u64) -> ! {
         50 => fuzz_display::gpu(),
         51 => lease::owner(),
         52 => lease::borrower(),
+        53 => assist::owner(),
         _ => probe(),
     }
 }
