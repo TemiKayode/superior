@@ -1,11 +1,14 @@
-//! The assistant's preview card: the window where the owner of some files
-//! sees what the assistant made of them, and keeps or discards it.
+//! The assistant's card: the window where the owner of some files says
+//! what the assistant may borrow, sees what it made of them, and keeps or
+//! discards it.
 //!
-//! It lends its `photos` folder to the assistant (`user/assistant`), pulls
+//! Nothing is lent until "Allow": the card first says what it would lend.
+//! Then it lends its `photos` folder to the assistant (`user/assistant`), pulls
 //! the staged copy into its own container, out of the assistant's reach,
 //! ends both leases, and only then lists the copy: what is on the card is
-//! what "Keep" moves into `album`. "Discard" removes it and "Again" asks
-//! anew. The close box closes it, and it exits.
+//! what "Keep" moves into `album`. "Discard" removes it, "Undo" takes the
+//! last thing kept back out of the album and onto the card, and "Again"
+//! starts over. The close box closes it, and it exits.
 //!
 //! With argument 1 it first makes the photos, so that there is something
 //! to show (`boot/card.manifest`, `cargo xtask card-test`, which lays out
@@ -16,7 +19,7 @@
 //!
 //! Slots: 0 the compositor's `window`, 1 memory, 2 the notification the
 //! compositor signals (made here), 3 the Component Manager (to exit), 4
-//! the filesystem server, 5 the assistant, 8 on the window's pages.
+//! the filesystem server, 5 the assistant, 6 the filesystem to lend through, 8 on the window's pages.
 
 #![no_std]
 #![no_main]
@@ -34,6 +37,8 @@ const NTFN: u64 = 2;
 const MANAGER: u64 = 3;
 const FS: u64 = 4;
 const ASSISTANT: u64 = 5;
+/// The filesystem, badged by the manager to lend to the assistant.
+const LENDER: u64 = 6;
 /// `[OP_EXIT, failures]` to the Component Manager: stop for good.
 const OP_EXIT: u64 = 5;
 const PAGE_SLOTS: u64 = 8;
@@ -47,7 +52,12 @@ const FRAMES_VA: u64 = VA + 64 * 4096;
 /// The window's size and where it goes; how many files the list shows.
 const SIZE: (u32, u32) = (320, 200);
 const AT: (u64, u64) = (240, 150);
-const ROWS: u32 = 4;
+const ROWS: u32 = 3;
+/// Entries at the top of a proposal that "Keep" can move, so that "Undo"
+/// can move them back, and the longest of their names.
+const MAX_KEPT: usize = 8;
+const MAX_NAME: usize = 64;
+const QUESTION_LEND: &str = "Lend photos, read only?";
 /// How long the assistant has to stage the copy: a minute.
 const LEND_TICKS: u64 = 60 * superior_objects::abi::TICK_HZ;
 
@@ -81,21 +91,27 @@ fn rect_word(r: Rect) -> u64 {
 struct Widgets {
     question: Id,
     files: Id,
+    allow: Id,
+    again: Id,
     keep: Id,
     discard: Id,
-    again: Id,
+    undo: Id,
 }
 
-/// The question, the files it is about, and the three buttons.
+/// The question, the files it is about, and two rows of buttons.
 fn layout(ui: &mut Ui) -> Widgets {
     let question = ui.label("");
     let files = ui.list(ROWS);
     ui.begin_row();
-    let keep = ui.button("Keep");
-    let discard = ui.button("Discard");
+    let allow = ui.button("Allow");
     let again = ui.button("Again");
     ui.end_row();
-    Widgets { question, files, keep, discard, again }
+    ui.begin_row();
+    let keep = ui.button("Keep");
+    let discard = ui.button("Discard");
+    let undo = ui.button("Undo");
+    ui.end_row();
+    Widgets { question, files, allow, again, keep, discard, undo }
 }
 
 fn demo_photos(f: &Frames) -> Result<(), Status> {
@@ -120,7 +136,7 @@ fn propose(f: &Frames) -> Result<(), Status> {
         grant: Some(f.data.slot as u16),
         accept: Some(SOURCE as u16),
     };
-    let lent = syscall_x(Syscall::Call, FS, [fs::LEASE, 6, LEND_TICKS, 0], x);
+    let lent = syscall_x(Syscall::Call, LENDER, [fs::LEASE, 6, LEND_TICKS, 0], x);
     if lent.status != 0 || lent.msg[0] != Status::Ok as u64 {
         return Err(Status::Denied);
     }
@@ -156,24 +172,64 @@ fn each_pulled(f: &Frames, mut each: impl FnMut(&[u8]) -> Result<(), Status>) ->
     }
 }
 
-/// Moves what was pulled into `album`; nothing, if a name there is taken.
-fn keep(f: &Frames) -> Result<(), Status> {
+/// The names of what was kept, for "Undo".
+#[derive(Clone, Copy)]
+struct Kept {
+    names: [[u8; MAX_NAME]; MAX_KEPT],
+    lens: [usize; MAX_KEPT],
+    n: usize,
+}
+
+const NOTHING: Kept = Kept { names: [[0; MAX_NAME]; MAX_KEPT], lens: [0; MAX_KEPT], n: 0 };
+
+/// Renames `name` in folder `from` to the same in folder `to`.
+fn move_between(f: &Frames, from: &[u8], to: &[u8], name: &[u8]) -> Result<(), Status> {
+    let (from, to) = (Path::join(from, name)?, Path::join(to, name)?);
+    let (a, b) = (from.as_bytes(), to.as_bytes());
+    f.data.bytes()[..a.len()].copy_from_slice(a);
+    f.data.bytes()[a.len()..a.len() + b.len()].copy_from_slice(b);
+    call(FS, f.data, [fs::RENAME, a.len() as u64, b.len() as u64, 0])?;
+    Ok(())
+}
+
+fn free_name(f: &Frames, folder: &[u8], name: &[u8]) -> Result<(), Status> {
+    let path = Path::join(folder, name)?;
+    match named(FS, f.data, fs::OPEN, path.as_bytes(), fs::NOFOLLOW) {
+        Err(Status::NotFound) => Ok(()),
+        _ => Err(Status::Exists),
+    }
+}
+
+/// Moves what was pulled into `album`; nothing, if a name there is taken
+/// or there is more than "Undo" could take back.
+fn keep(f: &Frames) -> Result<Kept, Status> {
+    let mut kept = NOTHING;
     each_pulled(f, |name| {
-        let to = Path::join(b"album", name)?;
-        match named(FS, f.data, fs::OPEN, to.as_bytes(), fs::NOFOLLOW) {
-            Err(Status::NotFound) => Ok(()),
-            _ => Err(Status::Exists),
+        if kept.n == MAX_KEPT || name.len() > MAX_NAME {
+            return Err(Status::NoSpace);
         }
-    })?;
-    each_pulled(f, |name| {
-        let (from, to) = (Path::join(b"pulled", name)?, Path::join(b"album", name)?);
-        let (a, b) = (from.as_bytes(), to.as_bytes());
-        f.data.bytes()[..a.len()].copy_from_slice(a);
-        f.data.bytes()[a.len()..a.len() + b.len()].copy_from_slice(b);
-        call(FS, f.data, [fs::RENAME, a.len() as u64, b.len() as u64, 0])?;
+        kept.names[kept.n][..name.len()].copy_from_slice(name);
+        kept.lens[kept.n] = name.len();
+        kept.n += 1;
         Ok(())
     })?;
-    f.remove(FS, b"pulled")
+    for k in 0..kept.n {
+        free_name(f, b"album", &kept.names[k][..kept.lens[k]])?;
+    }
+    for k in 0..kept.n {
+        move_between(f, b"pulled", b"album", &kept.names[k][..kept.lens[k]])?;
+    }
+    f.remove(FS, b"pulled")?;
+    Ok(kept)
+}
+
+/// Moves what was kept back out of `album`, into `pulled`.
+fn undo(f: &Frames, kept: &Kept) -> Result<(), Status> {
+    named(FS, f.data, fs::MKDIR, b"pulled", 0)?;
+    for k in 0..kept.n {
+        move_between(f, b"album", b"pulled", &kept.names[k][..kept.lens[k]])?;
+    }
+    Ok(())
 }
 
 /// How many files `album` holds.
@@ -190,9 +246,20 @@ struct Card {
     ui: Ui,
     w: Widgets,
     f: Frames,
-    /// Something is on the card, waiting to be kept or discarded.
-    pending: bool,
+    state: State,
     window: u64,
+}
+
+/// Where the task stands.
+#[derive(Clone, Copy)]
+enum State {
+    /// The card says what it would lend; nothing is lent.
+    Asking,
+    /// The assistant's work is on the card.
+    Proposed,
+    Kept(Kept),
+    /// Discarded, or the assistant could not do it.
+    Over,
 }
 
 impl Card {
@@ -220,58 +287,86 @@ impl Card {
         }
     }
 
-    /// Puts a new proposal on the card.
+    /// Says what would be lent, and waits for "Allow".
     fn ask(&mut self) {
         self.clear_files();
+        let _ = self.f.remove(FS, b"pulled");
+        self.ui.push_item(self.w.files, "photos (read only)");
+        self.ui.set_text(self.w.question, QUESTION_LEND);
+        self.state = State::Asking;
+        say!("asks to borrow photos");
+    }
+
+    /// Lists what is in `pulled`.
+    fn list_pulled(&mut self) -> Result<u64, Status> {
         let mut files = 0;
-        let listed = propose(&self.f).and_then(|()| {
-            let (ui, list) = (&mut self.ui, self.w.files);
-            self.f.walk(FS, b"pulled", |path, kind| {
-                if kind == fs::KIND_FILE {
-                    let name = core::str::from_utf8(path.as_bytes()).unwrap_or("?");
-                    ui.push_item(list, name);
-                    files += 1;
-                    say!("proposes {name}");
-                }
-                Ok(())
-            })
-        });
-        self.pending = listed.is_ok();
-        let question = match (listed, files) {
-            // `album`'s question for any number of files the demo makes.
-            (Ok(_), 2) => "Copy 2 files to album?",
-            (Ok(_), _) => "Copy these files to album?",
-            (Err(_), _) => "The assistant could not copy",
+        let (ui, list) = (&mut self.ui, self.w.files);
+        self.f.walk(FS, b"pulled", |path, kind| {
+            if kind == fs::KIND_FILE {
+                let name = core::str::from_utf8(path.as_bytes()).unwrap_or("?");
+                ui.push_item(list, name);
+                files += 1;
+                say!("proposes {name}");
+            }
+            Ok(())
+        })?;
+        Ok(files)
+    }
+
+    /// Lends the photos and puts what the assistant made on the card.
+    fn allow(&mut self) {
+        self.clear_files();
+        let listed = propose(&self.f).and_then(|()| self.list_pulled());
+        self.state = if listed.is_ok() { State::Proposed } else { State::Over };
+        let question = match listed {
+            // `album`'s question for the number of files the demo makes.
+            Ok(2) => "Copy 2 files to album?",
+            Ok(_) => "Copy these files to album?",
+            Err(_) => "The assistant could not copy",
         };
         self.ui.set_text(self.w.question, question);
         say!("asks: {question}");
     }
 
     fn clicked(&mut self, id: Id) {
-        let said = if id == self.w.again {
-            self.ask();
-            return;
-        } else if !self.pending {
-            return;
-        } else if id == self.w.keep {
-            match keep(&self.f) {
-                Ok(()) => "Kept in album",
+        let said = match self.state {
+            _ if id == self.w.again => {
+                self.ask();
+                return;
+            }
+            State::Asking if id == self.w.allow => {
+                self.allow();
+                return;
+            }
+            State::Proposed if id == self.w.keep => match keep(&self.f) {
+                Ok(kept) => {
+                    self.state = State::Kept(kept);
+                    self.clear_files();
+                    "Kept in album"
+                }
+                // What was not moved is still there to discard.
                 Err(Status::Exists) => "Name taken: nothing kept",
                 Err(_) => "Could not keep them",
-            }
-        } else if id == self.w.discard {
-            match self.f.remove(FS, b"pulled") {
-                Ok(()) => "Discarded",
+            },
+            State::Proposed if id == self.w.discard => match self.f.remove(FS, b"pulled") {
+                Ok(()) => {
+                    self.state = State::Over;
+                    self.clear_files();
+                    "Discarded"
+                }
                 Err(_) => "Could not discard them",
-            }
-        } else {
-            return;
+            },
+            State::Kept(kept) if id == self.w.undo => match undo(&self.f, &kept) {
+                Ok(()) => {
+                    self.clear_files();
+                    let _ = self.list_pulled();
+                    self.state = State::Proposed;
+                    "Undone: back on the card"
+                }
+                Err(_) => "Could not undo",
+            },
+            _ => return,
         };
-        // What was not moved is still there to discard.
-        if said == "Kept in album" || said == "Discarded" {
-            self.pending = false;
-            self.clear_files();
-        }
         self.ui.set_text(self.w.question, said);
         say!("{said}; the album holds {} files", album(&self.f));
     }
@@ -365,7 +460,7 @@ pub extern "C" fn _start(arg: u64) -> ! {
         say!("[fail] the compositor would not show the window");
         superior_sys::park()
     };
-    let mut card = Card { ui, w, f, pending: false, window };
+    let mut card = Card { ui, w, f, state: State::Asking, window };
     card.ask();
     card.show_all();
     say!("ready");

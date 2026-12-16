@@ -381,6 +381,18 @@ impl<'a> Manager<'a> {
                     // (a buffer frame to DMA into, say).
                     to.copy(slot, ep, WRITE | GRANT | GRANT_REPLY, badge)
                 }
+                // The filesystem server, badged with who the component is
+                // and who may borrow from it: only the manager says.
+                CapKind::Lends(b) => {
+                    let ep = self.service_index("fs").map(|s| SERVICES + s as u64);
+                    match (ep, self.manifest.iter().find(|(_, c)| c.name == b)) {
+                        (Some(ep), Some((j, _))) => {
+                            let badge = (i as u64 + 1) | (j as u64 + 1) << 16;
+                            to.copy(slot, ep, WRITE | GRANT | GRANT_REPLY, badge)
+                        }
+                        _ => return Err(("no filesystem or no such borrower", 0)),
+                    }
+                }
                 CapKind::Device(d) => match device(d) {
                     Some((src, count)) => {
                         let r = (0..count)

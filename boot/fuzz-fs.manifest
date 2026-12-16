@@ -37,5 +37,6 @@ component fuzzer
   arg 47
   priority 8
   uses fs 0
+  lends fuzzer 3
   control 1
   untyped 14 2

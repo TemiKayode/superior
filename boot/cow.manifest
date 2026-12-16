@@ -1,0 +1,43 @@
+# The copy-on-write test (cargo xtask cow-test), on an empty disk: one
+# component lends a folder to itself, clones files out of it, changes
+# either side and kills the filesystem server. See
+# user/testclient/src/cow.rs.
+
+component pcibus
+  image pcibus
+  priority 12
+  cspace 7
+  provides pci 0
+  device pci-config 1
+  device pci-mmio 2
+  device pci-io 88
+  device msi 3
+  device iommu 11
+  untyped 18 12
+
+component virtio-blk
+  image virtio-blk
+  priority 11
+  uses pci 0
+  provides block 1
+  notification 2
+  untyped 17 3
+
+component fs
+  image fs
+  priority 10
+  uses block 0
+  provides fs 1
+  untyped 20 2
+  cspace 9
+  memory 21
+
+component owner
+  image testclient
+  arg 55
+  priority 7
+  uses fs 0
+  lends owner 6
+  control 1
+  fault-injector
+  untyped 16 2

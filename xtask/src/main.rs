@@ -243,6 +243,8 @@ fn main() -> ExitCode {
                         .and_then(|_| image_with(false, a, "assist"))
                         .and_then(|img| assist_test(&img))
                         .and_then(|_| card_test(a))
+                        .and_then(|_| image_with(false, a, "cow"))
+                        .and_then(|img| cow_test(&img))
                         .and_then(|_| image_with(false, a, "reboot"))
                         .and_then(|img| reboot_test(&img))
                         .and_then(|_| fs_test(a, "virtio-blk"))
@@ -346,6 +348,7 @@ fn main() -> ExitCode {
         Some("lease-test") => image_with(false, arch, "fs-lease").and_then(|img| lease_test(&img)),
         Some("assist-test") => image_with(false, arch, "assist").and_then(|img| assist_test(&img)),
         Some("card-test") => card_test(arch),
+        Some("cow-test") => image_with(false, arch, "cow").and_then(|img| cow_test(&img)),
         Some("memory-test") => {
             image_with(false, arch, "memory").and_then(|img| memory_test(&img))
         }
@@ -356,7 +359,7 @@ fn main() -> ExitCode {
         }
         Some("bench") => image(false, Arch::X86_64).and_then(|img| bench(&img)),
         _ => Err(
-            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | lease-test | assist-test | card-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
+            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | lease-test | assist-test | card-test | cow-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
                 .into(),
         ),
     });
@@ -3060,6 +3063,7 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         ("vmm", "superior-vmm"),
         ("assistant", "superior-assistant"),
         ("card", "superior-card"),
+        ("sentinel", "superior-sentinel"),
         // Need Linux's source and the build container: only where used.
         ("lde-8139cp", "superior-lde-8139cp"),
         ("lde-e100", "superior-lde-e100"),
@@ -3079,6 +3083,9 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
             continue;
         }
         if name == "card" && manifest != "card" {
+            continue;
+        }
+        if name == "sentinel" && manifest != "assist" {
             continue;
         }
         let path = user_program(package, arch)?;
@@ -3346,7 +3353,7 @@ fn image_sealed(
         Some(test_disk()?)
     } else if manifest == "fuzz-fs" {
         Some(root().join("target").join("fuzz-fs-disk.img"))
-    } else if matches!(manifest, "fs-lease" | "assist" | "card") {
+    } else if matches!(manifest, "fs-lease" | "assist" | "card" | "cow") {
         Some(root().join("target").join("fs-lease-disk.img"))
     } else if fs {
         Some(fs_disk())
@@ -3366,7 +3373,7 @@ fn image_sealed(
         arch,
         sel4: false,
         disk,
-        writable: fs || matches!(manifest, "fuzz-fs" | "fs-lease" | "assist" | "card" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
+        writable: fs || matches!(manifest, "fuzz-fs" | "fs-lease" | "assist" | "card" | "cow" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
         driver,
         isolated: manifest == "fuzz-net",
         net: matches!(manifest, "fuzz-net" | "net" | "tcp" | "update" | "suspend" | "linux" | "linux-verify") || linux_nic(manifest).is_some(),
@@ -7515,21 +7522,25 @@ struct CardUi {
     ui: superior_toolkit::Ui,
     question: usize,
     files: usize,
-    buttons: [usize; 3],
+    /// Allow, Again, Keep, Discard, Undo.
+    buttons: [usize; 5],
 }
 
 fn card_ui() -> CardUi {
     let mut ui = superior_toolkit::Ui::new(CARD_SIZE.0 as u32, CARD_SIZE.1 as u32);
     let question = ui.label("");
-    let files = ui.list(4);
+    let files = ui.list(3);
     ui.begin_row();
-    let buttons = [ui.button("Keep"), ui.button("Discard"), ui.button("Again")];
+    let (allow, again) = (ui.button("Allow"), ui.button("Again"));
     ui.end_row();
-    CardUi { ui, question, files, buttons }
+    ui.begin_row();
+    let (keep, discard, undo) = (ui.button("Keep"), ui.button("Discard"), ui.button("Undo"));
+    ui.end_row();
+    CardUi { ui, question, files, buttons: [allow, again, keep, discard, undo] }
 }
 
 impl CardUi {
-    /// The middle of button `k` (Keep, Discard, Again) on the screen.
+    /// The middle of button `k` on the screen.
     fn button(&self, k: usize) -> (usize, usize) {
         let r = self.ui.widget(self.buttons[k]).rect;
         (CARD_AT.0 + (r.x + r.w / 2) as usize, CARD_AT.1 + (r.y + r.h / 2) as usize)
@@ -7566,15 +7577,26 @@ impl CardUi {
 }
 
 const CARD_FILES: [&str; 2] = ["a.txt", "trip/b.txt"];
+const CARD_LEND: (&str, &[&str]) = ("Lend photos, read only?", &["photos (read only)"]);
 const CARD_ASKS: &str = "Copy 2 files to album?";
-/// The clicks of the card test, by button, and what the card says and
-/// lists after each.
-const CARD_CLICKS: [(usize, &str, &[&str]); 5] = [
-    (1, "Discarded", &[]),
-    (2, CARD_ASKS, &CARD_FILES),
-    (0, "Kept in album", &[]),
-    (2, CARD_ASKS, &CARD_FILES),
-    (0, "Name taken: nothing kept", &CARD_FILES),
+const CARD_ALLOW: usize = 0;
+const CARD_AGAIN: usize = 1;
+const CARD_KEEP: usize = 2;
+const CARD_DISCARD: usize = 3;
+const CARD_UNDO: usize = 4;
+/// The clicks of the card test, by button, what the card says and lists
+/// after each, and what it logs, with how many times by then.
+const CARD_CLICKS: [(usize, &str, &[&str], &str); 10] = [
+    (CARD_ALLOW, CARD_ASKS, &CARD_FILES, "card: asks: Copy 2 files to album?"),
+    (CARD_DISCARD, "Discarded", &[], "card: Discarded; the album holds 0 files"),
+    (CARD_AGAIN, CARD_LEND.0, CARD_LEND.1, "2x card: asks to borrow photos"),
+    (CARD_ALLOW, CARD_ASKS, &CARD_FILES, "2x card: asks: Copy 2 files to album?"),
+    (CARD_KEEP, "Kept in album", &[], "card: Kept in album; the album holds 2 files"),
+    (CARD_UNDO, "Undone: back on the card", &CARD_FILES, "card: Undone: back on the card; the album holds 0 files"),
+    (CARD_KEEP, "Kept in album", &[], "2x card: Kept in album; the album holds 2 files"),
+    (CARD_AGAIN, CARD_LEND.0, CARD_LEND.1, "3x card: asks to borrow photos"),
+    (CARD_ALLOW, CARD_ASKS, &CARD_FILES, "3x card: asks: Copy 2 files to album?"),
+    (CARD_KEEP, "Name taken: nothing kept", &CARD_FILES, "card: Name taken: nothing kept; the album holds 2 files"),
 ];
 
 /// What each of the card test's screenshots must show: the card after that
@@ -7582,9 +7604,9 @@ const CARD_CLICKS: [(usize, &str, &[&str]); 5] = [
 fn card_pictures() -> Vec<(Layer, Option<(usize, usize)>)> {
     let mut c = card_ui();
     c.ui.event(superior_toolkit::Event::Focus(true));
-    c.set(CARD_ASKS, &CARD_FILES);
+    c.set(CARD_LEND.0, CARD_LEND.1);
     let mut shots = vec![(c.layer(), None)];
-    for (button, question, files) in CARD_CLICKS {
+    for (button, question, files, _) in CARD_CLICKS {
         let at = c.button(button);
         c.pointer(at, false);
         c.pointer(at, true);
@@ -7603,11 +7625,12 @@ fn card_act(act: &Act, arch: Arch) -> Result<Option<String>, String> {
         .map(|()| Some(format!("screenshot {k}: all {} pixels right: the card, the pointer at {pointer:?}", SCREEN.0 * SCREEN.1)))
 }
 
-/// Boots `boot/card.manifest`: the assistant's preview card. It proposes a
-/// copy of the photos; through QEMU's monitor the host presses Discard,
-/// Again, Keep, Again and Keep (the names are then taken), and closes the
-/// window. Six screenshots must have every pixel right, and after each
-/// decision the album must hold what was kept and no more.
+/// Boots `boot/card.manifest`: the assistant's card. It says what it would
+/// lend; through QEMU's monitor the host presses Allow, Discard, Again,
+/// Allow, Keep, Undo, Keep, Again, Allow and Keep (the names are then
+/// taken), and closes the window. Eleven screenshots must have every pixel
+/// right, and after each decision the album must hold what was kept and no
+/// more.
 fn card_test(arch: Arch) -> Result<(), String> {
     use Act::*;
     let img = image_with(false, arch, "card")?;
@@ -7624,20 +7647,12 @@ fn card_test(arch: Arch) -> Result<(), String> {
         at = to;
         v
     };
-    // What the card logs after each click, counting the times it has.
-    let after = [
-        "card: Discarded; the album holds 0 files",
-        "2x card: asks: Copy 2 files to album?",
-        "card: Kept in album; the album holds 2 files",
-        "3x card: asks: Copy 2 files to album?",
-        "card: Name taken: nothing kept; the album holds 2 files",
-    ];
     let mut wait = vec!["relative X and Y", "absolute X and Y", "compositor: input subscribed", "card: ready", "card: the card is on the screen"];
     let mut script = Vec::new();
-    for (k, (button, ..)) in CARD_CLICKS.iter().enumerate() {
+    for (k, (button, _, _, after)) in CARD_CLICKS.iter().enumerate() {
         let mut acts = vec![Shot(k + 1)];
         acts.extend(click(ui.button(*button)));
-        script.push((std::mem::replace(&mut wait, vec![after[k]]), acts));
+        script.push((std::mem::replace(&mut wait, vec![*after]), acts));
     }
     // The close box, as on the Notes window, which is as big and as placed.
     let mut acts = vec![Shot(CARD_CLICKS.len() + 1)];
@@ -7646,10 +7661,12 @@ fn card_test(arch: Arch) -> Result<(), String> {
     script.push((vec!["card: the card is gone"], vec![]));
     let (out, shots) = run_script(&img, arch, "preview card test", script, card_act)?;
     let log = [
+        "card: asks to borrow photos",
         "card: proposes a.txt",
         "card: proposes trip/b.txt",
         "card: Discarded; the album holds 0 files",
         "card: Kept in album; the album holds 2 files",
+        "card: Undone: back on the card; the album holds 0 files",
         "card: Name taken: nothing kept; the album holds 2 files",
         "card: closed",
         "[cm] watcher asked to shut down (pass)",
@@ -9656,6 +9673,7 @@ fn assist_test(img: &Image) -> Result<(), String> {
     let out = run_to_exit(img, Duration::from_secs(300))?;
     let steps = [
         "[pass] assist: the assistant stages the lent photos, but no link out",
+        "[pass] assist: copy on write: the preview keeps what it took",
         "[pass] assist: the preview is read-only",
         "[pass] assist: nothing is in the album yet",
         "[pass] assist: left: the preview is gone and the album as it was",
@@ -9663,6 +9681,8 @@ fn assist_test(img: &Image) -> Result<(), String> {
         "[pass] assist: the lease on the photos ended with the task",
         "[pass] assist: the album has them, and the photos are untouched",
         "[pass] assist: a lease that ran out stages nothing",
+        "[pass] assist: sentinel's record holds the lending, the assistant's clones and the end",
+        "[pass] assist: nobody else can write the record",
         "assist: done (0 failed)",
     ];
     if let Err(step) = find_in_order(&out, &steps) {
@@ -9675,6 +9695,44 @@ fn assist_test(img: &Image) -> Result<(), String> {
         }
     }
     println!("== assistant test passed ({})", img.arch.name());
+    Ok(())
+}
+
+/// Boots `boot/cow.manifest` on an empty disk: files cloned out of a lent
+/// folder share their blocks until written, across a restart of the
+/// filesystem server, and every block comes back.
+fn cow_test(img: &Image) -> Result<(), String> {
+    println!("== copy-on-write test on {}", img.path.display());
+    let disk = root().join("target").join("fs-lease-disk.img");
+    std::fs::File::create(&disk)
+        .and_then(|f| f.set_len(1 << 30))
+        .map_err(|e| format!("writing {}: {e}", disk.display()))?;
+    let out = run_to_exit(img, Duration::from_secs(300))?;
+    let steps = [
+        "[pass] cow: no borrower, no clone",
+        "[pass] cow: cloned both",
+        "[pass] cow: writing the original leaves its clone",
+        "[pass] cow: writing the clone leaves the original",
+        "[pass] cow: cutting the clone short",
+        "[pass] cow: the server killed",
+        "[pass] cow: with the originals gone and their room reused, the clones hold",
+        "[pass] cow: every block given back",
+        "cow: done (0 failed)",
+    ];
+    if let Err(step) = find_in_order(&out, &steps) {
+        let fails: Vec<&str> = out.lines().filter(|l| l.contains("[fail]") || l.contains("faulted") || l.contains("check")).take(20).collect();
+        return Err(format!("copy-on-write test: missing (in order) {step:?}; failures:\n{}", fails.join("\n")));
+    }
+    // The server is killed once; it must count the shared blocks again.
+    if out.matches("fs: check: ").count() < 2 {
+        return Err("copy-on-write test: the server did not check the disk again".into());
+    }
+    for bad in ["[fail]", "check FAILED", "panic"] {
+        if let Some(line) = out.lines().find(|l| l.contains(bad)) {
+            return Err(format!("copy-on-write test: log contains {bad:?}: {line}"));
+        }
+    }
+    println!("== copy-on-write test passed ({})", img.arch.name());
     Ok(())
 }
 

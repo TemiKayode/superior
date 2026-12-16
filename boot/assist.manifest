@@ -28,6 +28,7 @@ component fs
   priority 10
   uses block 0
   provides fs 1
+  manages record 4
   untyped 20 2
   cspace 9
   memory 21
@@ -45,5 +46,14 @@ component owner
   priority 7
   uses fs 0
   uses assist 1
+  lends assistant 9
+  uses record 10
   control 2
   untyped 16 3
+
+# What was lent and what became of it. Only the filesystem server can add.
+component sentinel
+  image sentinel
+  priority 11
+  provides record 0
+  state 1

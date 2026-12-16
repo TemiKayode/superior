@@ -47,6 +47,9 @@ pub struct Copied {
     pub folders: u64,
     /// Symbolic links, which are not copied.
     pub skipped: u64,
+    /// Of `files`, those cloned: they share their blocks with the source
+    /// until either is written.
+    pub shared: u64,
 }
 
 /// A path being built.
@@ -176,9 +179,33 @@ impl Frames {
         }
     }
 
+    /// Clones the lent file at `from_path` to `to_path` of the caller's
+    /// own container (`fs::CLONE`): whether it could be.
+    fn clone_file(&self, lease: u64, from_path: &Path, to_path: &Path) -> Result<bool, Status> {
+        let (a, b) = (from_path.as_bytes(), to_path.as_bytes());
+        self.data.bytes()[..a.len()].copy_from_slice(a);
+        self.data.bytes()[a.len()..a.len() + b.len()].copy_from_slice(b);
+        match call(lease, self.data, [fs::CLONE, a.len() as u64, b.len() as u64, 0]) {
+            Ok(_) => Ok(true),
+            // No borrower named, or too large to share: copied instead.
+            Err(Status::Denied | Status::NoSpace) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Copies what is under `from_top` into the folder `to_top`, which is
     /// made if it is not there.
     pub fn copy(&self, from: u64, from_top: &[u8], to: u64, to_top: &[u8]) -> Result<Copied, Status> {
+        self.copy_as(false, from, from_top, to, to_top)
+    }
+
+    /// [`Frames::copy`] from a lent folder into the caller's own container,
+    /// cloning the files rather than copying them where the lease allows.
+    pub fn fork(&self, lease: u64, to: u64, to_top: &[u8]) -> Result<Copied, Status> {
+        self.copy_as(true, lease, b"", to, to_top)
+    }
+
+    fn copy_as(&self, clone: bool, from: u64, from_top: &[u8], to: u64, to_top: &[u8]) -> Result<Copied, Status> {
         named(to, self.data, fs::MKDIR, to_top, 0)?;
         let mut done = Copied::default();
         self.walk(from, from_top, |path, kind| {
@@ -190,7 +217,11 @@ impl Frames {
                 }
                 fs::KIND_FILE => {
                     let from_path = Path::join(from_top, path.as_bytes())?;
-                    self.file(from, &from_path, to, &to_path)?;
+                    if clone && self.clone_file(from, &from_path, &to_path)? {
+                        done.shared += 1;
+                    } else {
+                        self.file(from, &from_path, to, &to_path)?;
+                    }
                     done.files += 1;
                 }
                 _ => done.skipped += 1,
