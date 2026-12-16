@@ -6,7 +6,9 @@
 //! past them; paths made of the components that matter to a path walk
 //! (`..`, `.`, empty, too long, not UTF-8, links to links); handles it was
 //! given and ones it made up; a frame, an endpoint or nothing lent; and
-//! the shared ring, set up properly and then filled with rubbish.
+//! the shared ring, set up properly and then filled with rubbish. It
+//! lends folders to itself (`lends`), clones out of them and calls through
+//! the lease with anything at all.
 //!
 //! The server may answer anything it defines, but it must answer and not
 //! crash. Every few calls a file the fuzzer never names, `keep/canary`,
@@ -21,6 +23,9 @@ use superior_sys::{USER_BASE, print_line, syscall, syscall_x};
 const FS: u64 = 0;
 const CONTROL: u64 = 1;
 const UNTYPED: u64 = 2;
+/// The filesystem, badged to lend to the fuzzer itself, and its lease.
+const LENDER: u64 = 3;
+const LEASE: u64 = 6;
 /// The frame paths and data are lent in, and the one given as the ring.
 const BUF: u64 = 4;
 const RING: u64 = 5;
@@ -105,6 +110,7 @@ pub fn fuzzer() -> ! {
     let mut handles = [0u64; 16];
     let mut seen = [0u64; 18];
     let (mut refused, mut rings, mut opened) = (0u64, 0u64, 0u64);
+    let mut clones = 0u64;
     for n in 0..CALLS {
         let op = match rng.below(20) {
             0 => rng.word(),
@@ -184,6 +190,50 @@ pub fn fuzzer() -> ! {
                 opened += 1;
             }
         }
+        // A lease on the canary's folder or some other, and calls through
+        // it: clones above all, which share blocks with what they came
+        // from, so writing them must leave it alone.
+        if rng.chance(12) {
+            let len = match rng.below(3) {
+                0 => path(&mut rng, 0),
+                k => {
+                    let dir: &[u8] = if k == 1 { b"keep" } else { b"" };
+                    buffer()[..dir.len()].copy_from_slice(dir);
+                    dir.len()
+                }
+            };
+            syscall(Syscall::CapDelete, LEASE, [0; 4]);
+            let x = CapTransfer { grant: Some(BUF as u16), accept: Some(LEASE as u16) };
+            syscall_x(Syscall::Call, LENDER, [fs::LEASE, len as u64, 200, 0], x);
+        }
+        if rng.chance(4) {
+            let from: &[u8] = if rng.chance(2) { b"canary" } else { b"keep/canary" };
+            let to: &[u8] = [&b"a"[..], b"b", b"c", b"d"][rng.below(4) as usize];
+            buffer()[..from.len()].copy_from_slice(from);
+            buffer()[from.len()..from.len() + to.len()].copy_from_slice(to);
+            let mut m = [fs::CLONE, from.len() as u64, to.len() as u64, 0];
+            if rng.chance(6) {
+                m = [rng.below(24), rng.word(), rng.word(), rng.word()];
+            }
+            let x = CapTransfer { grant: Some(BUF as u16), accept: None };
+            let r = syscall_x(Syscall::Call, LEASE, m, x);
+            if r.status == 0 && r.msg[0] > 16 {
+                t.check(false, format_args!("call {n} through a lease answered {:#x}", r.msg[0]));
+            }
+            if r.status == 0 && r.msg[0] == ok && m[0] == fs::CLONE {
+                clones += 1;
+                // Write the clone at once: its own block, not the canary's.
+                let h = path_call(fs::OPEN, to, 0);
+                buffer()[..16].fill(b'!');
+                lend([fs::WRITE, h[1], rng.below(64), 16], Some(BUF as u16), None);
+                if rng.chance(2) {
+                    lend([fs::TRUNCATE, h[1], rng.below(16), 0], None, None);
+                }
+                if rng.chance(2) {
+                    path_call(fs::UNLINK, to, 0);
+                }
+            }
+        }
         // Rubbish in the ring's header and queues, then its doorbell.
         if rng.chance(6) {
             for _ in 0..1 + rng.below(12) {
@@ -216,6 +266,7 @@ pub fn fuzzer() -> ! {
         seen.iter().sum::<u64>() - seen[0] - seen[1] - seen[4] - seen[6] - seen[8]
     );
     say!("fuzz-fs: {opened} files opened, {rings} rings started, {refused} calls refused by the kernel");
+    t.check(clones > 0, format_args!("{clones} files cloned and written"));
     say!("fuzz-fs: done ({} failed)", t.0);
     syscall(Syscall::Call, CONTROL, [OP_SHUTDOWN, t.0, 0, 0]);
     superior_sys::park()

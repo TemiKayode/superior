@@ -3063,6 +3063,7 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         ("vmm", "superior-vmm"),
         ("assistant", "superior-assistant"),
         ("card", "superior-card"),
+        ("sentinel", "superior-sentinel"),
         // Need Linux's source and the build container: only where used.
         ("lde-8139cp", "superior-lde-8139cp"),
         ("lde-e100", "superior-lde-e100"),
@@ -3082,6 +3083,9 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
             continue;
         }
         if name == "card" && manifest != "card" {
+            continue;
+        }
+        if name == "sentinel" && manifest != "assist" {
             continue;
         }
         let path = user_program(package, arch)?;
@@ -7518,21 +7522,25 @@ struct CardUi {
     ui: superior_toolkit::Ui,
     question: usize,
     files: usize,
-    buttons: [usize; 3],
+    /// Allow, Again, Keep, Discard, Undo.
+    buttons: [usize; 5],
 }
 
 fn card_ui() -> CardUi {
     let mut ui = superior_toolkit::Ui::new(CARD_SIZE.0 as u32, CARD_SIZE.1 as u32);
     let question = ui.label("");
-    let files = ui.list(4);
+    let files = ui.list(3);
     ui.begin_row();
-    let buttons = [ui.button("Keep"), ui.button("Discard"), ui.button("Again")];
+    let (allow, again) = (ui.button("Allow"), ui.button("Again"));
     ui.end_row();
-    CardUi { ui, question, files, buttons }
+    ui.begin_row();
+    let (keep, discard, undo) = (ui.button("Keep"), ui.button("Discard"), ui.button("Undo"));
+    ui.end_row();
+    CardUi { ui, question, files, buttons: [allow, again, keep, discard, undo] }
 }
 
 impl CardUi {
-    /// The middle of button `k` (Keep, Discard, Again) on the screen.
+    /// The middle of button `k` on the screen.
     fn button(&self, k: usize) -> (usize, usize) {
         let r = self.ui.widget(self.buttons[k]).rect;
         (CARD_AT.0 + (r.x + r.w / 2) as usize, CARD_AT.1 + (r.y + r.h / 2) as usize)
@@ -7569,15 +7577,26 @@ impl CardUi {
 }
 
 const CARD_FILES: [&str; 2] = ["a.txt", "trip/b.txt"];
+const CARD_LEND: (&str, &[&str]) = ("Lend photos, read only?", &["photos (read only)"]);
 const CARD_ASKS: &str = "Copy 2 files to album?";
-/// The clicks of the card test, by button, and what the card says and
-/// lists after each.
-const CARD_CLICKS: [(usize, &str, &[&str]); 5] = [
-    (1, "Discarded", &[]),
-    (2, CARD_ASKS, &CARD_FILES),
-    (0, "Kept in album", &[]),
-    (2, CARD_ASKS, &CARD_FILES),
-    (0, "Name taken: nothing kept", &CARD_FILES),
+const CARD_ALLOW: usize = 0;
+const CARD_AGAIN: usize = 1;
+const CARD_KEEP: usize = 2;
+const CARD_DISCARD: usize = 3;
+const CARD_UNDO: usize = 4;
+/// The clicks of the card test, by button, what the card says and lists
+/// after each, and what it logs, with how many times by then.
+const CARD_CLICKS: [(usize, &str, &[&str], &str); 10] = [
+    (CARD_ALLOW, CARD_ASKS, &CARD_FILES, "card: asks: Copy 2 files to album?"),
+    (CARD_DISCARD, "Discarded", &[], "card: Discarded; the album holds 0 files"),
+    (CARD_AGAIN, CARD_LEND.0, CARD_LEND.1, "2x card: asks to borrow photos"),
+    (CARD_ALLOW, CARD_ASKS, &CARD_FILES, "2x card: asks: Copy 2 files to album?"),
+    (CARD_KEEP, "Kept in album", &[], "card: Kept in album; the album holds 2 files"),
+    (CARD_UNDO, "Undone: back on the card", &CARD_FILES, "card: Undone: back on the card; the album holds 0 files"),
+    (CARD_KEEP, "Kept in album", &[], "2x card: Kept in album; the album holds 2 files"),
+    (CARD_AGAIN, CARD_LEND.0, CARD_LEND.1, "3x card: asks to borrow photos"),
+    (CARD_ALLOW, CARD_ASKS, &CARD_FILES, "3x card: asks: Copy 2 files to album?"),
+    (CARD_KEEP, "Name taken: nothing kept", &CARD_FILES, "card: Name taken: nothing kept; the album holds 2 files"),
 ];
 
 /// What each of the card test's screenshots must show: the card after that
@@ -7585,9 +7604,9 @@ const CARD_CLICKS: [(usize, &str, &[&str]); 5] = [
 fn card_pictures() -> Vec<(Layer, Option<(usize, usize)>)> {
     let mut c = card_ui();
     c.ui.event(superior_toolkit::Event::Focus(true));
-    c.set(CARD_ASKS, &CARD_FILES);
+    c.set(CARD_LEND.0, CARD_LEND.1);
     let mut shots = vec![(c.layer(), None)];
-    for (button, question, files) in CARD_CLICKS {
+    for (button, question, files, _) in CARD_CLICKS {
         let at = c.button(button);
         c.pointer(at, false);
         c.pointer(at, true);
@@ -7606,11 +7625,12 @@ fn card_act(act: &Act, arch: Arch) -> Result<Option<String>, String> {
         .map(|()| Some(format!("screenshot {k}: all {} pixels right: the card, the pointer at {pointer:?}", SCREEN.0 * SCREEN.1)))
 }
 
-/// Boots `boot/card.manifest`: the assistant's preview card. It proposes a
-/// copy of the photos; through QEMU's monitor the host presses Discard,
-/// Again, Keep, Again and Keep (the names are then taken), and closes the
-/// window. Six screenshots must have every pixel right, and after each
-/// decision the album must hold what was kept and no more.
+/// Boots `boot/card.manifest`: the assistant's card. It says what it would
+/// lend; through QEMU's monitor the host presses Allow, Discard, Again,
+/// Allow, Keep, Undo, Keep, Again, Allow and Keep (the names are then
+/// taken), and closes the window. Eleven screenshots must have every pixel
+/// right, and after each decision the album must hold what was kept and no
+/// more.
 fn card_test(arch: Arch) -> Result<(), String> {
     use Act::*;
     let img = image_with(false, arch, "card")?;
@@ -7627,20 +7647,12 @@ fn card_test(arch: Arch) -> Result<(), String> {
         at = to;
         v
     };
-    // What the card logs after each click, counting the times it has.
-    let after = [
-        "card: Discarded; the album holds 0 files",
-        "2x card: asks: Copy 2 files to album?",
-        "card: Kept in album; the album holds 2 files",
-        "3x card: asks: Copy 2 files to album?",
-        "card: Name taken: nothing kept; the album holds 2 files",
-    ];
     let mut wait = vec!["relative X and Y", "absolute X and Y", "compositor: input subscribed", "card: ready", "card: the card is on the screen"];
     let mut script = Vec::new();
-    for (k, (button, ..)) in CARD_CLICKS.iter().enumerate() {
+    for (k, (button, _, _, after)) in CARD_CLICKS.iter().enumerate() {
         let mut acts = vec![Shot(k + 1)];
         acts.extend(click(ui.button(*button)));
-        script.push((std::mem::replace(&mut wait, vec![after[k]]), acts));
+        script.push((std::mem::replace(&mut wait, vec![*after]), acts));
     }
     // The close box, as on the Notes window, which is as big and as placed.
     let mut acts = vec![Shot(CARD_CLICKS.len() + 1)];
@@ -7649,10 +7661,12 @@ fn card_test(arch: Arch) -> Result<(), String> {
     script.push((vec!["card: the card is gone"], vec![]));
     let (out, shots) = run_script(&img, arch, "preview card test", script, card_act)?;
     let log = [
+        "card: asks to borrow photos",
         "card: proposes a.txt",
         "card: proposes trip/b.txt",
         "card: Discarded; the album holds 0 files",
         "card: Kept in album; the album holds 2 files",
+        "card: Undone: back on the card; the album holds 0 files",
         "card: Name taken: nothing kept; the album holds 2 files",
         "card: closed",
         "[cm] watcher asked to shut down (pass)",
@@ -9667,6 +9681,8 @@ fn assist_test(img: &Image) -> Result<(), String> {
         "[pass] assist: the lease on the photos ended with the task",
         "[pass] assist: the album has them, and the photos are untouched",
         "[pass] assist: a lease that ran out stages nothing",
+        "[pass] assist: sentinel's record holds the lending, the assistant's clones and the end",
+        "[pass] assist: nobody else can write the record",
         "assist: done (0 failed)",
     ];
     if let Err(step) = find_in_order(&out, &steps) {

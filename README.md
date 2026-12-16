@@ -2589,7 +2589,7 @@ cargo xtask uefi-test      # x86-64 booted by UEFI firmware (OVMF): the shell se
 cargo xtask uefi-test aarch64  # AArch64 booted by UEFI firmware (edk2) through loader/, from its device tree and from ACPI: the shell session and the driver test
 cargo xtask el2-test       # AArch64 entered at EL2, from -kernel and from UEFI firmware: the shell session (and the driver test)
 cargo xtask assist-test       # the assistant stages a copy of a lent folder, changing nothing of the lender's, who previews it and takes or leaves it
-cargo xtask card-test         # the assistant's preview card: the host keeps and discards what it staged, by clicking; every pixel checked
+cargo xtask card-test         # the assistant's card: the host allows the lending, keeps, undoes and discards, by clicking; every pixel checked
 cargo xtask cow-test          # files cloned from a lent folder share blocks until written (copy on write), across a server restart, leaking none
 cargo xtask lease-test        # one component lends a folder to another: read-only, until a time, ended at will; nothing else of the filesystem is reachable through it
 cargo xtask vmm-test aarch64  # Linux on 2 vCPUs in a guest under the kernel's EL2, its root filesystem on a virtio disk; then Android's GKI kernel through its first-stage init to a stand-in system partition's init (fetches Alpine's linux-virt and two members of AOSP's emulator image the first time); at EL1 no guest space

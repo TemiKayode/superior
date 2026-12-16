@@ -864,6 +864,34 @@ pub mod launch {
 /// storage, so an acknowledged write survives the server, the driver or
 /// the whole machine stopping at any instant. Every operation is
 /// idempotent, so a client retries one that failed with `PeerRestarted`.
+pub mod record {
+    //! Sentinel (`user/sentinel`): what was lent, what was done through
+    //! each lease, and when it ended. Entries are numbered from 0 as they
+    //! come; the last [`KEPT`] can be read.
+
+    /// Entries kept.
+    pub const KEPT: u64 = 128;
+
+    /// `[APPEND, what, lease]`: adds an entry, stamped with the tick. Only
+    /// through a capability the manager marked (`manages record`, the
+    /// filesystem server's); `Denied` otherwise. `what` is the kind, then
+    /// the lender's component number from bit 16 and the borrower's (0 for
+    /// none named) from bit 32.
+    pub const APPEND: u64 = 1;
+    /// `[COUNT]`: reply `[status, entries ever added]`.
+    pub const COUNT: u64 = 2;
+    /// `[READ, number]`: reply `[status, what, lease, tick]`; `NotFound`
+    /// if there is no such entry, or it has been overwritten.
+    pub const READ: u64 = 3;
+
+    /// Kinds: a folder lent; a file or folder opened through the lease; a
+    /// file cloned through it; the lease ended, or its place reused.
+    pub const LENT: u64 = 1;
+    pub const OPENED: u64 = 2;
+    pub const CLONED: u64 = 3;
+    pub const ENDED: u64 = 4;
+}
+
 pub mod assist {
     //! The assistant (`user/assistant`). A task is given by lending it a
     //! folder (`fs::LEASE`) with the call; it changes nothing of the

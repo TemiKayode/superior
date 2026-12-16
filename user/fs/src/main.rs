@@ -84,13 +84,15 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use superior_objects::abi::{CapTransfer, Error, ObjectType, Syscall};
 use superior_objects::interfaces::fs::ring;
-use superior_objects::interfaces::{Status, block, fs};
+use superior_objects::interfaces::{Status, block, fs, record};
 use superior_sys::{USER_BASE, print_line, syscall, syscall_x};
 
 const BLOCK_EP: u64 = 0;
 const SERVICE: u64 = 1;
 const UNTYPED: u64 = 2;
 const LENT: u64 = 3;
+/// Sentinel, if the manifest gives it (`manages record`).
+const RECORD: u64 = 4;
 /// Buffers, one frame each, mapped at `BUF_VA + 4096 * (slot - BUF0)`.
 const BUF0: u64 = 8;
 const B_HDR: u64 = BUF0;
@@ -2144,6 +2146,19 @@ impl Fs {
 
     // ---- leases ----
 
+    /// Tells Sentinel, if there is one, of what a lease came to. A call it
+    /// was restarted under is made again; without it (no capability, or it
+    /// gave up) the lease goes on unrecorded.
+    fn record(&self, kind: u64, owner: u64, borrower: u64, lease: u64) {
+        let what = kind | owner << 16 | borrower << 32;
+        for _ in 0..3 {
+            let r = syscall(Syscall::Call, RECORD, [record::APPEND, what, lease, 0]);
+            if r.status != Error::PeerRestarted.code() {
+                break;
+            }
+        }
+    }
+
     /// `LEASE`: the reply's words and the capability to grant.
     fn lease(&mut self, c: u64, borrower: u64, m: [u64; 4], lent: bool) -> R<(u64, u64)> {
         let io = if lent { Io::Lent } else { Io::None };
@@ -2178,6 +2193,7 @@ impl Fs {
             return Err(Status::Invalid);
         }
         let cap = Fs::mint(slot, WRITE | GRANT | GRANT_REPLY, 0)?;
+        self.record(record::LENT, c, borrower, badge);
         self.leases[at] = Some(Lease {
             badge,
             owner: c,
@@ -2190,7 +2206,9 @@ impl Fs {
 
     /// Ends lease `at`, if one is there: its capability and every copy go.
     fn end_lease(&mut self, at: usize) {
-        self.leases[at] = None;
+        if let Some(l) = self.leases[at].take() {
+            self.record(record::ENDED, l.owner, l.borrower, l.badge);
+        }
         syscall(Syscall::CapRevoke, LEASE_SLOTS + at as u64, [0; 4]);
         syscall(Syscall::CapDelete, LEASE_SLOTS + at as u64, [0; 4]);
     }
@@ -2216,13 +2234,20 @@ impl Fs {
             return reply(Err(Status::Denied));
         };
         let io = if lent { Io::Lent } else { Io::None };
+        let borrower = lease.map_or(0, |l| l.borrower);
         if m[0] == fs::CLONE {
-            let borrower = lease.map_or(0, |l| l.borrower);
-            return self.clone_file(tx, (owner, dir.ino), borrower, m, io);
+            let r = self.clone_file(tx, (owner, dir.ino), borrower, m, io);
+            if r[0] == Status::Ok as u64 {
+                self.record(record::CLONED, owner, borrower, badge);
+            }
+            return r;
         }
         self.view = Some(dir.ino);
         let r = self.op(tx, owner, m, io);
         self.view = None;
+        if m[0] == fs::OPEN && r[0] == Status::Ok as u64 {
+            self.record(record::OPENED, owner, borrower, badge);
+        }
         r
     }
 

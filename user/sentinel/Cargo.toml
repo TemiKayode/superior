@@ -1,0 +1,17 @@
+[package]
+name = "superior-sentinel"
+description = "The record of every lease and what was done through it, which only the filesystem server can add to."
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "superior-sentinel"
+test = false
+bench = false
+
+[dependencies]
+superior-objects = { path = "../../crates/objects" }
+superior-sys = { path = "../../crates/sys" }

@@ -9,7 +9,7 @@
 
 use super::{Checks, OP_SHUTDOWN};
 use superior_objects::abi::{CapTransfer, ObjectType, Syscall};
-use superior_objects::interfaces::{Status, assist, fs};
+use superior_objects::interfaces::{Status, assist, fs, record};
 use superior_sys::tree::{Buf, Copied, Frames, call, named};
 use superior_sys::{USER_BASE, print_line, syscall, syscall_x};
 
@@ -24,6 +24,8 @@ const SOURCE: u64 = 7;
 const STAGE: u64 = 8;
 /// The filesystem, badged by the manager to lend to the assistant.
 const LENDER: u64 = 9;
+/// Sentinel's record, to read.
+const AUDIT: u64 = 10;
 
 fn frames() -> Frames {
     for i in 0..3 {
@@ -208,6 +210,30 @@ pub fn owner() -> ! {
     t.check(
         short.is_some() && r[0] == Status::Denied as u64,
         format_args!("a lease that ran out stages nothing ({r:?})"),
+    );
+
+    // What Sentinel holds of the first lease.
+    let entry = |i: u64| syscall(Syscall::Call, AUDIT, [record::READ, i, 0, 0]).msg;
+    let total = syscall(Syscall::Call, AUDIT, [record::COUNT, 0, 0, 0]).msg[1];
+    let mut kinds = [0u64; 5];
+    let mut borrowed = true;
+    for i in 0..total {
+        let e = entry(i);
+        if e[0] == ok && lease.is_some_and(|id| e[2] == id) {
+            kinds[(e[1] & 0xffff).min(4) as usize] += 1;
+            // Lent by one component to another.
+            borrowed &= e[1] >> 32 != 0 && e[1] >> 32 != e[1] >> 16 & 0xffff;
+        }
+    }
+    t.check(
+        borrowed && kinds[record::LENT as usize] == 1 && kinds[record::CLONED as usize] >= 2 && kinds[record::ENDED as usize] == 1,
+        format_args!("sentinel's record holds the lending, the assistant's clones and the end ({kinds:?} of {total})"),
+    );
+    let forged = syscall(Syscall::Call, AUDIT, [record::APPEND, record::ENDED, 0, 0]).msg[0];
+    let after = syscall(Syscall::Call, AUDIT, [record::COUNT, 0, 0, 0]).msg[1];
+    t.check(
+        forged == Status::Denied as u64 && after == total,
+        format_args!("nobody else can write the record"),
     );
 
     say!("assist: done ({} failed)", t.0);
