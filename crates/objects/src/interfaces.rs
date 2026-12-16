@@ -967,6 +967,23 @@ pub mod fs {
     /// length]`; `Invalid` if it is not a link.
     pub const READLINK: u64 = 16;
 
+    /// `[LEASE, path length, ticks]`, path granted: lends one of the
+    /// caller's directories, read-only, for `ticks` ticks from now. Reply
+    /// `[status, lease]` and a capability to this server through which the
+    /// directory is all there is: paths are relative to it, no link or
+    /// handle leads out of it, and only `OPEN` (without `CREATE` or
+    /// `TRUNC`), `READ`, `STAT`, `READDIR` and `READLINK` are served;
+    /// everything else, and every call once the lease is over, is
+    /// `Denied`. The lease follows the directory if it is moved, and is
+    /// over when it is removed, when its time is up, at `END_LEASE`, or
+    /// if this server restarts. `NoSpace` if every lease is taken. Whoever
+    /// holds the capability may pass it on.
+    pub const LEASE: u64 = 17;
+    /// `[END_LEASE, lease]`: ends a lease the caller made, and takes back
+    /// its capability and every copy. `NotFound` if it is not the
+    /// caller's, or over already.
+    pub const END_LEASE: u64 = 18;
+
     /// `[RING_ATTACH, page]` with page `page` of the caller's ring granted
     /// (pages 0 to [`ring::PAGES`] - 1, in order; page 0 drops a ring the
     /// caller had). The pages should be ones the manager keeps across

@@ -135,6 +135,9 @@ struct Image {
     /// server alone, on another port, and no monitor, so it may run
     /// beside a full test.
     try_http: bool,
+    /// The network is cut off from the host and beyond (the network fuzz
+    /// test).
+    isolated: bool,
     /// The network device is this one instead, for a Linux driver (the
     /// Linux Driver Environment tests).
     linux_nic: Option<&'static str>,
@@ -234,8 +237,9 @@ fn main() -> ExitCode {
                         .and_then(|img| drivers_test(&img))
                         .and_then(|_| image_with(false, a, "memory"))
                         .and_then(|img| memory_test(&img))
-                        .and_then(|_| image_with(false, a, "fuzz"))
-                        .and_then(|img| fuzz_test(&img))
+                        .and_then(|_| fuzz_tests(a))
+                        .and_then(|_| image_with(false, a, "fs-lease"))
+                        .and_then(|img| lease_test(&img))
                         .and_then(|_| image_with(false, a, "reboot"))
                         .and_then(|img| reboot_test(&img))
                         .and_then(|_| fs_test(a, "virtio-blk"))
@@ -335,7 +339,8 @@ fn main() -> ExitCode {
         Some("ab-test") => ab_test(arch),
         Some("update-test") => update_test(arch),
         Some("packages-test") => packages_test(arch),
-        Some("fuzz-test") => image_with(false, arch, "fuzz").and_then(|img| fuzz_test(&img)),
+        Some("fuzz-test") => fuzz_tests(arch),
+        Some("lease-test") => image_with(false, arch, "fs-lease").and_then(|img| lease_test(&img)),
         Some("memory-test") => {
             image_with(false, arch, "memory").and_then(|img| memory_test(&img))
         }
@@ -346,7 +351,7 @@ fn main() -> ExitCode {
         }
         Some("bench") => image(false, Arch::X86_64).and_then(|img| bench(&img)),
         _ => Err(
-            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
+            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | lease-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
                 .into(),
         ),
     });
@@ -490,7 +495,7 @@ const LINUX_SOURCES: [(&str, &str, &str); 5] = [
 /// a network test's, the display tests', or the audio test's.
 fn linux_driver(manifest: &str) -> Option<&'static str> {
     match manifest {
-        "display" | "desktop" | "input" | "windows" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux" => Some("bochs"),
+        "display" | "desktop" | "input" | "windows" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux" | "fuzz-display" | "fuzz-gpu" => Some("bochs"),
         "audio" => Some("es1370"),
         _ => linux_nic(manifest).map(|l| l.0),
     }
@@ -829,6 +834,16 @@ echo \"superior-vmm-rootfs: hello from the root filesystem on the virtio disk\" 
 echo \"superior-vmm-rootfs: $($b grep ' / ' /proc/mounts), $($b nproc) CPUs online\" > /dev/hvc0\n\
 exec $b poweroff -f\n";
 
+/// Alpine's static BusyBox for AArch64 guests.
+fn vmm_busybox() -> Result<Vec<u8>, String> {
+    let (repo, package, sha256) = VMM_BUSYBOX;
+    let apk = alpine_apk(repo, package, sha256, "aarch64")?;
+    let to = root().join("target/linux/alpine/aarch64").join(package);
+    std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
+    run(Command::new("tar").arg("-xzf").arg(&apk).arg("-C").arg(&to).arg("bin/busybox.static"))?;
+    std::fs::read(to.join("bin/busybox.static")).map_err(|e| format!("reading {package}'s busybox: {e}"))
+}
+
 /// The VMM's guest files: `linux-image`, the kernel's arm64 Image
 /// (Alpine ships it gzipped; inflated once, kept beside the package);
 /// `initramfs`, a cpio archive (newc) of `/init`, BusyBox, the console
@@ -866,12 +881,7 @@ fn vmm_guest_files() -> Result<(Vec<(String, Vec<u8>)>, usize), String> {
         modules.push((name, gunzip(&gz).map_err(|e| format!("{member}: {e}"))?));
     }
 
-    let (repo, package, sha256) = VMM_BUSYBOX;
-    let apk = alpine_apk(repo, package, sha256, isa)?;
-    let to = dir.join(package);
-    std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
-    run(Command::new("tar").arg("-xzf").arg(&apk).arg("-C").arg(&to).arg("bin/busybox.static"))?;
-    let busybox = std::fs::read(to.join("bin/busybox.static")).map_err(|e| format!("reading {package}'s busybox: {e}"))?;
+    let busybox = vmm_busybox()?;
 
     // The disk: the root filesystem, then free sectors, a whole number of
     // pages (the VMM's disk is the file's pages).
@@ -919,7 +929,79 @@ fn vmm_guest_files() -> Result<(Vec<(String, Vec<u8>)>, usize), String> {
     ))
 }
 
-/// A file or directory of a romfs image.
+/// An EROFS image (Linux's `fs/erofs`) of `root`, uncompressed: the
+/// superblock at byte 1024, then 4 KiB blocks of compact inodes (32 bytes,
+/// an inode's number its slot), then each file's and directory's data in
+/// whole blocks. A directory is one block: its entries sorted by name, each
+/// 12 bytes, then the names.
+fn erofs(root: Vec<Rom>) -> Vec<u8> {
+    const BLOCK: usize = 4096;
+    struct Node {
+        dir: bool,
+        mode: u16,
+        parent: usize,
+        data: Vec<u8>,
+        children: Vec<(Vec<u8>, usize)>,
+    }
+    fn add(nodes: &mut Vec<Node>, parent: usize, rom: &Rom) -> (Vec<u8>, usize) {
+        let at = nodes.len();
+        let (name, dir, mode, data) = match rom {
+            Rom::Dir(name, _) => (name, true, 0o040755, Vec::new()),
+            Rom::File(name, data, exec) => (name, false, if *exec { 0o100755 } else { 0o100644 }, data.to_vec()),
+        };
+        nodes.push(Node { dir, mode, parent, data, children: Vec::new() });
+        if let Rom::Dir(_, entries) = rom {
+            let children = entries.iter().map(|e| add(nodes, at, e)).collect();
+            nodes[at].children = children;
+        }
+        (name.as_bytes().to_vec(), at)
+    }
+    let mut nodes = Vec::new();
+    add(&mut nodes, 0, &Rom::Dir("", root));
+    // Inodes from block 1; data after them.
+    let mut block = 1 + (nodes.len() * 32).div_ceil(BLOCK);
+    let mut out = vec![0; block * BLOCK];
+    for i in 0..nodes.len() {
+        let mut data = std::mem::take(&mut nodes[i].data);
+        let n = &nodes[i];
+        if n.dir {
+            let mut entries = n.children.clone();
+            entries.push((b".".to_vec(), i));
+            entries.push((b"..".to_vec(), n.parent));
+            entries.sort();
+            let mut at = entries.len() * 12;
+            let mut names = Vec::new();
+            for (name, child) in &entries {
+                data.extend_from_slice(&(*child as u64).to_le_bytes());
+                data.extend_from_slice(&(at as u16).to_le_bytes());
+                data.extend_from_slice(&[if nodes[*child].dir { 2 } else { 1 }, 0]);
+                names.extend_from_slice(name);
+                at += name.len();
+            }
+            data.extend(names);
+            assert!(data.len() <= BLOCK, "an EROFS directory past one block");
+        }
+        let links = if n.dir { 2 + n.children.iter().filter(|c| nodes[c.1].dir).count() } else { 1 };
+        let inode = &mut out[BLOCK + i * 32..BLOCK + (i + 1) * 32];
+        inode[4..6].copy_from_slice(&n.mode.to_le_bytes());
+        inode[6..8].copy_from_slice(&(links as u16).to_le_bytes());
+        inode[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        inode[16..20].copy_from_slice(&(block as u32).to_le_bytes());
+        inode[20..24].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+        data.resize(data.len().next_multiple_of(BLOCK), 0);
+        block += data.len() / BLOCK;
+        out.extend(data);
+    }
+    let sb = &mut out[1024..1152];
+    sb[0..4].copy_from_slice(&0xE0F5_E1E2u32.to_le_bytes());
+    sb[12] = 12; // Block size, as a power of 2.
+    sb[16..24].copy_from_slice(&(nodes.len() as u64).to_le_bytes());
+    sb[36..40].copy_from_slice(&(block as u32).to_le_bytes());
+    sb[40..44].copy_from_slice(&1u32.to_le_bytes()); // Where inodes start.
+    out
+}
+
+/// A file or directory of a romfs or EROFS image.
 enum Rom<'a> {
     /// Its name, contents, and whether it is executable.
     File(&'a str, &'a [u8], bool),
@@ -1078,9 +1160,25 @@ fn zip_members(url: &str, members: &[(&str, &str)], dir: &Path) -> Result<Vec<Ve
     Ok(out)
 }
 
+/// The fstab Android's first-stage init reads for `androidboot.hardware`
+/// `superior`: the virtio disk is the system partition.
+const VMM_ANDROID_FSTAB: &str = "/dev/block/vda /system erofs ro wait,first_stage_mount\n";
+
+/// The system partition's `/system/bin/init`, standing in for Android's
+/// second stage (its images are too big for the guest): it says how it was
+/// started and what is mounted at the root, then restarts the machine.
+const VMM_ANDROID_SYSTEM_INIT: &str = r#"#!/system/bin/busybox sh
+bb=/system/bin/busybox
+say() { $bb echo "superior-android-system: $*" > /dev/kmsg; }
+say "/system/bin/init ran as pid $$ with argument $1"
+say "root: $($bb grep ' / erofs ' /proc/mounts)"
+exec $bb reboot -f
+"#;
+
 /// The VMM's Android guest files: `linux-image`, Android's GKI kernel as
-/// an arm64 Image (inflated); `initramfs`, the generic ramdisk as it is
-/// (LZ4, which the kernel unpacks); and `guest`, saying it is Android.
+/// an arm64 Image (inflated); `initramfs`, a cpio holding the fstab, then
+/// the generic ramdisk as it is (LZ4; the kernel unpacks both); `rootfs`,
+/// the system partition; and `guest`, saying it is Android.
 fn vmm_android_files() -> Result<Vec<(String, Vec<u8>)>, String> {
     let dir = root().join("target/android/arm64-v8a-34_r04");
     let mut members = zip_members(VMM_ANDROID_ZIP, &VMM_ANDROID_MEMBERS, &dir)?.into_iter();
@@ -1089,9 +1187,29 @@ fn vmm_android_files() -> Result<Vec<(String, Vec<u8>)>, String> {
     if image.get(56..60) != Some(b"ARM\x64") {
         return Err("Android's kernel is not an arm64 Image".into());
     }
+    let mut initramfs = Vec::new();
+    cpio_entry(&mut initramfs, 1, "fstab.superior", 0o100644, (0, 0), VMM_ANDROID_FSTAB.as_bytes());
+    cpio_entry(&mut initramfs, 2, "TRAILER!!!", 0, (0, 0), &[]);
+    initramfs.extend_from_slice(&ramdisk);
+    let busybox = vmm_busybox()?;
+    // First-stage init moves its mounts into the new root, so the
+    // read-only partition has a directory for each.
+    let mut root: Vec<Rom> = ["debug_ramdisk", "dev", "linkerconfig", "metadata", "mnt", "proc", "second_stage_resources", "sys"]
+        .map(|d| Rom::Dir(d, vec![]))
+        .into();
+    root.push(Rom::Dir(
+        "system",
+        vec![Rom::Dir(
+            "bin",
+            vec![Rom::File("busybox", &busybox, true), Rom::File("init", VMM_ANDROID_SYSTEM_INIT.as_bytes(), true)],
+        )],
+    ));
+    let mut system = erofs(root);
+    system.resize(system.len().next_multiple_of(4096), 0);
     Ok(vec![
         ("linux-image".to_string(), image),
-        ("initramfs".to_string(), ramdisk),
+        ("initramfs".to_string(), initramfs),
+        ("rootfs".to_string(), system),
         ("guest".to_string(), b"android\n".to_vec()),
     ])
 }
@@ -3213,6 +3331,10 @@ fn image_sealed(
     let fs = manifest.starts_with("fs");
     let disk = if matches!(manifest, "drivers" | "suspend" | "fuzz") {
         Some(test_disk()?)
+    } else if manifest == "fuzz-fs" {
+        Some(root().join("target").join("fuzz-fs-disk.img"))
+    } else if manifest == "fs-lease" {
+        Some(root().join("target").join("fs-lease-disk.img"))
     } else if fs {
         Some(fs_disk())
     } else if manifest.starts_with("linux") {
@@ -3231,21 +3353,22 @@ fn image_sealed(
         arch,
         sel4: false,
         disk,
-        writable: fs || matches!(manifest, "ab" | "update" | "packages" | "linux" | "linux-verify"),
+        writable: fs || matches!(manifest, "fuzz-fs" | "fs-lease" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
         driver,
-        net: matches!(manifest, "net" | "tcp" | "update" | "suspend" | "linux" | "linux-verify") || linux_nic(manifest).is_some(),
+        isolated: manifest == "fuzz-net",
+        net: matches!(manifest, "fuzz-net" | "net" | "tcp" | "update" | "suspend" | "linux" | "linux-verify") || linux_nic(manifest).is_some(),
         try_http: false,
         linux_nic: linux_nic(manifest).map(|l| l.1),
         radio: manifest == "wifi",
         avx: manifest.starts_with("linux"),
-        keyboard: matches!(manifest, "keyboard" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux"),
+        keyboard: matches!(manifest, "fuzz-display" | "keyboard" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux"),
         xhci: false,
-        mouse: matches!(manifest, "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux"),
+        mouse: matches!(manifest, "fuzz-display" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux"),
         hotplug: manifest == "hotplug",
         monitor: manifest == "suspend",
         display: matches!(
             manifest,
-            "display" | "desktop" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux"
+            "display" | "desktop" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux" | "fuzz-display" | "fuzz-gpu"
         ),
         gpu: manifest == "cursor",
         audio: (manifest == "audio").then(|| audio_wav(arch)),
@@ -3352,6 +3475,7 @@ fn sel4_image() -> Result<Image, String> {
         driver: "virtio-blk",
         net: false,
         try_http: false,
+        isolated: false,
         linux_nic: None,
         radio: false,
         avx: false,
@@ -3914,10 +4038,12 @@ fn qemu_command(img: &Image) -> Command {
             // guest makes fd00:3::5054:ff:fe12:3456 from its MAC). The TCP
             // test's host connects in through 47004 (QEMU forwards IPv4
             // only).
+            if img.isolated {
+                "user,id=n0,net=10.0.3.0/24,dhcpstart=10.0.3.30,ipv6-net=fd00:3::/64,restrict=on"
             // A try run (`linux-try`) shares the machine with a full
             // test: nothing forwarded in (its personality asks for the
             // packages on another port, see linux_try_http_port).
-            if img.try_http {
+            } else if img.try_http {
                 "user,id=n0,net=10.0.3.0/24,dhcpstart=10.0.3.30,ipv6-net=fd00:3::/64"
             } else {
                 "user,id=n0,net=10.0.3.0/24,dhcpstart=10.0.3.30,ipv6-net=fd00:3::/64,hostfwd=tcp:127.0.0.1:47004-:8080"
@@ -9318,6 +9444,133 @@ fn memory_test(img: &Image) -> Result<(), String> {
     Ok(())
 }
 
+/// Boots `boot/fs-lease.manifest` on an empty disk: one component lends a
+/// folder to another, which has no other way to the filesystem.
+fn lease_test(img: &Image) -> Result<(), String> {
+    println!("== folder lease test on {}", img.path.display());
+    let disk = root().join("target").join("fs-lease-disk.img");
+    std::fs::File::create(&disk)
+        .and_then(|f| f.set_len(1 << 30))
+        .map_err(|e| format!("writing {}: {e}", disk.display()))?;
+    let out = run_to_exit(img, Duration::from_secs(300))?;
+    let steps = [
+        "[pass] lease: the folder lent",
+        "[pass] lease: borrower: no link or path leads out",
+        "[pass] lease: borrower: guessing handles finds 7",
+        "[pass] lease: borrower: nothing changes, and it cannot lend on",
+        "[pass] lease: the borrower reads the folder, and nothing else",
+        "[pass] lease: a file moved out of the folder is out of the lease",
+        "[pass] lease: the borrower's capability is gone",
+        "[pass] lease: the lease is over when its time is up",
+        "lease: done (0 failed)",
+    ];
+    if let Err(step) = find_in_order(&out, &steps) {
+        let fails: Vec<&str> = out.lines().filter(|l| l.contains("[fail]") || l.contains("faulted")).take(20).collect();
+        return Err(format!("folder lease test: missing (in order) {step:?}; failures:\n{}", fails.join("\n")));
+    }
+    for bad in ["[fail]", "faulted", "panic", "restarting"] {
+        if let Some(line) = out.lines().find(|l| l.contains(bad)) {
+            return Err(format!("folder lease test: log contains {bad:?}: {line}"));
+        }
+    }
+    println!("== folder lease test passed ({})", img.arch.name());
+    Ok(())
+}
+
+/// The fuzzing boots: the services, the filesystem server, the network
+/// server and resolver, the windows and input, then the display driver.
+fn fuzz_tests(arch: Arch) -> Result<(), String> {
+    fuzz_test(&image_with(false, arch, "fuzz")?)?;
+    fuzz_fs_test(&image_with(false, arch, "fuzz-fs")?)?;
+    fuzz_net_test(&image_with(false, arch, "fuzz-net")?)?;
+    fuzz_gfx_test(&image_with(false, arch, "fuzz-display")?, "windows and input")?;
+    fuzz_gfx_test(&image_with(false, arch, "fuzz-gpu")?, "display")
+}
+
+/// Boots `boot/fuzz-fs.manifest` on an empty disk: the fuzzer (testclient
+/// arg 47) calls the filesystem server, which must neither crash nor
+/// change a file the fuzzer never names.
+fn fuzz_fs_test(img: &Image) -> Result<(), String> {
+    println!("== filesystem fuzz test on {}", img.path.display());
+    let disk = root().join("target").join("fuzz-fs-disk.img");
+    std::fs::File::create(&disk)
+        .and_then(|f| f.set_len(1 << 30))
+        .map_err(|e| format!("writing {}: {e}", disk.display()))?;
+    let out = run_to_exit(img, Duration::from_secs(600))?;
+    let steps = [
+        "fs: formatting",
+        "[pass] fuzz-fs: keep/canary written",
+        "fuzz-fs: fs: ok ",
+        "fuzz-fs: done (0 failed)",
+        "[cm] fuzzer asked to shut down (pass)",
+    ];
+    if let Err(step) = find_in_order(&out, &steps) {
+        let fails: Vec<&str> = out.lines().filter(|l| l.contains("[fail]") || l.contains("faulted")).take(20).collect();
+        return Err(format!("filesystem fuzz test: missing (in order) {step:?}; failures:\n{}", fails.join("\n")));
+    }
+    for bad in ["[fail]", "faulted", "panic", "restarting"] {
+        if let Some(line) = out.lines().find(|l| l.contains(bad)) {
+            return Err(format!("filesystem fuzz test: log contains {bad:?}: {line}"));
+        }
+    }
+    for line in out.lines().filter(|l| l.contains("fuzz-fs: ")) {
+        println!("   {}", line.trim());
+    }
+    println!("== filesystem fuzz test passed ({})", img.arch.name());
+    Ok(())
+}
+
+/// Boots `boot/fuzz-net.manifest` on a restricted network: the fuzzer
+/// (testclient arg 48) calls the network server and the resolver, which
+/// must neither crash nor lose a socket the fuzzer keeps to itself.
+fn fuzz_net_test(img: &Image) -> Result<(), String> {
+    println!("== network fuzz test on {}", img.path.display());
+    let out = run_to_exit(img, Duration::from_secs(900))?;
+    let steps = [
+        "[pass] fuzz-net: an address and the canary socket",
+        "fuzz-net: ok ",
+        "fuzz-net: done (0 failed)",
+        "[cm] fuzzer asked to shut down (pass)",
+    ];
+    if let Err(step) = find_in_order(&out, &steps) {
+        let fails: Vec<&str> = out.lines().filter(|l| l.contains("[fail]") || l.contains("faulted")).take(20).collect();
+        return Err(format!("network fuzz test: missing (in order) {step:?}; failures:\n{}", fails.join("\n")));
+    }
+    for bad in ["[fail]", "faulted", "panic", "restarting"] {
+        if let Some(line) = out.lines().find(|l| l.contains(bad)) {
+            return Err(format!("network fuzz test: log contains {bad:?}: {line}"));
+        }
+    }
+    for line in out.lines().filter(|l| l.contains("fuzz-net: ")) {
+        println!("   {}", line.trim());
+    }
+    println!("== network fuzz test passed ({})", img.arch.name());
+    Ok(())
+}
+
+/// Boots `boot/fuzz-display.manifest` or `boot/fuzz-gpu.manifest`: the
+/// fuzzer (testclient arg 49 or 50) calls the compositor and the input
+/// driver, or the display driver, none of which may crash or hang.
+fn fuzz_gfx_test(img: &Image, what: &str) -> Result<(), String> {
+    println!("== {what} fuzz test on {}", img.path.display());
+    let out = run_to_exit(img, Duration::from_secs(900))?;
+    let steps = ["fuzz-gfx: 6000 calls", "fuzz-gfx: done (0 failed)", "[cm] fuzzer asked to shut down (pass)"];
+    if let Err(step) = find_in_order(&out, &steps) {
+        let fails: Vec<&str> = out.lines().filter(|l| l.contains("[fail]") || l.contains("faulted")).take(20).collect();
+        return Err(format!("{what} fuzz test: missing (in order) {step:?}; failures:\n{}", fails.join("\n")));
+    }
+    for bad in ["[fail]", "faulted", "panic", "restarting"] {
+        if let Some(line) = out.lines().find(|l| l.contains(bad)) {
+            return Err(format!("{what} fuzz test: log contains {bad:?}: {line}"));
+        }
+    }
+    for line in out.lines().filter(|l| l.contains("fuzz-gfx: ")) {
+        println!("   {}", line.trim());
+    }
+    println!("== {what} fuzz test passed ({})", img.arch.name());
+    Ok(())
+}
+
 /// Boots `boot/fuzz.manifest`: the fuzzer (testclient arg 46) calls the
 /// Memory Server, counter, echo, the PCI bus server, the disk driver and
 /// the manager's control interface with malformed calls, and checks every
@@ -9711,10 +9964,10 @@ fn vmm_test(arch: Arch) -> Result<(), String> {
     Ok(())
 }
 
-/// The VMM's Android guest: Android 14's GKI kernel on two vCPUs, from
-/// its generic ramdisk to the first-stage init's first line. With no
-/// vendor ramdisk (no fstab, no modules), init then finds nothing to mount
-/// and reboots, which ends the run.
+/// The VMM's Android guest: Android 14's GKI kernel on two vCPUs, through
+/// its generic ramdisk's first-stage init, which mounts the system
+/// partition and runs `/system/bin/init` (a stand-in), which reboots,
+/// ending the run.
 fn vmm_android_test() -> Result<(), String> {
     let mut img = image_with(false, Arch::Aarch64, "vmm-android")?;
     img.el2 = true;
@@ -9737,14 +9990,16 @@ fn vmm_android_test() -> Result<(), String> {
         "] Run /init as init process",
         "] init: init first stage started!",
         // The emulator's modules in the generic ramdisk: virtio-mmio's
-        // transport finds the VMM's devices (an empty disk here).
+        // transport finds the VMM's devices.
         "] init: Loading module /lib/modules/virtio_mmio.ko",
-        "] virtio_blk virtio0: [vda] 0 512-byte logical blocks",
-        // No vendor ramdisk: no fstab, so nothing to mount.
-        "] init: Failed to mount required partitions early ...",
-        "] reboot: Restarting system with command 'bootloader'",
+        "] virtio_blk virtio0: [vda] ",
+        // The fstab's system partition, mounted and made the root.
+        "] init: Switching root to '/system'",
+        "superior-android-system: /system/bin/init ran as pid 1 with argument selinux_setup",
+        "superior-android-system: root: /dev/block/vda / erofs ro",
+        "] reboot: Restarting system",
         "vmm: Android's kernel reset the machine (PSCI) after ",
-        "[pass] vmm: Android's kernel ran in a guest on 2 vCPUs, and its first-stage init started from the generic ramdisk",
+        "[pass] vmm: Android's kernel ran in a guest on 2 vCPUs, and its first-stage init mounted the system partition and ran its init",
     ];
     if let Err(step) = find_in_order(&out, &steps) {
         return Err(format!("VMM test (Android): missing (in order) {step:?}; see {}", log.display()));

@@ -73,10 +73,10 @@ const fn parse(s: &[u8]) -> u64 {
 }
 
 /// xorshift64*: small and fast; quality is beside the point.
-struct Rng(u64);
+pub(super) struct Rng(u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x >> 12;
         x ^= x << 25;
@@ -84,14 +84,14 @@ impl Rng {
         self.0 = x;
         x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
-    fn chance(&mut self, one_in: u64) -> bool {
+    pub(super) fn chance(&mut self, one_in: u64) -> bool {
         self.below(one_in) == 0
     }
     /// An argument word: mostly edge values, some small, some anything.
-    fn word(&mut self) -> u64 {
+    pub(super) fn word(&mut self) -> u64 {
         const EDGES: [u64; 24] = [
             0,
             1,
@@ -125,6 +125,15 @@ impl Rng {
             _ => self.next(),
         }
     }
+}
+
+/// The run's generator, from `SEED`.
+pub(super) fn rng() -> Rng {
+    // SplitMix64 of the seed: every seed its own start, never zero.
+    let mut z = SEED.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    Rng((z ^ (z >> 31)) | 1)
 }
 
 /// One interface under fuzz.
@@ -169,11 +178,7 @@ impl Model {
 
 pub fn fuzzer() -> ! {
     let mut t = Checks(0, "fuzz");
-    // SplitMix64 of the seed: every seed its own start, never zero.
-    let mut z = SEED.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    let mut rng = Rng((z ^ (z >> 31)) | 1);
+    let mut rng = rng();
     say!("fuzz: seed {SEED}, {CALLS} calls");
     // The heap pages the model counts.
     for p in 0..HEAP_TOUCHED {
