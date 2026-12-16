@@ -81,6 +81,7 @@ macro_rules! say {
 }
 
 mod fuzz;
+mod fuzz_display;
 mod fuzz_fs;
 mod fuzz_net;
 
@@ -6035,6 +6036,8 @@ pub extern "C" fn _start(role: u64) -> ! {
         46 => fuzz::fuzzer(),
         47 => fuzz_fs::fuzzer(),
         48 => fuzz_net::fuzzer(),
+        49 => fuzz_display::windows(),
+        50 => fuzz_display::gpu(),
         _ => probe(),
     }
 }

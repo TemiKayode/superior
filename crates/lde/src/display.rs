@@ -91,9 +91,12 @@ fn bring_up(name: &'static str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Lets go of the surface: deleting each page's capability unmaps it.
+/// Lets go of the surface: deleting each page's capability unmaps it. No
+/// mode is shown from it then, so a `FLUSH` before the next `SET_MODE` has
+/// nothing to read.
 fn drop_surface() {
     let d = state();
+    d.shown = None;
     for p in 0..d.pages {
         syscall(Syscall::CapDelete, SURFACE + p, [0; 4]);
     }
