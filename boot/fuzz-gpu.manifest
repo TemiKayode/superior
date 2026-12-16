@@ -1,0 +1,35 @@
+# The IPC-interface fuzzer's boot for the display driver, with no
+# compositor (cargo xtask fuzz-test). See
+# user/testclient/src/fuzz_display.rs.
+
+component pcibus
+  image pcibus
+  priority 12
+  cspace 7
+  provides pci 0
+  device pci-config 1
+  device pci-mmio 2
+  device pci-io 88
+  device msi 3
+  device iommu 11
+  untyped 18 12
+  device intx 80
+
+component lde-bochs
+  image lde-bochs
+  priority 11
+  cspace 11
+  vspace 18
+  uses pci 0
+  provides display 1
+  notification 2
+  memory 22
+  untyped 20 3
+
+component fuzzer
+  image testclient
+  arg 50
+  priority 8
+  uses display 0
+  control 1
+  untyped 14 2

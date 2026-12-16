@@ -487,7 +487,7 @@ const LINUX_SOURCES: [(&str, &str, &str); 5] = [
 /// a network test's, the display tests', or the audio test's.
 fn linux_driver(manifest: &str) -> Option<&'static str> {
     match manifest {
-        "display" | "desktop" | "input" | "windows" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux" => Some("bochs"),
+        "display" | "desktop" | "input" | "windows" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux" | "fuzz-display" | "fuzz-gpu" => Some("bochs"),
         "audio" => Some("es1370"),
         _ => linux_nic(manifest).map(|l| l.0),
     }
@@ -3036,14 +3036,14 @@ fn image_sealed(
         linux_nic: linux_nic(manifest).map(|l| l.1),
         radio: manifest == "wifi",
         avx: manifest.starts_with("linux"),
-        keyboard: matches!(manifest, "keyboard" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux"),
+        keyboard: matches!(manifest, "fuzz-display" | "keyboard" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux"),
         xhci: false,
-        mouse: matches!(manifest, "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux"),
+        mouse: matches!(manifest, "fuzz-display" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux"),
         hotplug: manifest == "hotplug",
         monitor: manifest == "suspend",
         display: matches!(
             manifest,
-            "display" | "desktop" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux"
+            "display" | "desktop" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "linux" | "fuzz-display" | "fuzz-gpu"
         ),
         gpu: manifest == "cursor",
         audio: (manifest == "audio").then(|| audio_wav(arch)),
@@ -9113,12 +9113,14 @@ fn memory_test(img: &Image) -> Result<(), String> {
     Ok(())
 }
 
-/// The three fuzzing boots: the services, the filesystem server, then
-/// the network server and resolver.
+/// The fuzzing boots: the services, the filesystem server, the network
+/// server and resolver, the windows and input, then the display driver.
 fn fuzz_tests(arch: Arch) -> Result<(), String> {
     fuzz_test(&image_with(false, arch, "fuzz")?)?;
     fuzz_fs_test(&image_with(false, arch, "fuzz-fs")?)?;
-    fuzz_net_test(&image_with(false, arch, "fuzz-net")?)
+    fuzz_net_test(&image_with(false, arch, "fuzz-net")?)?;
+    fuzz_gfx_test(&image_with(false, arch, "fuzz-display")?, "windows and input")?;
+    fuzz_gfx_test(&image_with(false, arch, "fuzz-gpu")?, "display")
 }
 
 /// Boots `boot/fuzz-fs.manifest` on an empty disk: the fuzzer (testclient
@@ -9179,6 +9181,29 @@ fn fuzz_net_test(img: &Image) -> Result<(), String> {
         println!("   {}", line.trim());
     }
     println!("== network fuzz test passed ({})", img.arch.name());
+    Ok(())
+}
+
+/// Boots `boot/fuzz-display.manifest` or `boot/fuzz-gpu.manifest`: the
+/// fuzzer (testclient arg 49 or 50) calls the compositor and the input
+/// driver, or the display driver, none of which may crash or hang.
+fn fuzz_gfx_test(img: &Image, what: &str) -> Result<(), String> {
+    println!("== {what} fuzz test on {}", img.path.display());
+    let out = run_to_exit(img, Duration::from_secs(900))?;
+    let steps = ["fuzz-gfx: 6000 calls", "fuzz-gfx: done (0 failed)", "[cm] fuzzer asked to shut down (pass)"];
+    if let Err(step) = find_in_order(&out, &steps) {
+        let fails: Vec<&str> = out.lines().filter(|l| l.contains("[fail]") || l.contains("faulted")).take(20).collect();
+        return Err(format!("{what} fuzz test: missing (in order) {step:?}; failures:\n{}", fails.join("\n")));
+    }
+    for bad in ["[fail]", "faulted", "panic", "restarting"] {
+        if let Some(line) = out.lines().find(|l| l.contains(bad)) {
+            return Err(format!("{what} fuzz test: log contains {bad:?}: {line}"));
+        }
+    }
+    for line in out.lines().filter(|l| l.contains("fuzz-gfx: ")) {
+        println!("   {}", line.trim());
+    }
+    println!("== {what} fuzz test passed ({})", img.arch.name());
     Ok(())
 }
 
