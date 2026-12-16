@@ -2399,10 +2399,13 @@ holds the rest):
   reads that zip's central directory by HTTP range and fetches only those
   two members (14 MB of 705 MB), each pinned by its SHA-256. On two vCPUs,
   Android's first-stage init starts, loads the image's virtio modules
-  (virtio-mmio finds the VMM's devices), finds no fstab (there is no
-  vendor ramdisk and no system image), and reboots, which ends the run.
-  Not yet: Android's second stage (it needs an fstab in the device tree, a
-  system image on a disk and dm-verity, or a vendor ramdisk), input to the
+  (virtio-mmio finds the VMM's devices), reads an fstab xtask puts before
+  the ramdisk, mounts the system partition on `/dev/vda` (a small EROFS
+  image xtask writes), makes it the root and runs its `/system/bin/init`,
+  a BusyBox script standing in for Android's second stage, which says so
+  and reboots, ending the run. Not yet: Android's own second stage (its
+  system image is hundreds of megabytes, far more than the VMM's 128 MiB
+  and its bundled disk hold, and wants dm-verity and SELinux), input to the
   guest's consoles, a network device, more than one vCPU on the console's
   interrupts (SPIs all go to vCPU 0), and VT-x on x86-64.
 - Interrupt and exception entries clear the direction flag. User code may be
@@ -2586,7 +2589,7 @@ cargo xtask uefi-test      # x86-64 booted by UEFI firmware (OVMF): the shell se
 cargo xtask uefi-test aarch64  # AArch64 booted by UEFI firmware (edk2) through loader/, from its device tree and from ACPI: the shell session and the driver test
 cargo xtask el2-test       # AArch64 entered at EL2, from -kernel and from UEFI firmware: the shell session (and the driver test)
 cargo xtask lease-test        # one component lends a folder to another: read-only, until a time, ended at will; nothing else of the filesystem is reachable through it
-cargo xtask vmm-test aarch64  # Linux on 2 vCPUs in a guest under the kernel's EL2, its root filesystem on a virtio disk; then Android's GKI kernel to its first-stage init (fetches Alpine's linux-virt and two members of AOSP's emulator image the first time); at EL1 no guest space
+cargo xtask vmm-test aarch64  # Linux on 2 vCPUs in a guest under the kernel's EL2, its root filesystem on a virtio disk; then Android's GKI kernel through its first-stage init to a stand-in system partition's init (fetches Alpine's linux-virt and two members of AOSP's emulator image the first time); at EL1 no guest space
 cargo xtask layout-test    # AArch64 with ECAM moved above 256 GiB (highmem=on): the driver test from the device tree and from ACPI
 cargo xtask idl    # generate Rust from the interface descriptions in interfaces/
 cargo xtask image  # just build target/superior.img
