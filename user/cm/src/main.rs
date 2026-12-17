@@ -71,7 +71,7 @@ use superior_objects::bundle::{Bundle, BundleError, Signed};
 use superior_objects::image::Image;
 use superior_objects::elf::{Elf, Machine};
 use superior_objects::ab::{self, Record};
-use superior_objects::interfaces::{sched, Status as Reply, block, install, launch, mem, power, update};
+use superior_objects::interfaces::{record, sched, Status as Reply, block, install, launch, mem, power, update};
 use superior_objects::package;
 use superior_objects::manifest::{CapKind, Component, MANAGER_BADGE, MAX_COMPONENTS, Manifest, Restart, Start};
 use superior_sys::{Ret, USER_BASE, syscall, syscall_x};
@@ -1886,6 +1886,20 @@ pub extern "C" fn _start(arg: u64) -> ! {
                     && m.component(i).schedule_control =>
             {
                 Some([m.set_budget(msg.msg[1], msg.msg[2], msg.msg[3]) as u64, 0, 0, 0])
+            }
+            BADGE_REPORT
+                if i < MAX_COMPONENTS
+                    && msg.msg[0] == record::OP_NAME
+                    && m.component(i).caps().any(|c| c.kind == CapKind::Uses("record")) =>
+            {
+                let k = (msg.msg[1] as usize).wrapping_sub(1);
+                Some(match m.manifest.components.get(k).and_then(Option::as_ref) {
+                    Some(c) => {
+                        let w = launch::words(c.name.as_bytes());
+                        [Reply::Ok as u64, w[0], w[1], w[2]]
+                    }
+                    None => [Reply::NotFound as u64, 0, 0, 0],
+                })
             }
             BADGE_REPORT
                 if i < MAX_COMPONENTS

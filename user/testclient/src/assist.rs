@@ -262,3 +262,21 @@ pub fn owner() -> ! {
     syscall(Syscall::Call, CONTROL, [OP_SHUTDOWN, t.0, 0, 0]);
     superior_sys::park()
 }
+
+/// `arg 58`, the record window's test (`boot/record.manifest`): one real
+/// task for the assistant and two bare lendings, for the window to show.
+pub fn feed() -> ! {
+    let f = frames();
+    let mut made = ["photos", "photos/trip"].iter().all(|d| named(FS, f.data, fs::MKDIR, d.as_bytes(), 0).is_ok())
+        && write(&f, "photos/a.txt", "alpha")
+        && write(&f, "photos/trip/b.txt", "bravo");
+    let task = lend(&f, 60_000);
+    made &= task.is_some() && ask()[0] == Status::Ok as u64 && done();
+    made &= task.is_some_and(|id| call(FS, f.data, [fs::END_LEASE, id, 0, 0]).is_ok());
+    for _ in 0..2 {
+        let id = lend(&f, 60_000);
+        made &= id.is_some_and(|id| call(FS, f.data, [fs::END_LEASE, id, 0, 0]).is_ok());
+    }
+    print_line(format_args!("record-feed: {}", if made { "done" } else { "[fail]" }));
+    superior_sys::park()
+}

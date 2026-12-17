@@ -143,7 +143,7 @@ pub fn fuzzer() -> ! {
     for n in 0..CALLS {
         if rng.chance(3) {
             // Sentinel, with anything.
-            let op = match rng.below(4) {
+            let op = match rng.below(5) {
                 0 => rng.word(),
                 k => k,
             };
