@@ -245,6 +245,10 @@ fn main() -> ExitCode {
                         .and_then(|_| card_test(a))
                         .and_then(|_| image_with(false, a, "cow"))
                         .and_then(|img| cow_test(&img))
+                        .and_then(|_| image_with(false, a, "sched"))
+                        .and_then(|img| sched_test(&img))
+                        .and_then(|_| image_with(false, a, "hello"))
+                        .and_then(|img| hello_test(&img))
                         .and_then(|_| image_with(false, a, "reboot"))
                         .and_then(|img| reboot_test(&img))
                         .and_then(|_| fs_test(a, "virtio-blk"))
@@ -348,6 +352,8 @@ fn main() -> ExitCode {
         Some("lease-test") => image_with(false, arch, "fs-lease").and_then(|img| lease_test(&img)),
         Some("assist-test") => image_with(false, arch, "assist").and_then(|img| assist_test(&img)),
         Some("card-test") => card_test(arch),
+        Some("sched-test") => image_with(false, arch, "sched").and_then(|img| sched_test(&img)),
+        Some("hello-test") => image_with(false, arch, "hello").and_then(|img| hello_test(&img)),
         Some("cow-test") => image_with(false, arch, "cow").and_then(|img| cow_test(&img)),
         Some("memory-test") => {
             image_with(false, arch, "memory").and_then(|img| memory_test(&img))
@@ -359,7 +365,7 @@ fn main() -> ExitCode {
         }
         Some("bench") => image(false, Arch::X86_64).and_then(|img| bench(&img)),
         _ => Err(
-            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | lease-test | assist-test | card-test | cow-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
+            "usage: cargo xtask <idl | image | run | test | boot-test | shell-test | cm-test | supervise-test | drivers-test | memory-test | fuzz-test | lease-test | assist-test | card-test | cow-test | sched-test | hello-test | reboot-test | fs-test | nvme-test | ahci-test | net-test | lde-test | lde-e100-test | wifi-test | display-test | desktop-test | windows-test | cursor-test | toolkit-test | panel-test | resize-test | widgets-test | notes-test | uefi-test | console-test | input-test | audio-test | tcp-test | keyboard-test | hotplug-test | suspend-test | verified-boot-test | tpm-test | secure-boot-test | ab-test | update-test | packages-test | linux-test | el2-test | vmm-test | bench | sel4-test> [x86_64 | aarch64]"
                 .into(),
         ),
     });
@@ -3064,6 +3070,8 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         ("assistant", "superior-assistant"),
         ("card", "superior-card"),
         ("sentinel", "superior-sentinel"),
+        ("sps", "superior-sps"),
+        ("hello", "superior-hello"),
         // Need Linux's source and the build container: only where used.
         ("lde-8139cp", "superior-lde-8139cp"),
         ("lde-e100", "superior-lde-e100"),
@@ -3079,13 +3087,19 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         if name == "vmm" && !manifest.starts_with("vmm") {
             continue;
         }
-        if name == "assistant" && !matches!(manifest, "assist" | "card") {
+        if name == "assistant" && !matches!(manifest, "assist" | "card" | "fuzz-assist") {
             continue;
         }
         if name == "card" && manifest != "card" {
             continue;
         }
-        if name == "sentinel" && manifest != "assist" {
+        if name == "sps" && manifest != "sched" {
+            continue;
+        }
+        if name == "hello" && manifest != "hello" {
+            continue;
+        }
+        if name == "sentinel" && !matches!(manifest, "assist" | "fuzz-assist") {
             continue;
         }
         let path = user_program(package, arch)?;
@@ -3353,7 +3367,7 @@ fn image_sealed(
         Some(test_disk()?)
     } else if manifest == "fuzz-fs" {
         Some(root().join("target").join("fuzz-fs-disk.img"))
-    } else if matches!(manifest, "fs-lease" | "assist" | "card" | "cow") {
+    } else if matches!(manifest, "fs-lease" | "assist" | "card" | "cow" | "fuzz-assist") {
         Some(root().join("target").join("fs-lease-disk.img"))
     } else if fs {
         Some(fs_disk())
@@ -3373,7 +3387,7 @@ fn image_sealed(
         arch,
         sel4: false,
         disk,
-        writable: fs || matches!(manifest, "fuzz-fs" | "fs-lease" | "assist" | "card" | "cow" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
+        writable: fs || matches!(manifest, "fuzz-fs" | "fs-lease" | "assist" | "card" | "cow" | "fuzz-assist" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
         driver,
         isolated: manifest == "fuzz-net",
         net: matches!(manifest, "fuzz-net" | "net" | "tcp" | "update" | "suspend" | "linux" | "linux-verify") || linux_nic(manifest).is_some(),
@@ -9683,6 +9697,8 @@ fn assist_test(img: &Image) -> Result<(), String> {
         "[pass] assist: a lease that ran out stages nothing",
         "[pass] assist: sentinel's record holds the lending, the assistant's clones and the end",
         "[pass] assist: nobody else can write the record",
+        "[pass] assist: after 240 more lendings",
+        "[pass] assist: one lender holds four leases at most",
         "assist: done (0 failed)",
     ];
     if let Err(step) = find_in_order(&out, &steps) {
@@ -9736,11 +9752,58 @@ fn cow_test(img: &Image) -> Result<(), String> {
     Ok(())
 }
 
+/// Boots `boot/sched.manifest`: the share of the CPU a governed component
+/// gets follows the policy's mode, within the manager's limits.
+fn sched_test(img: &Image) -> Result<(), String> {
+    println!("== scheduling policy test on {}", img.path.display());
+    let out = run_to_exit(img, Duration::from_secs(300))?;
+    let steps = [
+        "[pass] sched: unhindered",
+        "[pass] sched: saving",
+        "[pass] sched: balanced",
+        "[pass] sched: the manager refuses",
+        "[pass] sched: a component cannot set its own budget",
+        "[pass] sched: performance again",
+        "sched: done (0 failed)",
+    ];
+    if let Err(step) = find_in_order(&out, &steps) {
+        let fails: Vec<&str> = out.lines().filter(|l| l.contains("[fail]") || l.contains("sps:")).take(20).collect();
+        return Err(format!("scheduling policy test: missing (in order) {step:?}; got:\n{}", fails.join("\n")));
+    }
+    for bad in ["[fail]", "faulted", "panic"] {
+        if let Some(line) = out.lines().find(|l| l.contains(bad)) {
+            return Err(format!("scheduling policy test: log contains {bad:?}: {line}"));
+        }
+    }
+    for line in out.lines().filter(|l| l.contains("[pass] sched")) {
+        println!("   {}", line.trim());
+    }
+    println!("== scheduling policy test passed ({})", img.arch.name());
+    Ok(())
+}
+
+/// Boots `boot/hello.manifest`, the SDK's example (`docs/sdk.md`).
+fn hello_test(img: &Image) -> Result<(), String> {
+    println!("== SDK example test on {}", img.path.display());
+    let out = run_to_exit(img, Duration::from_secs(120))?;
+    let steps = [
+        "[pass] hello: the service said \"hello, Superior\"",
+        "[pass] hello: a call with no frame is refused",
+    ];
+    check_log("SDK example test", &out, &steps)?;
+    if out.contains("faulted") {
+        return Err("SDK example test: a component faulted".into());
+    }
+    println!("== SDK example test passed ({})", img.arch.name());
+    Ok(())
+}
+
 /// The fuzzing boots: the services, the filesystem server, the network
 /// server and resolver, the windows and input, then the display driver.
 fn fuzz_tests(arch: Arch) -> Result<(), String> {
     fuzz_test(&image_with(false, arch, "fuzz")?)?;
     fuzz_fs_test(&image_with(false, arch, "fuzz-fs")?)?;
+    fuzz_assist_test(&image_with(false, arch, "fuzz-assist")?)?;
     fuzz_net_test(&image_with(false, arch, "fuzz-net")?)?;
     fuzz_gfx_test(&image_with(false, arch, "fuzz-display")?, "windows and input")?;
     fuzz_gfx_test(&image_with(false, arch, "fuzz-gpu")?, "display")
@@ -9776,6 +9839,39 @@ fn fuzz_fs_test(img: &Image) -> Result<(), String> {
         println!("   {}", line.trim());
     }
     println!("== filesystem fuzz test passed ({})", img.arch.name());
+    Ok(())
+}
+
+/// Boots `boot/fuzz-assist.manifest` on an empty disk: the fuzzer
+/// (testclient arg 56) calls the assistant and Sentinel, which must answer
+/// everything, crash on nothing and keep doing their work.
+fn fuzz_assist_test(img: &Image) -> Result<(), String> {
+    println!("== assistant fuzz test on {}", img.path.display());
+    let disk = root().join("target").join("fs-lease-disk.img");
+    std::fs::File::create(&disk)
+        .and_then(|f| f.set_len(1 << 30))
+        .map_err(|e| format!("writing {}: {e}", disk.display()))?;
+    let out = run_to_exit(img, Duration::from_secs(900))?;
+    let steps = [
+        "[pass] fuzz-assist: folders to lend",
+        "[pass] fuzz-assist: the assistant does a task",
+        "[pass] fuzz-assist: a task still works",
+        "fuzz-assist: done (0 failed)",
+        "[cm] fuzzer asked to shut down (pass)",
+    ];
+    if let Err(step) = find_in_order(&out, &steps) {
+        let fails: Vec<&str> = out.lines().filter(|l| l.contains("[fail]") || l.contains("faulted") || l.contains("panic")).take(20).collect();
+        return Err(format!("assistant fuzz test: missing (in order) {step:?}; failures:\n{}", fails.join("\n")));
+    }
+    for bad in ["[fail]", "faulted", "panic", "restarting"] {
+        if let Some(line) = out.lines().find(|l| l.contains(bad)) {
+            return Err(format!("assistant fuzz test: log contains {bad:?}: {line}"));
+        }
+    }
+    for line in out.lines().filter(|l| l.contains("fuzz-assist: ")) {
+        println!("   {}", line.trim());
+    }
+    println!("== assistant fuzz test passed ({})", img.arch.name());
     Ok(())
 }
 

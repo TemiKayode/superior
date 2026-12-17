@@ -1,0 +1,57 @@
+# The IPC-interface fuzzer's boot for the assistant and Sentinel (cargo
+# xtask fuzz-test), on an empty disk. See user/testclient/src/fuzz_assist.rs.
+
+component pcibus
+  image pcibus
+  priority 12
+  cspace 7
+  provides pci 0
+  device pci-config 1
+  device pci-mmio 2
+  device pci-io 88
+  device msi 3
+  device iommu 11
+  untyped 18 12
+
+component virtio-blk
+  image virtio-blk
+  priority 11
+  uses pci 0
+  provides block 1
+  notification 2
+  untyped 17 3
+
+component fs
+  image fs
+  priority 10
+  uses block 0
+  provides fs 1
+  manages record 4
+  untyped 20 2
+  cspace 9
+  memory 21
+
+component assistant
+  image assistant
+  priority 8
+  uses fs 0
+  provides assist 1
+  untyped 16 2
+
+component fuzzer
+  image testclient
+  arg 56
+  priority 7
+  uses fs 0
+  uses assist 1
+  lends assistant 9
+  uses record 10
+  control 2
+  untyped 16 3
+
+# What was lent and what became of it. Only the filesystem server can add.
+component sentinel
+  image sentinel
+  priority 11
+  provides record 0
+  state 1

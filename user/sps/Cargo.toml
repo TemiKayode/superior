@@ -1,0 +1,17 @@
+[package]
+name = "superior-sps"
+description = "The Scheduler Policy Service: turns a chosen mode into CPU budgets, within the manager's limits."
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "superior-sps"
+test = false
+bench = false
+
+[dependencies]
+superior-objects = { path = "../../crates/objects" }
+superior-sys = { path = "../../crates/sys" }

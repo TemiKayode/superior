@@ -148,7 +148,9 @@ const MINT: u64 = DOORBELL + 1;
 /// Each lease's capability, which the lent one is copied from, so that
 /// ending the lease takes back every copy.
 const LEASE_SLOTS: u64 = MINT + 1;
-const MAX_LEASES: usize = 8;
+const MAX_LEASES: usize = 16;
+/// Of those, one lender's at a time: no component can take them all.
+const MAX_PER_LENDER: usize = 4;
 /// The bit of a leased capability's badge (a client's is its component
 /// number); below it, which lease (bits 0 to 7) and a number no earlier
 /// lease in that place had.
@@ -2178,6 +2180,10 @@ impl Fs {
             return Err(Status::NotDir);
         }
         let now = ticks();
+        let live = self.leases.iter().flatten().filter(|l| l.owner == c && l.until > now);
+        if live.count() >= MAX_PER_LENDER {
+            return Err(Status::NoSpace);
+        }
         let at = self
             .leases
             .iter()

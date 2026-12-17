@@ -866,22 +866,28 @@ pub mod launch {
 /// idempotent, so a client retries one that failed with `PeerRestarted`.
 pub mod record {
     //! Sentinel (`user/sentinel`): what was lent, what was done through
-    //! each lease, and when it ended. Entries are numbered from 0 as they
-    //! come; the last [`KEPT`] can be read.
+    //! each lease, and when it ended. A lease has at most one entry of each
+    //! kind: what is done again is counted in it, so a borrower cannot
+    //! crowd out what it did before by doing more. Entries are numbered
+    //! from 0 as they are made. [`KEPT`] are held; when they are full the
+    //! oldest entry of the lender with the most goes, so a component that
+    //! lends over and over crowds out only its own.
 
-    /// Entries kept.
-    pub const KEPT: u64 = 128;
+    /// Entries held.
+    pub const KEPT: u64 = 120;
 
-    /// `[APPEND, what, lease]`: adds an entry, stamped with the tick. Only
-    /// through a capability the manager marked (`manages record`, the
-    /// filesystem server's); `Denied` otherwise. `what` is the kind, then
-    /// the lender's component number from bit 16 and the borrower's (0 for
-    /// none named) from bit 32.
+    /// `[APPEND, what, lease]`: adds an entry, or counts one more into the
+    /// one that lease has of that kind. Only through a capability the
+    /// manager marked (`manages record`, the filesystem server's);
+    /// `Denied` otherwise. `what` is the kind, then the lender's component
+    /// number from bit 16 and the borrower's (0 for none named) from bit
+    /// 32.
     pub const APPEND: u64 = 1;
-    /// `[COUNT]`: reply `[status, entries ever added]`.
+    /// `[COUNT]`: reply `[status, entries ever made]`.
     pub const COUNT: u64 = 2;
-    /// `[READ, number]`: reply `[status, what, lease, tick]`; `NotFound`
-    /// if there is no such entry, or it has been overwritten.
+    /// `[READ, number]`: reply `[status, what, lease, tick]`, with how many
+    /// times it was done in bits 48 to 63 of `what`; `NotFound` if there is
+    /// no such entry any more. The tick is of the last time.
     pub const READ: u64 = 3;
 
     /// Kinds: a folder lent; a file or folder opened through the lease; a
@@ -890,6 +896,36 @@ pub mod record {
     pub const OPENED: u64 = 2;
     pub const CLONED: u64 = 3;
     pub const ENDED: u64 = 4;
+}
+
+pub mod sched {
+    //! Budgets for governed components, asked of the Component Manager on
+    //! the control capability.
+
+    /// `[OP_BUDGET, k, budget, period]`, from a component with
+    /// `scheduling-control`: gives the `k`th component marked `governed`
+    /// `budget` ticks of CPU in every `period`, or, both 0, its manifest's.
+    /// The manager's limits: the period 10 to 1000 ticks, the budget at
+    /// least a tenth of it and no more than all of it (`Invalid`
+    /// otherwise). Reply `[status]`; `NotFound` past the last.
+    pub const OP_BUDGET: u64 = 20;
+}
+
+pub mod policy {
+    //! The Scheduler Policy Service (`user/sps`).
+
+    /// `[SET_MODE, mode]`: reply `[status, components it was applied to]`.
+    pub const SET_MODE: u64 = 1;
+    /// `[CUSTOM, budget, period]`: the same, with a budget of the
+    /// caller's, under the manager's limits.
+    pub const CUSTOM: u64 = 2;
+
+    /// Each component's manifest budget.
+    pub const PERFORMANCE: u64 = 1;
+    /// Half the CPU at most.
+    pub const BALANCED: u64 = 2;
+    /// A fifth at most.
+    pub const SAVING: u64 = 3;
 }
 
 pub mod assist {
@@ -1021,7 +1057,8 @@ pub mod fs {
     /// everything else, and every call once the lease is over, is
     /// `Denied`. The lease follows the directory if it is moved, and is
     /// over when it is removed, when its time is up, at `END_LEASE`, or
-    /// if this server restarts. `NoSpace` if every lease is taken. Whoever
+    /// if this server restarts. `NoSpace` if the caller has 4 leases
+    /// running already, or every lease is taken. Whoever
     /// holds the capability may pass it on.
     pub const LEASE: u64 = 17;
     /// `[END_LEASE, lease]`: ends a lease the caller made, and takes back

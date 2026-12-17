@@ -1,0 +1,15 @@
+# The SDK's example (cargo xtask hello-test): see docs/sdk.md and
+# user/hello.
+
+component greeter
+  image hello
+  start lazy          # started by the first call to it
+  arg 0
+  provides hello 0
+
+component client
+  image hello
+  arg 1
+  uses hello 0
+  untyped 14 1        # memory for the frame it lends
+  control 2
