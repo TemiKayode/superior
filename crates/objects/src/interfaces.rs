@@ -889,6 +889,16 @@ pub mod record {
     /// times it was done in bits 48 to 63 of `what`; `NotFound` if there is
     /// no such entry any more. The tick is of the last time.
     pub const READ: u64 = 3;
+    /// `[BEFORE, number]`: the newest entry numbered `number` or less:
+    /// reply `[status, what, lease, its number]`; `NotFound` if there is
+    /// none. So a reader can page back without asking for every number.
+    pub const BEFORE: u64 = 4;
+
+    /// `[OP_NAME, k]`, to the Component Manager on the control capability,
+    /// from a component that `uses record`: the name of component number
+    /// `k` of an entry. Reply `[status, name words...]`; `NotFound` if
+    /// there is no such component.
+    pub const OP_NAME: u64 = 23;
 
     /// Kinds: a folder lent; a file or folder opened through the lease; a
     /// file cloned through it; the lease ended, or its place reused.

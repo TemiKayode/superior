@@ -111,6 +111,14 @@ pub extern "C" fn _start(_: u64) -> ! {
                 Some(e) => [Status::Ok as u64, get(e, 0), get(e, 1), get(e, 2)],
                 None => [Status::NotFound as u64, 0, 0, 0],
             },
+            record::BEFORE => {
+                let limit = r.msg[1].saturating_add(1);
+                let newest = (0..KEPT).filter(|&e| get(e, 3) != 0 && get(e, 3) <= limit).max_by_key(|&e| get(e, 3));
+                match newest {
+                    Some(e) => [Status::Ok as u64, get(e, 0), get(e, 1), get(e, 3) - 1],
+                    None => [Status::NotFound as u64, 0, 0, 0],
+                }
+            }
             _ => [Status::Invalid as u64, 0, 0, 0],
         };
         r = syscall(Syscall::ReplyRecv, SERVICE, reply);

@@ -1,0 +1,120 @@
+# The record window test (cargo xtask record-test), on an empty disk.
+#
+# A component lends a folder to the assistant, and twice to nobody in
+# particular; the window shows what Sentinel noted. The host turns its pages
+# through QEMU's monitor and checks every pixel of three screenshots. See
+# user/record.
+
+component pcibus
+  image pcibus
+  priority 12
+  cspace 7
+  provides pci 0
+  device pci-config 1
+  device pci-mmio 2
+  device pci-io 88
+  device msi 3
+  device iommu 11
+  untyped 18 12
+  device intx 80
+
+component xhci
+  image xhci
+  priority 11
+  uses pci 0
+  provides usb 1
+  notification 2
+  untyped 17 3
+
+component hid
+  image hid
+  priority 11
+  uses usb 0
+  provides input 1
+  untyped 14 2
+
+component lde-bochs
+  image lde-bochs
+  priority 11
+  cspace 11
+  vspace 18
+  uses pci 0
+  provides display 1
+  notification 2
+  memory 22
+  untyped 20 3
+
+component compositor
+  image compositor
+  priority 10
+  # Its slots: the screen (up to 1024 pages) and 8 windows of up to 384
+  # pages each.
+  cspace 13
+  # Page tables for the screen and the windows.
+  vspace 17
+  uses display 0
+  provides window 1
+  notification 2
+  # 2 MiB for the screen (800x600 at 32 bits is 469 pages).
+  memory 22
+  untyped 21 3
+  uses input 6
+
+component virtio-blk
+  image virtio-blk
+  priority 11
+  uses pci 0
+  provides block 1
+  notification 2
+  untyped 17 3
+
+component fs
+  image fs
+  priority 10
+  uses block 0
+  provides fs 1
+  manages record 4
+  untyped 20 2
+  cspace 9
+  memory 21
+
+component assistant
+  image assistant
+  priority 8
+  uses fs 0
+  provides assist 1
+  untyped 16 2
+
+component sentinel
+  image sentinel
+  priority 11
+  provides record 0
+  state 1
+
+component record
+  image record
+  priority 8
+  uses window 0
+  uses record 4
+  cspace 8
+  # Its window, 400x200 at 32 bits (79 pages) and a notification.
+  memory 21
+  untyped 20 1
+  control 3
+
+component owner
+  image testclient
+  arg 58
+  priority 7
+  uses fs 0
+  uses assist 1
+  lends assistant 9
+  control 2
+  untyped 16 3
+
+component watcher
+  image testclient
+  arg 59
+  priority 8
+  uses window 0
+  control 1

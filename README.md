@@ -2590,6 +2590,7 @@ cargo xtask uefi-test aarch64  # AArch64 booted by UEFI firmware (edk2) through 
 cargo xtask el2-test       # AArch64 entered at EL2, from -kernel and from UEFI firmware: the shell session (and the driver test)
 cargo xtask assist-test       # the assistant stages a copy of a lent folder, changing nothing of the lender's, who previews it and takes or leaves it
 cargo xtask card-test         # the assistant's card: the host allows the lending, keeps, undoes and discards, by clicking; every pixel checked
+cargo xtask record-test       # a window on Sentinel's record: pages turned by clicking; every pixel checked
 cargo xtask cow-test          # files cloned from a lent folder share blocks until written (copy on write), across a server restart, leaking none
 cargo xtask sched-test        # the Scheduler Policy Service changes a governed component's CPU share, within the manager's limits
 cargo xtask hello-test        # the example of docs/sdk.md: a service and its client

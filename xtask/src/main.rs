@@ -243,6 +243,7 @@ fn main() -> ExitCode {
                         .and_then(|_| image_with(false, a, "assist"))
                         .and_then(|img| assist_test(&img))
                         .and_then(|_| card_test(a))
+                        .and_then(|_| record_test(a))
                         .and_then(|_| image_with(false, a, "cow"))
                         .and_then(|img| cow_test(&img))
                         .and_then(|_| image_with(false, a, "sched"))
@@ -352,6 +353,7 @@ fn main() -> ExitCode {
         Some("lease-test") => image_with(false, arch, "fs-lease").and_then(|img| lease_test(&img)),
         Some("assist-test") => image_with(false, arch, "assist").and_then(|img| assist_test(&img)),
         Some("card-test") => card_test(arch),
+        Some("record-test") => record_test(arch),
         Some("sched-test") => image_with(false, arch, "sched").and_then(|img| sched_test(&img)),
         Some("hello-test") => image_with(false, arch, "hello").and_then(|img| hello_test(&img)),
         Some("cow-test") => image_with(false, arch, "cow").and_then(|img| cow_test(&img)),
@@ -509,7 +511,7 @@ const LINUX_SOURCES: [(&str, &str, &str); 5] = [
 /// a network test's, the display tests', or the audio test's.
 fn linux_driver(manifest: &str) -> Option<&'static str> {
     match manifest {
-        "display" | "desktop" | "input" | "windows" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "card" | "linux" | "fuzz-display" | "fuzz-gpu" => Some("bochs"),
+        "display" | "desktop" | "input" | "windows" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "card" | "record" | "linux" | "fuzz-display" | "fuzz-gpu" => Some("bochs"),
         "audio" => Some("es1370"),
         _ => linux_nic(manifest).map(|l| l.0),
     }
@@ -3069,6 +3071,7 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         ("vmm", "superior-vmm"),
         ("assistant", "superior-assistant"),
         ("card", "superior-card"),
+        ("record", "superior-record"),
         ("sentinel", "superior-sentinel"),
         ("sps", "superior-sps"),
         ("hello", "superior-hello"),
@@ -3087,7 +3090,7 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         if name == "vmm" && !manifest.starts_with("vmm") {
             continue;
         }
-        if name == "assistant" && !matches!(manifest, "assist" | "card" | "fuzz-assist") {
+        if name == "assistant" && !matches!(manifest, "assist" | "card" | "record" | "fuzz-assist") {
             continue;
         }
         if name == "card" && manifest != "card" {
@@ -3099,7 +3102,10 @@ fn bundle(arch: Arch, manifest: &str, driver: &str) -> Result<PathBuf, String> {
         if name == "hello" && manifest != "hello" {
             continue;
         }
-        if name == "sentinel" && !matches!(manifest, "assist" | "fuzz-assist") {
+        if name == "record" && manifest != "record" {
+            continue;
+        }
+        if name == "sentinel" && !matches!(manifest, "assist" | "record" | "fuzz-assist") {
             continue;
         }
         let path = user_program(package, arch)?;
@@ -3367,7 +3373,7 @@ fn image_sealed(
         Some(test_disk()?)
     } else if manifest == "fuzz-fs" {
         Some(root().join("target").join("fuzz-fs-disk.img"))
-    } else if matches!(manifest, "fs-lease" | "assist" | "card" | "cow" | "fuzz-assist") {
+    } else if matches!(manifest, "fs-lease" | "assist" | "card" | "record" | "cow" | "fuzz-assist") {
         Some(root().join("target").join("fs-lease-disk.img"))
     } else if fs {
         Some(fs_disk())
@@ -3387,7 +3393,7 @@ fn image_sealed(
         arch,
         sel4: false,
         disk,
-        writable: fs || matches!(manifest, "fuzz-fs" | "fs-lease" | "assist" | "card" | "cow" | "fuzz-assist" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
+        writable: fs || matches!(manifest, "fuzz-fs" | "fs-lease" | "assist" | "card" | "record" | "cow" | "fuzz-assist" | "ab" | "update" | "packages" | "linux" | "linux-verify"),
         driver,
         isolated: manifest == "fuzz-net",
         net: matches!(manifest, "fuzz-net" | "net" | "tcp" | "update" | "suspend" | "linux" | "linux-verify") || linux_nic(manifest).is_some(),
@@ -3395,14 +3401,14 @@ fn image_sealed(
         linux_nic: linux_nic(manifest).map(|l| l.1),
         radio: manifest == "wifi",
         avx: manifest.starts_with("linux"),
-        keyboard: matches!(manifest, "fuzz-display" | "keyboard" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "card" | "linux"),
+        keyboard: matches!(manifest, "fuzz-display" | "keyboard" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "card" | "record" | "linux"),
         xhci: false,
-        mouse: matches!(manifest, "fuzz-display" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "card" | "linux"),
+        mouse: matches!(manifest, "fuzz-display" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "card" | "record" | "linux"),
         hotplug: manifest == "hotplug",
         monitor: manifest == "suspend",
         display: matches!(
             manifest,
-            "display" | "desktop" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "card" | "linux" | "fuzz-display" | "fuzz-gpu"
+            "display" | "desktop" | "input" | "windows" | "cursor" | "toolkit" | "panel" | "resize" | "widgets" | "notes" | "card" | "record" | "linux" | "fuzz-display" | "fuzz-gpu"
         ),
         gpu: manifest == "cursor",
         audio: (manifest == "audio").then(|| audio_wav(arch)),
@@ -7637,6 +7643,133 @@ fn card_act(act: &Act, arch: Arch) -> Result<Option<String>, String> {
     let (layer, pointer) = &card_pictures()[*k - 1];
     settled_shot(&path, |p| check_layers(p, *k, std::slice::from_ref(layer), None, *pointer))
         .map(|()| Some(format!("screenshot {k}: all {} pixels right: the card, the pointer at {pointer:?}", SCREEN.0 * SCREEN.1)))
+}
+
+const RECORD_SIZE: (usize, usize) = (400, 200);
+/// The record window's close box, as far from its right edge as the Notes
+/// window's.
+const RECORD_CLOSE: (usize, usize) = (NOTES_CLOSE.0 + 80, NOTES_CLOSE.1);
+/// The task itself: the assistant also lends its staged copy back.
+const RECORD_TASK: [&str; 5] = [
+    "assistant's loan ended",
+    "assistant lent a folder",
+    "assistant cloned owner's, 2x",
+    "assistant opened owner's, 2x",
+    "owner lent to assistant",
+];
+const RECORD_NEWEST: [&str; 5] = [
+    "owner's loan to assistant ended",
+    "owner lent to assistant",
+    "owner's loan to assistant ended",
+    "owner lent to assistant",
+    "owner's loan to assistant ended",
+];
+
+/// `boot/record.manifest`: the record window. A component lends a folder to
+/// the assistant for one task, and twice more; through QEMU's monitor the
+/// host presses Older and Newer and closes the window. Three screenshots
+/// must have every pixel right.
+fn record_test(arch: Arch) -> Result<(), String> {
+    use Act::*;
+    let img = image_with(false, arch, "record")?;
+    println!("== record window test on {}", img.path.display());
+    let disk = root().join("target").join("fs-lease-disk.img");
+    std::fs::File::create(&disk)
+        .and_then(|f| f.set_len(1 << 30))
+        .map_err(|e| format!("writing {}: {e}", disk.display()))?;
+    let (older, newer) = (record_button(1), record_button(0));
+    let to = |from: (usize, usize), to: (usize, usize)| {
+        [Move(to.0 as i64 - from.0 as i64, to.1 as i64 - from.1 as i64), Button(true), Button(false)]
+    };
+    let mut first = vec![Shot(1)];
+    // The pointer starts in the middle of the screen.
+    first.extend(to((400, 300), older));
+    let mut second = vec![Shot(2)];
+    second.extend(to(older, newer));
+    let mut third = vec![Shot(3)];
+    third.extend(to(newer, RECORD_CLOSE));
+    let script = vec![
+        (
+            vec![
+                "relative X and Y",
+                "absolute X and Y",
+                "compositor: input subscribed",
+                "record: ready",
+                "record: the record window is on the screen",
+                "record-feed: done",
+                "record: page 1, 10 entries made",
+            ],
+            first,
+        ),
+        (vec!["record: page 2, 10 entries made"], second),
+        (vec!["2x record: page 1, 10 entries made"], third),
+        (vec!["record: the record window is gone"], vec![]),
+    ];
+    let (out, shots) = run_script(&img, arch, "record window test", script, record_act)?;
+    check_log("record window test", &out, &["record: closed", "[cm] watcher asked to shut down (pass)"])?;
+    if shots != 3 {
+        return Err(format!("record window test: {shots} screenshots taken, want 3"));
+    }
+    println!("== record window test passed ({})", arch.name());
+    Ok(())
+}
+
+fn record_ui() -> (superior_toolkit::Ui, usize, usize, [usize; 2]) {
+    let mut ui = superior_toolkit::Ui::new(RECORD_SIZE.0 as u32, RECORD_SIZE.1 as u32);
+    let title = ui.label("");
+    let list = ui.list(5);
+    ui.begin_row();
+    let buttons = [ui.button("Newer"), ui.button("Older")];
+    ui.end_row();
+    (ui, title, list, buttons)
+}
+
+/// The middle of button `k` (Newer, Older) on the screen.
+fn record_button(k: usize) -> (usize, usize) {
+    let (ui, _, _, b) = record_ui();
+    let r = ui.widget(b[k]).rect;
+    (CARD_AT.0 + (r.x + r.w / 2) as usize, CARD_AT.1 + (r.y + r.h / 2) as usize)
+}
+
+/// The window as screenshot `k` must show it, and the pointer.
+fn record_picture(k: usize) -> (Layer, Option<(usize, usize)>) {
+    use superior_toolkit::Event;
+    let (mut ui, title, list, _) = record_ui();
+    ui.event(Event::Focus(true));
+    let show = |ui: &mut superior_toolkit::Ui, page: usize| {
+        while ui.items(list) > 0 {
+            ui.remove_item(list, 0);
+        }
+        ui.set_text(title, &format!("Newest first, page {page}"));
+        for line in if page == 1 { &RECORD_NEWEST[..] } else { &RECORD_TASK[..] } {
+            ui.push_item(list, line);
+        }
+    };
+    show(&mut ui, 1);
+    let mut pointer = None;
+    for (button, page) in [(1, 2), (0, 1)].into_iter().take(k - 1) {
+        let at = record_button(button);
+        let (x, y) = ((at.0 - CARD_AT.0) as i32, (at.1 - CARD_AT.1) as i32);
+        for held in [0, 1, 0] {
+            ui.event(Event::Pointer { x, y, buttons: held });
+        }
+        show(&mut ui, page);
+        pointer = Some(at);
+    }
+    let size = RECORD_SIZE;
+    let mut pixels = vec![0u32; size.0 * size.1];
+    ui.draw(&mut superior_toolkit::Surface { px: &mut pixels, w: size.0 as u32, h: size.1 as u32 });
+    let at = CARD_AT;
+    let frame = Some(StyledWindow { id: 0, at, size, alpha: false, decorated: true, resizable: false, focused: true, title: b"Record" });
+    (Layer { at, size, frame, pixels }, pointer)
+}
+
+fn record_act(act: &Act, arch: Arch) -> Result<Option<String>, String> {
+    let Act::Shot(k) = act else { return input_act(act, arch) };
+    let path = root().join("target").join(format!("record-{}-{k}.ppm", arch.name()));
+    let (layer, pointer) = record_picture(*k);
+    settled_shot(&path, |p| check_layers(p, *k, std::slice::from_ref(&layer), None, pointer))
+        .map(|()| Some(format!("screenshot {k}: all {} pixels right: the record window", SCREEN.0 * SCREEN.1)))
 }
 
 /// Boots `boot/card.manifest`: the assistant's card. It says what it would

@@ -1,0 +1,18 @@
+[package]
+name = "superior-record"
+description = "A window on Sentinel's record: what was lent, what was done with it, and when it ended."
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "superior-record"
+test = false
+bench = false
+
+[dependencies]
+superior-objects = { path = "../../crates/objects" }
+superior-sys = { path = "../../crates/sys" }
+superior-toolkit = { path = "../../crates/toolkit" }
