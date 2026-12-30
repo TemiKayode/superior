@@ -2259,8 +2259,10 @@ fn linux_test(img: &Image) -> Result<(), String> {
         "linux: > epoll: 0 ready, then 1, data 7",
         // fork: each side's writes its own (pages shared until written).
         "linux: > cow: parent 2 2 old, child 7",
-        // waitid, its child left for waitpid; more threads than 64.
+        // waitid, its child left for waitpid; threads writing a page the
+        // process shares again and again; more threads than 64.
         "linux: > waitid: 0 1 3 1, then 3",
+        "linux: > forks among writers: 30, wrote 1",
         "linux: > threads at once: 80",
         // Edge-triggered on an eventfd: each write reported once.
         "linux: > epoll edge: 0 1 0 1",

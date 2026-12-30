@@ -1921,6 +1921,22 @@ impl State {
         (self.procs[i].lender != 0 || code & 3 == 3) && self.own(i, k)
     }
 
+    /// Whether process `i`'s own page at `va` is mapped for the access
+    /// that faulted there (x86-64's error `code`: bit 1 a write, bit 4 an
+    /// instruction fetch): code to read and run, a lent page to read, any
+    /// other to read and write. The fault is then out of date, from before
+    /// another of its threads had the page made or remapped, and is tried
+    /// again however often the thread faulted there before.
+    fn allows(&self, i: usize, va: u64, code: u64) -> bool {
+        let i = self.mem(i);
+        let Some(k) = page_index(va).filter(|_| self.is_present(i, va & !(PAGE - 1))) else {
+            return false;
+        };
+        let (fetch, write) = (code & 1 << 4 != 0, code & 1 << 1 != 0);
+        let exec = self.is_code(i, va);
+        (!fetch || exec) && (!write || !exec && !bit(&self.procs[i].cow, k))
+    }
+
     /// Whether process `i` has anything at page `va`: a page of its own, a
     /// reserved one, a bundle file's, or a library's span.
     fn taken(&self, i: usize, va: u64) -> bool {
@@ -5217,14 +5233,6 @@ fn run(st: &mut State, argv: &[&str], env: &[&str], interactive: bool) -> Result
         // A first touch of an anonymous mapping's page: made, and the
         // access tried again; or another thread made it first.
         let page_fault = r.status == 0 && FaultKind::from_u64(kind) == Some(FaultKind::PageFault);
-        // Made by another thread meanwhile, unless it faults there again:
-        // then it is the access that is refused (say, running code in a
-        // page of its own, which is never executable).
-        let made = |st: &State| {
-            st.is_present(i, nr & !(PAGE - 1)) && st.tasks[t].last_fault != nr
-        };
-        // Or a shared run's page, mapped on its first touch (a second
-        // fault there is the access refused).
         // A write to a page shared since a fork: made this process's own.
         if page_fault && st.cow_fault(i, nr, r.msg[3]) {
             syscall(Syscall::Reply, 0, [FaultReply::Retry as u64, 0, 0, 0]);
@@ -5235,7 +5243,11 @@ fn run(st: &mut State, argv: &[&str], env: &[&str], interactive: bool) -> Result
             syscall(Syscall::Reply, 0, [FaultReply::Retry as u64, 0, 0, 0]);
             continue;
         }
-        if page_fault && (made(st) || st.take_reserved(i, nr) || st.tasks[t].last_fault != nr && st.take_shared(i, nr)) {
+        // Its own page, mapped for the access since it faulted (another
+        // thread made it, or it was being remapped); one not yet made; or
+        // a shared run's, mapped on its first touch (a second fault there
+        // is the access refused).
+        if page_fault && (st.allows(i, nr, r.msg[3]) || st.take_reserved(i, nr) || st.tasks[t].last_fault != nr && st.take_shared(i, nr)) {
             st.tasks[t].last_fault = nr;
             syscall(Syscall::Reply, 0, [FaultReply::Retry as u64, 0, 0, 0]);
             continue;
@@ -6848,6 +6860,17 @@ const RUNS: &[(&[&str], u32)] = &[
         ],
         0,
     ),
+    // Threads writing a page, with no calls between, while another forks:
+    // each fork has them fault there, often on a page the other has just
+    // had made writable (17 MiB of heap, so that the fork shares).
+    (
+        &[
+            "sh",
+            "-c",
+            r#"cd /tmp/cc && printf 'int printf(const char *, ...); int fork(void); void _exit(int); int waitpid(int, int *, int); void *malloc(unsigned long); void *memset(void *, int, unsigned long); int pthread_create(unsigned long *, void *, void *(*)(void *), void *); int pthread_join(unsigned long, void **);\nvolatile long n[3]; volatile int stop;\nvoid *go(void *a) { while (!stop) n[(long)a]++; return 0; }\nint main(void) { unsigned long t[3]; long i; int ok = 0; memset(malloc(17 << 20), 1, 17 << 20); for (i = 0; i < 3; i++) pthread_create(&t[i], 0, go, (void *)i); for (i = 0; i < 30; i++) { int st = 1, c = fork(); if (c == 0) _exit(0); ok += waitpid(c, &st, 0) == c && st == 0; } stop = 1; for (i = 0; i < 3; i++) pthread_join(t[i], 0); printf("forks among writers: %%d, wrote %%d\\n", ok, n[0] > 0 && n[1] > 0 && n[2] > 0); return 0; }\n' > fw.c && tcc -o fw fw.c && ./fw"#,
+        ],
+        0,
+    ),
     // More threads than the 64 there once were room for, all at once.
     (
         &[
@@ -6873,7 +6896,7 @@ const RUNS: &[(&[&str], u32)] = &[
         &[
             "sh",
             "-c",
-            r#"cd /tmp/cc && printf 'int open(const char *, int, ...); int ioctl(int, unsigned long, ...); void *mmap(void *, unsigned long, int, int, int, long); int printf(const char *, ...);\nint main(void) { unsigned v[40], f[20]; int fd = open("/dev/fb0", 2); if (fd < 0 || ioctl(fd, 0x4600, v) || ioctl(fd, 0x4602, f)) return 1; unsigned w = v[0], h = v[1], line = f[12]; unsigned *p = mmap(0, f[6], 3, 1, fd, 0); if (p == (void *)-1) return 2; for (unsigned y = 0; y < h; y++) for (unsigned x = 0; x < w; x++) p[y * (line / 4) + x] = x * 255 / (w - 1) << 16 | y * 255 / (h - 1) << 8 | 0x80; ioctl(fd, 0x4606, v); printf("fb0: %%ux%%u, %%u bits, line %%u\\n", w, h, v[6], line); return 0; }\n' > fb.c && tcc -o fb fb.c && ./fb"#,
+            r#"cd /tmp/cc && printf 'int open(const char *, int, ...); int ioctl(int, unsigned long, ...); void *mmap(void *, unsigned long, int, int, int, long); int printf(const char *, ...); int fflush(void *); unsigned sleep(unsigned);\nint main(void) { unsigned v[40], f[20]; int fd = open("/dev/fb0", 2); if (fd < 0 || ioctl(fd, 0x4600, v) || ioctl(fd, 0x4602, f)) return 1; unsigned w = v[0], h = v[1], line = f[12]; unsigned *p = mmap(0, f[6], 3, 1, fd, 0); if (p == (void *)-1) return 2; for (unsigned y = 0; y < h; y++) for (unsigned x = 0; x < w; x++) p[y * (line / 4) + x] = x * 255 / (w - 1) << 16 | y * 255 / (h - 1) << 8 | 0x80; ioctl(fd, 0x4606, v); printf("fb0: %%ux%%u, %%u bits, line %%u\\n", w, h, v[6], line); fflush(0); sleep(3); return 0; }\n' > fb.c && tcc -o fb fb.c && ./fb"#,
         ],
         0,
     ),
