@@ -1090,9 +1090,6 @@ struct Task {
     /// Where to write 0 and wake a futex when it ends
     /// (`CLONE_CHILD_CLEARTID`, `set_tid_address`).
     clear_tid: u64,
-    /// The address its last page fault was at, if it was tried again (0
-    /// once it makes a system call).
-    last_fault: u64,
 }
 
 /// A file from the bundle: its bytes (mapped here) and its first page's
@@ -1995,8 +1992,10 @@ impl State {
     /// process `i`, on its first touch: a run's pages are mapped only as
     /// they are used, so a slot is spent on each page a program touches,
     /// not on each it has (cc1's code alone is some 7000 pages). Whether
-    /// it is now mapped (or was, by another of its threads meanwhile).
-    fn take_shared(&mut self, i: usize, va: u64) -> bool {
+    /// it is now mapped (or was, by another of its threads meanwhile) for
+    /// the access that faulted (`code` as for [`State::allows`]): any may
+    /// be read, however often it is evicted from the page cache.
+    fn take_shared(&mut self, i: usize, va: u64, code: u64) -> bool {
         let i = self.mem(i);
         let page = va & !(PAGE - 1);
         if !(CHILD..CHILD_END).contains(&page) || self.is_present(i, page) {
@@ -2004,7 +2003,11 @@ impl State {
         }
         let k = ((page - CHILD) / PAGE) as usize;
         let mapped = bit(&self.procs[i].mapped, k);
-        let Some(s) = self.run(i, page) else { return mapped };
+        let Some(s) = self.run(i, page) else { return false };
+        let (fetch, write) = (code & 1 << 4 != 0, code & 1 << 1 != 0);
+        if fetch && s.flags & MAP_EXEC == 0 || write && s.flags & MAP_WRITE == 0 {
+            return false;
+        }
         if s.file == 0 {
             if mapped {
                 return true;
@@ -2040,8 +2043,8 @@ impl State {
             // its block was given back, taking the copy with it: then
             // mapped again.
             let slot = page_slot(i, k);
-            if sys(Syscall::CapMint, frame, [slot, ALL, 0, 0]).is_err() {
-                return true;
+            if let Err(e) = sys(Syscall::CapMint, frame, [slot, ALL, 0, 0]) {
+                return e == Error::SlotOccupied.code();
             }
             if sys(Syscall::FrameMapInto, slot, [page, s.flags, space_slot(i), 0]).is_err() {
                 let _ = syscall(Syscall::CapDelete, slot, [0; 4]);
@@ -2291,7 +2294,6 @@ impl State {
             suspended: false,
             frozen: false,
             clear_tid: 0,
-            last_fault: 0,
         };
         Some(t)
     }
@@ -5245,14 +5247,12 @@ fn run(st: &mut State, argv: &[&str], env: &[&str], interactive: bool) -> Result
         }
         // Its own page, mapped for the access since it faulted (another
         // thread made it, or it was being remapped); one not yet made; or
-        // a shared run's, mapped on its first touch (a second fault there
-        // is the access refused).
-        if page_fault && (st.allows(i, nr, r.msg[3]) || st.take_reserved(i, nr) || st.tasks[t].last_fault != nr && st.take_shared(i, nr)) {
-            st.tasks[t].last_fault = nr;
+        // a shared run's, mapped on its first touch, if the run allows the
+        // access.
+        if page_fault && (st.allows(i, nr, r.msg[3]) || st.take_reserved(i, nr) || st.take_shared(i, nr, r.msg[3])) {
             syscall(Syscall::Reply, 0, [FaultReply::Retry as u64, 0, 0, 0]);
             continue;
         }
-        st.tasks[t].last_fault = 0;
         if r.status != 0 || FaultKind::from_u64(kind) != Some(FaultKind::ForeignSyscall) {
             st.flush();
             let (what, signal) = match FaultKind::from_u64(kind) {
@@ -7039,6 +7039,18 @@ const RUNS: &[(&[&str], u32)] = &[
             "sh",
             "-c",
             r#"cd /tmp/cc && printf 'void *mmap(void *, unsigned long, int, int, int, long); int open(const char *, int, ...); long write(int, const void *, unsigned long); int close(int); int printf(const char *, ...);\nint main(int argc, char **argv) {\n  unsigned long n = 40UL << 20, i, j, sum = 0; static unsigned char b[4096]; unsigned char *p; int f; long w;\n  if (argc > 1) {\n    if ((f = open("/home/big.dat", 01101, 0644)) < 0) { printf("cache: no file\\n"); return 1; }\n    for (i = 0; i < n; i += 4096) for (b[0] = i >> 12, j = 0; j < 4096; j += w) if ((w = write(f, b + j, 4096 - j)) <= 0) { printf("cache: write failed at %%lu\\n", i + j); return 1; }\n    close(f); return 0;\n  }\n  if ((f = open("/home/big.dat", 0)) < 0 || (p = mmap(0, n, 1, 2, f, 0)) == (void *)-1) { printf("cache: no mapping\\n"); return 1; }\n  for (i = 0; i < n; i += 4096) sum += p[i];\n  printf("cache: %%lu MiB mapped and read, sum %%lu\\n", n >> 20, sum);\n  return 0;\n}\n' > c.c && tcc -o c c.c 2>&1 && ./c w && ./c && ./c; s=$?; rm -f c c.c /home/big.dat; exit $s"#,
+        ],
+        0,
+    ),
+    // A thread reading one page of a file, with no calls between, while
+    // 144 MiB of another file's pages go through the page cache (four
+    // times 36 MiB, forgotten when it is written): the page is evicted
+    // and comes back each time it is read, but a write to it is refused.
+    (
+        &[
+            "sh",
+            "-c",
+            r#"cd /tmp/cc && printf 'int printf(const char *, ...); int open(const char *, int, ...); long write(int, const void *, unsigned long); int ftruncate(int, long); int unlink(const char *); void *mmap(void *, unsigned long, int, int, int, long); int fork(void); void _exit(int); int waitpid(int, int *, int); int pthread_create(unsigned long *, void *, void *(*)(void *), void *); int pthread_join(unsigned long, void **); void (*signal(int, void (*)(int)))(int);\nvolatile unsigned char *p; volatile long n, bad; volatile int stop;\nvoid *go(void *a) { while (!stop) { if (*p != 120) bad++; n++; } return 0; }\nvoid refused(int s) { _exit(s); }\nint main(void) {\n  unsigned long t, len = 36UL << 20, i, sum; int k, st, c, ok = 0;\n  int f = open("/home/one.dat", 01102, 0644), g = open("/home/many.dat", 01102, 0644);\n  if (f < 0 || g < 0 || write(f, "x", 1) != 1 || ftruncate(g, len)) { printf("evict: no files\\n"); return 1; }\n  p = mmap(0, 4096, 1, 2, f, 0); if (p == (void *)-1) return 2;\n  pthread_create(&t, 0, go, 0); while (!n);\n  for (k = 0; k < 4; k++) {\n    if (write(g, "y", 1) != 1) return 3;\n    if ((c = fork()) == 0) { volatile unsigned char *q = mmap(0, len, 1, 2, g, 0); if (q == (void *)-1) _exit(1); for (sum = i = 0; i < len; i += 4096) sum += q[i]; _exit(sum != 121); }\n    st = 1; ok += waitpid(c, &st, 0) == c && st == 0;\n  }\n  stop = 1; pthread_join(t, 0);\n  if ((c = fork()) == 0) { if (*p != 120) _exit(1); signal(11, refused); *p = 1; _exit(0); }\n  st = 0; waitpid(c, &st, 0); unlink("/home/one.dat"); unlink("/home/many.dat");\n  printf("read while evicted: %%d rounds, %%d wrong, a write refused with %%d\\n", ok, (int)bad, st >> 8); return 0;\n}\n' > ev.c && tcc -o ev ev.c && ./ev"#,
         ],
         0,
     ),

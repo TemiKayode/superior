@@ -115,15 +115,15 @@ const _: () = assert!(WATCHER_BACK + MAX_SERVICES as u64 <= BLOCKS);
 /// Each component's block of slots: its untyped memory, then the objects
 /// of its current instance.
 const BLOCKS: u64 = 576;
-const BLOCK: u64 = 129;
+const BLOCK: u64 = 149;
 const B_UNTYPED: u64 = 0;
 const B_VSPACE: u64 = 1;
 const B_CNODE: u64 = 2;
 const B_THREAD: u64 = 3;
 const B_IMAGE: u64 = 4;
-/// The largest image's pages: the Linux personality's, some 77 with its
+/// The largest image's pages: the Linux personality's, some 108 with its
 /// tests' scripts, with room to grow.
-const IMAGE_PAGES: u64 = 108;
+const IMAGE_PAGES: u64 = 128;
 const B_STACK: u64 = B_IMAGE + IMAGE_PAGES;
 const STACK_PAGES: u64 = 16;
 /// Its scheduling context, if the manifest gives it a `budget`.

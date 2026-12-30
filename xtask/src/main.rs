@@ -2362,6 +2362,8 @@ fn linux_test(img: &Image) -> Result<(), String> {
         // pages, numbered mod 256).
         "linux: > cache: 40 MiB mapped and read, sum 1305600",
         "linux: > cache: 40 MiB mapped and read, sum 1305600",
+        // A page read by one thread while the cache evicts it.
+        "linux: > read while evicted: 4 rounds, 0 wrong, a write refused with 11",
         // cairo and pango installed beside it: a line of text laid out in
         // DejaVu Sans (fontconfig's pick for "Sans") and drawn inside the
         // box pango gave it.
